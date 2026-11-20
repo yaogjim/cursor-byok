@@ -1,3 +1,20 @@
+export const DEFAULT_APPEARANCE_PALETTE = "xuanshi";
+export const APPEARANCE_PALETTES = Object.freeze([
+  { id: "xuanshi", label: "宣纸 · 朱砂", light: { paper: "#f7f3ea", accent: "#9b3c2c" }, dark: { paper: "#15120e", accent: "#d17a5f" } },
+  { id: "nuanbai", label: "暖白 · 墨绿", light: { paper: "#f6f5f1", accent: "#1c6b47" }, dark: { paper: "#131511", accent: "#5fb98d" } },
+  { id: "lengbai", label: "冷白 · 松针", light: { paper: "#f5f6f3", accent: "#2f5d46" }, dark: { paper: "#0f1413", accent: "#63b394" } },
+  { id: "zhongxing", label: "中性 · 靛蓝", light: { paper: "#f4f4f1", accent: "#28527a" }, dark: { paper: "#101315", accent: "#6f9fd0" } },
+]);
+
+export function normalizePalette(value) {
+  const palette = asString(value).toLowerCase();
+  return APPEARANCE_PALETTES.some((item) => item.id === palette) ? palette : DEFAULT_APPEARANCE_PALETTE;
+}
+
+export function resolveEffectivePalette(value) {
+  return normalizePalette(value);
+}
+
 const SUPPORTED_THEMES = new Set(["light", "dark", "system"]);
 const SUPPORTED_OBSERVABILITY_MODES = new Set(["off", "basic", "full"]);
 
@@ -13,7 +30,7 @@ export const OBSERVABILITY_LIMITS = Object.freeze({
 });
 
 export const DEFAULT_CLIENT_PREFERENCES = Object.freeze({
-  appearance: { theme: "light" },
+  appearance: { theme: "light", palette: DEFAULT_APPEARANCE_PALETTE },
   advertising: { enabled: false },
   updates: { checkOnStartup: false },
 });
@@ -248,6 +265,7 @@ export function normalizeClientPreferences(source = {}) {
   return {
     appearance: {
       theme: normalizeTheme(appearance.theme),
+      palette: normalizePalette(appearance.palette),
     },
     advertising: {
       enabled: asBoolean(advertising.enabled),
@@ -261,7 +279,7 @@ export function normalizeClientPreferences(source = {}) {
 export function buildClientPreferencesFromState(source = {}) {
   const raw = source && typeof source === "object" ? source : {};
   return normalizeClientPreferences({
-    appearance: { theme: raw.appearanceTheme },
+    appearance: { theme: raw.appearanceTheme, palette: raw.appearancePalette },
     advertising: { enabled: raw.advertisingEnabled },
     updates: { checkOnStartup: raw.updateCheckOnStartup },
   });

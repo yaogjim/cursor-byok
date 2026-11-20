@@ -286,9 +286,9 @@ export function openModelConfig() {
   return withApiLogging("OpenModelConfigWindow", () => OpenModelConfigWindow());
 }
 
-export function setAppearanceTheme(theme) {
+export function setAppearanceTheme(theme, palette) {
   return withApiLogging("SetAppearanceTheme", () =>
-    Call.ByName(`${WINDOW_SERVICE_NAME}.SetAppearanceTheme`, theme),
+    Call.ByName(`${WINDOW_SERVICE_NAME}.SetAppearanceTheme`, theme, palette),
   );
 }
 
