@@ -14,6 +14,10 @@ import {
   LOGICAL_ROUTING_RUNTIME_VERIFY_HINT,
   mergeImportedModelAdapters,
   normalizeClientPreferences,
+  DEFAULT_APPEARANCE_PALETTE,
+  APPEARANCE_PALETTES,
+  normalizePalette,
+  resolveEffectivePalette,
   normalizeObservabilityConfig,
   normalizeOutboundProxy,
   normalizeSubagentRescheduleConfig,
@@ -60,6 +64,13 @@ import {
   isOpenAIImageGenerationCompatible,
   normalizeOpenAIImageGenerationEnabled,
 } from "../src/state/modelAdapterTypeChange.js";
+import {
+  filterModels,
+  groupModelsBySource,
+  isModelSourceUnavailable,
+  MODEL_SOURCES,
+  modelSourceKey,
+} from "../src/state/modelSourceGrouping.js";
 
 function assertEqual(actual, expected, label) {
   const left = JSON.stringify(actual);
@@ -81,7 +92,7 @@ const projected = buildClientPreferencesFromState({
   updateCheckOnStartup: true,
 });
 const expected = {
-  appearance: { theme: "dark" },
+  appearance: { theme: "dark", palette: "xuanshi" },
   advertising: { enabled: true },
   updates: { checkOnStartup: true },
 };
@@ -93,7 +104,7 @@ const defaults = normalizeClientPreferences({
   updates: {},
 });
 const expectedDefaults = {
-  appearance: { theme: "light" },
+  appearance: { theme: "light", palette: "xuanshi" },
   advertising: { enabled: false },
   updates: { checkOnStartup: false },
 };
@@ -117,6 +128,20 @@ assertEqual(resolveEffectiveTheme("system", true), "dark", "system follows OS da
 assertEqual(resolveEffectiveTheme("system", false), "light", "system follows OS light");
 assertEqual(resolveEffectiveTheme("unsupported", true), "light", "invalid theme resolves to default light");
 assertEqual(resolveEffectiveTheme("", true), "light", "empty theme resolves to default light");
+
+assertEqual(DEFAULT_APPEARANCE_PALETTE, "xuanshi", "默认配色为宣纸");
+assertEqual(APPEARANCE_PALETTES.map((item) => item.id), ["xuanshi", "nuanbai", "lengbai", "zhongxing"], "四套配色顺序");
+for (const value of ["xuanshi", "nuanbai", "lengbai", "zhongxing"]) {
+  assertEqual(normalizePalette(value), value, "合法配色保留");
+  assertEqual(resolveEffectivePalette(value), value, "配色独立于系统主题");
+}
+for (const value of [undefined, "", "warm", "dark"]) {
+  assertEqual(normalizePalette(value), "xuanshi", "缺失或非法配色回落宣纸");
+}
+assertEqual(normalizePalette(" NUANBAI "), "nuanbai", "配色归一化大小写及空格");
+assertEqual(normalizeClientPreferences({ appearance: { palette: " LEN G " } }).appearance.palette, "xuanshi", "偏好非法配色回落");
+assertEqual(normalizeClientPreferences({ appearance: { palette: " LEN GBAI " } }).appearance.palette, "xuanshi", "不接受内部空格");
+assertEqual(buildClientPreferencesFromState({ appearanceTheme: "system", appearancePalette: " ZHONGXING " }).appearance, { theme: "system", palette: "zhongxing" }, "保存投影保留主题和配色");
 
 const legacyFull = normalizeObservabilityConfig(undefined, true);
 if (legacyFull.mode !== "full") {
@@ -1366,6 +1391,12 @@ const configTransferSource = readFileSync(path.join(frontendSrc, "composables/us
 const settingsRescheduleSource = readFileSync(path.join(frontendSrc, "views/SettingsView.vue"), "utf8");
 const selectSource = readFileSync(path.join(frontendSrc, "components/ui/Select.vue"), "utf8");
 
+assert(extractSourceFunction(appStateSource, "normalizeConfig").includes("palette: normalizePalette(appearance.palette)"), "缓存配置归一化保留配色");
+assert(extractSourceFunction(appStateSource, "snapshotSettingsSection").includes("appearancePalette"), "配色进入设置脏态");
+assert(extractSourceFunction(appStateSource, "applyConfigSectionSnapshot").includes("appState.appearancePalette"), "设置快照恢复配色");
+assert(extractSourceFunction(appStateSource, "syncNativeWindowBackground").includes("setAppearanceTheme(effective, palette)"), "原生同步透传配色");
+const appearanceClientSource = readFileSync(path.join(frontendSrc, "services/clientApi.js"), "utf8");
+assert(appearanceClientSource.includes('Call.ByName(`${WINDOW_SERVICE_NAME}.SetAppearanceTheme`, theme, palette)'), "API 包装不丢配色参数");
 assert(projectionSource.endsWith("\n"), "configProjection.js must end with a trailing newline");
 assert(configTransferSource.endsWith("\n"), "useConfigTransfer.js must end with a trailing newline");
 assert(
@@ -2376,6 +2407,60 @@ assertEqual(
   ],
   "provider tabs keep the full catalog and count real adapters",
 );
+
+// ── P6 模型来源：rail 顺序、分组计数与失效态 ──
+assertEqual(
+  MODEL_SOURCES.map((source) => [source.id, source.label]),
+  [["codex", "ChatGPT 订阅"], ["grok", "xAI 订阅"], ["static", "API 密钥"]],
+  "source rail keeps the three supported sources in order",
+);
+assert(!MODEL_SOURCES.some((source) => /claude/i.test(`${source.id} ${source.label}`)), "source rail must not include Claude");
+assertEqual(modelSourceKey({ credentialSource: " CODEX " }), "codex", "source key normalizes case and padding");
+assertEqual(modelSourceKey({ credentialSource: "grok" }), "grok", "source key keeps grok");
+assertEqual(modelSourceKey({ credentialSource: "static" }), "static", "source key keeps static");
+assertEqual(modelSourceKey({ credentialSource: "unsupported" }), "static", "unknown source falls back to API key");
+assertEqual(modelSourceKey({}), "static", "missing source falls back to API key");
+
+const sourceAdapters = [
+  { id: "src-a", displayName: "gpt-5", modelID: "gpt-5", type: "openai", credentialSource: "codex", enabled: true },
+  { id: "src-b", displayName: "grok-4.1", modelID: "grok-4.1", type: "openai", credentialSource: "grok", enabled: false },
+  { id: "src-c", displayName: "deepseek-chat", modelID: "deepseek-chat", type: "openai", credentialSource: "static", enabled: true },
+  { id: "src-d", displayName: "legacy", modelID: "legacy-1", type: "openai", enabled: true },
+  { id: "src-e", displayName: "claude", modelID: "claude-3", type: "anthropic", credentialSource: "unsupported", enabled: false },
+];
+const sourceGroups = groupModelsBySource(sourceAdapters);
+assertEqual(
+  sourceGroups.map((group) => [group.id, group.label, group.count]),
+  [["codex", "ChatGPT 订阅", 1], ["grok", "xAI 订阅", 1], ["static", "API 密钥", 3]],
+  "source groups follow rail order and count real models",
+);
+assertEqual(sourceGroups.map((group) => group.models.length), sourceGroups.map((group) => group.count), "group counts match their model arrays");
+assertEqual(sourceGroups[2].models.map((adapter) => adapter.id), ["src-c", "src-d", "src-e"], "unknown sources join API key and keep original order");
+assertEqual(
+  groupModelsBySource([]).map((group) => [group.id, group.count]),
+  [["codex", 0], ["grok", 0], ["static", 0]],
+  "empty adapters still return the three zero-count groups",
+);
+assertEqual(sourceGroups.reduce((sum, group) => sum + group.count, 0), sourceAdapters.length, "source counts add up to the total");
+assertEqual(filterModels(sourceAdapters, { source: "codex" }).map((adapter) => adapter.id), ["src-a"], "source filter keeps only that source");
+assertEqual(filterModels(sourceAdapters, { source: "all" }).length, sourceAdapters.length, "all source keeps the full list");
+assertEqual(
+  filterModels(sourceAdapters, { source: "static", type: "anthropic" }).map((adapter) => adapter.id),
+  ["src-e"],
+  "source and provider filters combine",
+);
+assertEqual(
+  filterModels(sourceAdapters, { source: "static", query: "deepseek" }).map((adapter) => adapter.id),
+  ["src-c"],
+  "source and search filters combine",
+);
+assertEqual(filterModels(sourceAdapters, { source: "codex", query: "no-match" }).length, 0, "search can empty a source");
+assert(!isModelSourceUnavailable([sourceAdapters[0]], { "src-a": { status: "error" } }), "error with an enabled model is not marked unavailable");
+assert(isModelSourceUnavailable([sourceAdapters[1]], { "src-b": { status: "error" } }), "error with all models disabled marks the source unavailable");
+assert(!isModelSourceUnavailable([sourceAdapters[1]], { "src-b": { status: "success" } }), "success results never mark a source unavailable");
+assert(!isModelSourceUnavailable([], { "src-b": { status: "error" } }), "an empty group is not marked unavailable");
+assert(!isModelSourceUnavailable(sourceGroups[2].models, { "src-c": { status: "error" } }), "one enabled model keeps the source available");
+assert(!isModelSourceUnavailable([sourceAdapters[1]], { other: { status: "error" } }), "errors from other adapters do not leak into the group");
 
 const cursorViewSource = readFileSync(path.join(frontendSrc, "views/CursorView.vue"), "utf8");
 assert(cursorViewSource.includes("embedded"), "CursorView supports nested access layout");

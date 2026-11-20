@@ -6,6 +6,11 @@ import { createSSRApp, h } from "vue";
 import { renderToString } from "@vue/server-renderer";
 import { createServer } from "vite";
 import {
+  buildOverviewSubscriptionAccounts,
+  formatOverviewResetLabel,
+  takeOverviewRecentRequests,
+} from "../src/components/home/asideData.js";
+import {
   formatRequestTime,
   nextRequestSort,
   requestDetailFields,
@@ -17,6 +22,68 @@ import {
 // 使用本地时间构造样本，断言不依赖测试机时区。
 function at(...parts) {
   return new Date(...parts);
+}
+
+// ── P5 右栏：订阅用量筛选与 active 优先 ──
+{
+  const codex = {
+    accounts: [
+      { accountId: "codex-ready-active", state: "ready", active: true, usedPercent: 42, resetAt: "2026-11-23T00:00:00Z" },
+      { accountId: "codex-ready-idle", state: "ready", active: false, usedPercent: 7 },
+      { accountId: "codex-auth", state: "auth_required", active: false, usedPercent: 99 },
+      { accountId: "codex-no-percent", state: "ready", active: false },
+    ],
+  };
+  const grok = [
+    { accountId: "grok-ready", state: "ready", active: false, usedPercent: 0 },
+  ];
+  const overviewAccounts = buildOverviewSubscriptionAccounts([
+    { provider: "codex", value: codex },
+    { provider: "grok", value: grok },
+    { provider: "grok", value: null },
+  ]);
+  assert.deepEqual(
+    overviewAccounts.map((item) => item.accountId),
+    ["codex-ready-active", "codex-ready-idle", "grok-ready"],
+    "仅保留 ready 且 usedPercent 有效，active 优先且保留其余原顺序",
+  );
+  assert.deepEqual(
+    overviewAccounts.map((item) => item.provider),
+    ["codex", "codex", "grok"],
+    "账号标注调用来源 provider",
+  );
+  assert.equal(overviewAccounts[0].usedPercent, 42, "百分比按原始数值展示");
+  assert.equal(overviewAccounts[0].resetAt, "2026-11-23T00:00:00Z", "重置时间来自真实字段");
+  assert.deepEqual(buildOverviewSubscriptionAccounts([{ provider: "codex", value: [] }]), [], "无账号返回空列表以显示未连接");
+  assert.deepEqual(buildOverviewSubscriptionAccounts(), [], "缺失入参不抛错");
+}
+
+// ── P5 右栏：重置时间与请求列表同口径 ──
+{
+  assert.equal(
+    formatOverviewResetLabel(at(2026, 10, 22, 16, 0)),
+    "重置 11-22 16:00",
+    "有效时间按 MM-DD HH:mm 展示，与最近请求同格式",
+  );
+  assert.equal(
+    formatOverviewResetLabel(at(2026, 0, 3, 9, 5).toISOString()),
+    formatOverviewResetLabel(at(2026, 0, 3, 9, 5)),
+    "ISO 字符串与 Date 输入得到同一本地时间",
+  );
+  assert.equal(formatOverviewResetLabel(""), "重置时间未知", "空字符串降级");
+  assert.equal(formatOverviewResetLabel(null), "重置时间未知", "null 降级");
+  assert.equal(formatOverviewResetLabel("not-a-date"), "重置时间未知", "非法时间降级");
+  assert.doesNotMatch(formatOverviewResetLabel(at(2026, 10, 22, 16, 0)), /AM|PM/, "不再使用 12 小时制区域格式");
+}
+
+// ── P5 右栏：最近请求截取不重排 ──
+{
+  const items = Array.from({ length: 6 }, (_, index) => ({ requestId: `r-${index}`, at: `2026-11-19T0${6 - index}:00:00Z` }));
+  const recent = takeOverviewRecentRequests({ items });
+  assert.deepEqual(recent.map((item) => item.requestId), ["r-0", "r-1", "r-2", "r-3"], "只取前4条并保持后端倒序");
+  assert.equal(items.length, 6, "截取不修改原数组");
+  assert.deepEqual(takeOverviewRecentRequests({ items: [] }), [], "空列表保持空态");
+  assert.deepEqual(takeOverviewRecentRequests({}), [], "缺失 items 不抛错");
 }
 
 // ── 时间格式 ──
