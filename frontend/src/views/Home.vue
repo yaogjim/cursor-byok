@@ -1,7 +1,8 @@
 <script setup>
 import Button from "@/components/ui/Button.vue";
 import Card from "@/components/ui/Card.vue";
-import HomeMetricsCard from "@/components/HomeMetricsCard.vue";
+import OverviewMetrics from "@/components/home/OverviewMetrics.vue";
+import OverviewAside from "@/components/home/OverviewAside.vue";
 import HomeAnalyticsPanel from "@/components/HomeAnalyticsPanel.vue";
 import { useMessage } from "@/composables/useMessage";
 import { showActionError } from "@/composables/useActionError";
@@ -304,8 +305,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page-shell flex h-full min-h-0 flex-col gap-4 overflow-y-auto scroll-shadow-bottom text-[var(--color-text)]">
-    <div class="grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
+  <div class="page-shell page-shell--fill home-page">
+    <div class="home-svc-line">
       <Card :padded="false" class="home-service-card flex h-full flex-col">
         <div class="ui-card-body flex flex-1 flex-col gap-2">
           <div class="flex items-center justify-between gap-3">
@@ -428,7 +429,9 @@ onBeforeUnmount(() => {
       </Card>
     </div>
 
-    <HomeMetricsCard
+    <div class="home-body">
+    <div class="home-main">
+    <OverviewMetrics
       :metrics="appState.homeMetrics"
       :loading="appState.homeMetricsLoading"
       :resetting="appState.homeMetricsResetting"
@@ -469,6 +472,9 @@ onBeforeUnmount(() => {
           @retry-activity="loadActivityDaily"
         />
       </template>
-    </HomeMetricsCard>
+    </OverviewMetrics>
+    </div>
+    <aside class="home-aside"><OverviewAside /></aside>
+    </div>
   </div>
 </template>

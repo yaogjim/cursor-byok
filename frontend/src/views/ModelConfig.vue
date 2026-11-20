@@ -36,6 +36,12 @@ import {
   modelProviderMeta,
   modelProviderTabs,
 } from "@/state/modelCatalog";
+import {
+  filterModels,
+  groupModelsBySource,
+  isModelSourceUnavailable,
+  MODEL_SOURCES,
+} from "@/state/modelSourceGrouping";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 const BATCH_TEST_CONCURRENCY = 10;
@@ -43,6 +49,8 @@ const message = useMessage();
 
 const typeTabs = computed(() => modelProviderTabs(appState.modelAdapters));
 
+const viewAxis = ref("source");
+const activeSource = ref("all");
 const activeType = ref("all");
 const searchQuery = ref("");
 const layoutMode = ref("list");
@@ -65,6 +73,39 @@ const filteredAdapters = computed(() => (
     type: activeType.value,
     query: searchQuery.value,
   })
+));
+// 来源 rail 的计数随搜索变化；搜索无命中时仍保留三个来源项。
+const searchFilteredAdapters = computed(() => (
+  filterModelAdapters(appState.modelAdapters, {
+    type: "all",
+    query: searchQuery.value,
+  })
+));
+const sourceGroups = computed(() => groupModelsBySource(searchFilteredAdapters.value));
+const railItems = computed(() => [
+  { id: "all", label: "全部", count: searchFilteredAdapters.value.length },
+  ...sourceGroups.value.map((group) => ({ id: group.id, label: group.label, count: group.count })),
+]);
+// 按厂商视图沿用原有平铺清单；按来源视图按 rail 选中项展示分组。
+const displayedGroups = computed(() => {
+  if (viewAxis.value === "vendor") {
+    return [{ id: "vendor", label: "", count: filteredAdapters.value.length, models: filteredAdapters.value }];
+  }
+  if (activeSource.value === "all") {
+    return sourceGroups.value.filter((group) => group.count > 0);
+  }
+  return sourceGroups.value.filter((group) => group.id === activeSource.value);
+});
+const hasVisibleModels = computed(() => (
+  displayedGroups.value.some((group) => group.models.length > 0)
+));
+// 拖拽只服务全局顺序：按来源视图、厂商筛选与搜索状态下禁用。
+const dragSortDisabled = computed(() => (
+  appState.configSaving
+  || batchTesting.value
+  || Boolean(searchQuery.value.trim())
+  || viewAxis.value !== "vendor"
+  || activeType.value !== "all"
 ));
 const filteredAdapterOrderKey = computed(() =>
   filteredAdapters.value.map((adapter) => adapter.id).join("\n"),
@@ -98,10 +139,18 @@ const emptyStateText = computed(() => {
   if (searchQuery.value.trim()) {
     return "没有匹配当前搜索的模型。";
   }
+  if (viewAxis.value === "source" && activeSource.value !== "all") {
+    const label = MODEL_SOURCES.find((source) => source.id === activeSource.value)?.label;
+    return `当前还没有配置任何「${label || activeSource.value}」模型。`;
+  }
   return activeType.value === "all"
     ? "当前还没有配置任何模型。"
     : `当前还没有配置任何 ${modelProviderLabel(activeType.value)} 模型。`;
 });
+
+function sourceAvatar(id) {
+  return { all: "全", codex: "C", grok: "X", static: "K" }[id] || "·";
+}
 
 watch(
   typeTabs,
@@ -189,6 +238,10 @@ function destroySortable() {
 }
 
 function syncSortable() {
+  if (viewAxis.value !== "vendor") {
+    destroySortable();
+    return;
+  }
   const element = layoutMode.value === "list" ? modelList.value : modelGrid.value;
   if (!element) {
     destroySortable();
@@ -211,7 +264,7 @@ function syncSortable() {
   }
   sortable.option(
     "disabled",
-    appState.configSaving || batchTesting.value || Boolean(searchQuery.value.trim()),
+    dragSortDisabled.value,
   );
   sortable.sort(filteredAdapters.value.map((adapter) => adapter.id), false);
 }
@@ -264,6 +317,7 @@ watch(
     modelGrid.value,
     modelList.value,
     layoutMode.value,
+    viewAxis.value,
     activeType.value,
     searchQuery.value,
     filteredAdapterOrderKey.value,
@@ -477,6 +531,18 @@ onBeforeUnmount(() => {
             >
           </label>
           <div class="center-row spread flex-wrap gap-2">
+            <div class="model-sync-control">
+              <Button
+                variant="default"
+                class="btn-sm"
+                disabled
+                aria-disabled="true"
+                disabled-reason="检查更新 · 计划中"
+              >
+                检查更新
+              </Button>
+              <span class="model-planned-badge">计划中</span>
+            </div>
             <Button
               variant="default"
               class="btn-sm"
@@ -512,7 +578,25 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="mt-3 flex flex-wrap items-center gap-2">
-          <div class="seg min-w-0 overflow-x-auto" role="tablist" aria-label="按提供商筛选">
+          <div class="seg" role="group" aria-label="分组维度">
+            <button
+              type="button"
+              :aria-pressed="viewAxis === 'source'"
+              :class="viewAxis === 'source' ? 'is-on' : ''"
+              @click="viewAxis = 'source'"
+            >
+              按来源
+            </button>
+            <button
+              type="button"
+              :aria-pressed="viewAxis === 'vendor'"
+              :class="viewAxis === 'vendor' ? 'is-on' : ''"
+              @click="viewAxis = 'vendor'"
+            >
+              按厂商
+            </button>
+          </div>
+          <div v-if="viewAxis === 'vendor'" class="seg min-w-0 overflow-x-auto" role="tablist" aria-label="按提供商筛选">
             <button
               v-for="tab in typeTabs"
               :key="tab.value"
@@ -532,7 +616,7 @@ onBeforeUnmount(() => {
               <span class="opacity-55">{{ tab.count }}</span>
             </button>
           </div>
-          <div class="seg spread" role="group" aria-label="模型视图">
+          <div class="seg spread ml-auto" role="group" aria-label="模型视图">
             <button
               type="button"
               title="列表视图"
@@ -557,179 +641,220 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div
-        v-if="filteredAdapters.length === 0"
-        class="compact-card-body flex items-center justify-center text-sm text-[var(--color-text-secondary)]"
-      >
-        {{ emptyStateText }}
-      </div>
-
-      <div
-        v-else
-        class="compact-card-body compact-card-body--flush"
-        :class="layoutMode === 'grid' ? '!p-4' : ''"
-      >
-        <div v-show="layoutMode === 'list'">
-          <div class="model-row model-head" aria-hidden="true">
-            <div>别名 / 上游 ID</div>
-            <div>提供商</div>
-            <div>测试状态</div>
-            <div>端点</div>
-            <div>操作</div>
-          </div>
-          <div ref="modelList">
-            <div
-              v-for="(adapter, index) in filteredAdapters"
-              :key="adapter.id || `${adapter.baseURL}-${adapter.modelID}-${index}`"
-              class="model-row model-sort-item group"
-              :class="adapter.enabled === false ? 'opacity-55' : ''"
-              :data-model-id="adapter.id"
-            >
-              <div class="flex min-w-0 items-start gap-2">
-                <button
-                  type="button"
-                  class="model-sort-handle mt-0.5 center-row h-[28px] w-[28px] shrink-0 touch-none cursor-grab justify-center rounded-[6px] text-[var(--color-text-muted)] outline-none hover:bg-[var(--color-surface-muted)] hover:text-[var(--color-text)] disabled:cursor-not-allowed disabled:opacity-30"
-                  :disabled="appState.configSaving || batchTesting || Boolean(searchQuery.trim())"
-                  aria-label="拖拽排序"
-                  title="拖拽排序"
-                  @click.stop
-                >
-                  <span class="icon-[icon-park-outline--drag] text-[18px]" />
-                </button>
-                <Switch
-                  standalone
-                  compact
-                  label="启用模型"
-                  :show-state="false"
-                  :enabled="adapter.enabled !== false"
-                  :disabled="appState.configSaving || batchTesting"
-                  @change="setAdapterEnabled(adapter, $event)"
-                />
-                <div class="min-w-0">
-                  <div class="truncate font-semibold">{{ adapter.displayName }}</div>
-                  <div class="truncate font-mono text-[11px] text-[var(--color-text-muted)]">{{ adapter.modelID }}</div>
-                </div>
-              </div>
-              <div
-                class="model-provider-chip"
-                :style="providerStyle(adapter)"
-              >
-                <i aria-hidden="true" />
-                {{ modelProviderMeta(adapter).label }}
-              </div>
-              <div>
-                <span
-                  class="inline-flex h-[26px] items-center rounded-full px-2.5 text-[11px] font-semibold"
-                  :class="{
-                    'bg-[var(--color-success-bg)] text-[var(--color-success-text)]': testStatusMeta(adapter).tone === 'ok',
-                    'bg-[var(--color-error-bg)] text-[var(--color-error-text)]': testStatusMeta(adapter).tone === 'err',
-                    'bg-[var(--color-info-bg)] text-[var(--color-info-text)]': testStatusMeta(adapter).tone === 'info',
-                    'bg-[var(--color-surface-muted)] text-[var(--color-text-muted)]': testStatusMeta(adapter).tone === 'off',
-                  }"
-                >
-                  {{ testStatusMeta(adapter).label }}
-                </span>
-              </div>
-              <div>
-                <span class="rounded-[6px] bg-[var(--color-surface-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-text-secondary)]">
-                  {{ adapterEndpoint(adapter) }}
-                </span>
-              </div>
-              <div class="center-row flex-nowrap justify-end gap-1">
-                <Button
-                  variant="default"
-                  class="btn-sm"
-                  :disabled="appState.configSaving || batchTesting || isAdapterTesting(adapter)"
-                  @click="handleTestModelAdapter(adapter)"
-                >
-                  {{ isAdapterTesting(adapter) ? "测试中..." : "测试" }}
-                </Button>
-                <Button variant="default" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="openEditor(appState.modelAdapters.indexOf(adapter))">编辑</Button>
-                <Button variant="text" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="handleDuplicateModelAdapter(appState.modelAdapters.indexOf(adapter))">复制</Button>
-                <Button variant="text" class="btn-sm !text-[var(--color-error-text)]" :disabled="appState.configSaving || batchTesting" @click="handleDeleteModelAdapter(appState.modelAdapters.indexOf(adapter))">删除</Button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div
-          v-show="layoutMode === 'grid'"
-          ref="modelGrid"
-          class="grid gap-4 pb-1 [grid-template-columns:repeat(auto-fill,minmax(280px,1fr))]"
-        >
-          <Card
-            v-for="(adapter, index) in filteredAdapters"
-            :key="adapter.id || `${adapter.baseURL}-${adapter.modelID}-${index}`"
-            class="model-card model-sort-item group relative flex flex-col"
-            :class="adapter.enabled === false ? 'opacity-55' : ''"
-            :data-model-id="adapter.id"
+      <div class="model-layout" :class="{ 'model-layout--single': viewAxis === 'vendor' }">
+        <nav v-if="viewAxis === 'source'" class="model-rail" aria-label="按来源筛选">
+          <h3 class="type-kicker">来源</h3>
+          <button
+            v-for="item in railItems"
+            :key="item.id"
+            type="button"
+            class="model-rail-item"
+            :class="activeSource === item.id ? 'is-on' : ''"
+            :aria-pressed="activeSource === item.id"
+            @click="activeSource = item.id"
           >
-            <button
-              type="button"
-              class="model-sort-handle absolute left-2 top-2 z-10 center-row h-[30px] w-[30px] shrink-0 touch-none cursor-grab justify-center rounded-[6px] border border-transparent bg-transparent text-transparent opacity-0 outline-none transition-[opacity,color,border-color,background-color] focus-visible:border-[#10AD5D] focus-visible:bg-[#333333] focus-visible:text-white focus-visible:opacity-100 active:cursor-grabbing group-hover:border-[#454545] group-hover:bg-[#333333] group-hover:text-white group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
-              :disabled="appState.configSaving || batchTesting || Boolean(searchQuery.trim())"
-              aria-label="拖拽排序"
-              title="拖拽排序"
-              @click.stop
+            <span class="model-rail-avatar" aria-hidden="true">{{ sourceAvatar(item.id) }}</span>
+            <span class="model-rail-name">{{ item.label }} <b class="type-num">{{ item.count }}</b></span>
+          </button>
+        </nav>
+        <div class="model-main">
+          <div
+            v-if="!hasVisibleModels"
+            class="compact-card-body flex items-center justify-center text-sm text-[var(--color-text-secondary)]"
+          >
+            {{ emptyStateText }}
+          </div>
+          <div
+            v-else
+            class="compact-card-body compact-card-body--flush"
+            :class="layoutMode === 'grid' ? '!p-4' : ''"
+          >
+            <div v-show="layoutMode === 'list'">
+              <div v-if="viewAxis === 'vendor'" class="model-row model-head" aria-hidden="true">
+                <div>别名 / 上游 ID</div>
+                <div>提供商</div>
+                <div>测试状态</div>
+                <div>端点</div>
+                <div>操作</div>
+              </div>
+              <div :key="`list-${viewAxis}`" ref="modelList">
+                <template v-for="group in displayedGroups" :key="group.id">
+                  <div v-if="viewAxis === 'source'" class="model-group-head">
+                    <h3 class="model-group-title">{{ group.label }}</h3>
+                    <span class="model-group-count type-num">{{ group.count }} 个</span>
+                    <span
+                      v-if="isModelSourceUnavailable(group.models, appState.modelAdapterTestResults)"
+                      class="model-group-warning"
+                      role="status"
+                    >不可用 · 请在接入页确认凭据</span>
+                  </div>
+                  <div
+                    v-for="adapter in group.models"
+                    :key="adapter.id || `${adapter.baseURL}-${adapter.modelID}-${adapter.displayName}`"
+                    class="model-row model-sort-item group"
+                    :class="adapter.enabled === false ? 'opacity-55' : ''"
+                    :data-model-id="adapter.id"
+                  >
+                    <div class="flex min-w-0 items-start gap-2">
+                      <button
+                        type="button"
+                        class="model-sort-handle mt-0.5 center-row h-[28px] w-[28px] shrink-0 touch-none cursor-grab justify-center rounded-[6px] text-[var(--color-text-muted)] outline-none hover:bg-[var(--color-surface-muted)] hover:text-[var(--color-text)] disabled:cursor-not-allowed disabled:opacity-30"
+                        :disabled="dragSortDisabled"
+                        aria-label="拖拽排序"
+                        title="拖拽排序"
+                        @click.stop
+                      >
+                        <span class="icon-[icon-park-outline--drag] text-[18px]" />
+                      </button>
+                      <Switch
+                        standalone
+                        compact
+                        label="启用模型"
+                        :show-state="false"
+                        :enabled="adapter.enabled !== false"
+                        :disabled="appState.configSaving || batchTesting"
+                        @change="setAdapterEnabled(adapter, $event)"
+                      />
+                      <div class="min-w-0">
+                        <div class="truncate font-semibold">{{ adapter.displayName }}</div>
+                        <div class="truncate font-mono text-[11px] text-[var(--color-text-muted)]">{{ adapter.modelID }}</div>
+                      </div>
+                    </div>
+                    <div
+                      class="model-provider-chip"
+                      :style="providerStyle(adapter)"
+                    >
+                      <i aria-hidden="true" />
+                      {{ modelProviderMeta(adapter).label }}
+                    </div>
+                    <div>
+                      <span
+                        class="inline-flex h-[26px] items-center rounded-full px-2.5 text-[11px] font-semibold"
+                        :class="{
+                          'bg-[var(--color-success-bg)] text-[var(--color-success-text)]': testStatusMeta(adapter).tone === 'ok',
+                          'bg-[var(--color-error-bg)] text-[var(--color-error-text)]': testStatusMeta(adapter).tone === 'err',
+                          'bg-[var(--color-info-bg)] text-[var(--color-info-text)]': testStatusMeta(adapter).tone === 'info',
+                          'bg-[var(--color-surface-muted)] text-[var(--color-text-muted)]': testStatusMeta(adapter).tone === 'off',
+                        }"
+                      >
+                        {{ testStatusMeta(adapter).label }}
+                      </span>
+                    </div>
+                    <div>
+                      <span class="rounded-[6px] bg-[var(--color-surface-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-text-secondary)]">
+                        {{ adapterEndpoint(adapter) }}
+                      </span>
+                    </div>
+                    <div class="center-row flex-nowrap justify-end gap-1">
+                      <Button
+                        variant="default"
+                        class="btn-sm"
+                        :disabled="appState.configSaving || batchTesting || isAdapterTesting(adapter)"
+                        @click="handleTestModelAdapter(adapter)"
+                      >
+                        {{ isAdapterTesting(adapter) ? "测试中..." : "测试" }}
+                      </Button>
+                      <Button variant="default" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="openEditor(appState.modelAdapters.indexOf(adapter))">编辑</Button>
+                      <Button variant="text" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="handleDuplicateModelAdapter(appState.modelAdapters.indexOf(adapter))">复制</Button>
+                      <Button variant="text" class="btn-sm !text-[var(--color-error-text)]" :disabled="appState.configSaving || batchTesting" @click="handleDeleteModelAdapter(appState.modelAdapters.indexOf(adapter))">删除</Button>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <div
+              :key="`grid-${viewAxis}`"
+              v-show="layoutMode === 'grid'"
+              ref="modelGrid"
+              class="grid gap-4 pb-1 [grid-template-columns:repeat(auto-fill,minmax(280px,1fr))]"
             >
-              <span class="icon-[icon-park-outline--drag] text-[20px]" />
-            </button>
-            <div class="model-card-body flex flex-1 flex-col gap-2.5">
-              <div class="flex items-start justify-between gap-3">
-                <div class="min-w-0 flex-1">
-                  <div class="truncate text-base font-bold text-[var(--color-text)]" :title="adapter.displayName">{{ adapter.displayName }}</div>
-                  <div class="mt-0.5 truncate text-[11.5px] text-[var(--color-text-muted)]" :title="adapter.modelID">{{ adapter.modelID }}</div>
+              <template v-for="group in displayedGroups" :key="group.id">
+                <div v-if="viewAxis === 'source'" class="model-group-head model-group-head--grid">
+                  <h3 class="model-group-title">{{ group.label }}</h3>
+                  <span class="model-group-count type-num">{{ group.count }} 个</span>
+                  <span
+                    v-if="isModelSourceUnavailable(group.models, appState.modelAdapterTestResults)"
+                    class="model-group-warning"
+                    role="status"
+                  >不可用 · 请在接入页确认凭据</span>
                 </div>
-                <Switch
-                  standalone
-                  compact
-                  label="启用模型"
-                  :show-state="false"
-                  :enabled="adapter.enabled !== false"
-                  :disabled="appState.configSaving || batchTesting"
-                  @change="setAdapterEnabled(adapter, $event)"
-                />
-              </div>
-
-              <div class="flex min-w-0 items-center justify-between gap-2">
-                <span
-                  class="model-provider-chip"
-                  :style="providerStyle(adapter)"
+                <Card
+                  v-for="adapter in group.models"
+                  :key="adapter.id || `${adapter.baseURL}-${adapter.modelID}-${adapter.displayName}`"
+                  class="model-card model-sort-item group relative flex flex-col"
+                  :class="adapter.enabled === false ? 'opacity-55' : ''"
+                  :data-model-id="adapter.id"
                 >
-                  <i aria-hidden="true" />
-                  <span>{{ modelProviderMeta(adapter).label }}</span>
-                </span>
-                <span
-                  class="truncate whitespace-nowrap rounded-[6px] bg-[var(--color-surface-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-text-secondary)]"
-                  :title="adapterEndpoint(adapter)"
-                >
-                  {{ adapterEndpoint(adapter) }}
-                </span>
-              </div>
+                  <button
+                    type="button"
+                    class="model-sort-handle absolute left-2 top-2 z-10 center-row h-[30px] w-[30px] shrink-0 touch-none cursor-grab justify-center rounded-[6px] border border-transparent bg-transparent text-transparent opacity-0 outline-none transition-[opacity,color,border-color,background-color] focus-visible:border-[#10AD5D] focus-visible:bg-[#333333] focus-visible:text-white focus-visible:opacity-100 active:cursor-grabbing group-hover:border-[#454545] group-hover:bg-[#333333] group-hover:text-white group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
+                    :disabled="dragSortDisabled"
+                    aria-label="拖拽排序"
+                    title="拖拽排序"
+                    @click.stop
+                  >
+                    <span class="icon-[icon-park-outline--drag] text-[20px]" />
+                  </button>
+                  <div class="model-card-body flex flex-1 flex-col gap-2.5">
+                    <div class="flex items-start justify-between gap-3">
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate text-base font-bold text-[var(--color-text)]" :title="adapter.displayName">{{ adapter.displayName }}</div>
+                        <div class="mt-0.5 truncate text-[11.5px] text-[var(--color-text-muted)]" :title="adapter.modelID">{{ adapter.modelID }}</div>
+                      </div>
+                      <Switch
+                        standalone
+                        compact
+                        label="启用模型"
+                        :show-state="false"
+                        :enabled="adapter.enabled !== false"
+                        :disabled="appState.configSaving || batchTesting"
+                        @change="setAdapterEnabled(adapter, $event)"
+                      />
+                    </div>
 
-              <ModelAdapterTestCard
-                inline
-                title="测试"
-                empty-text="未测试"
-                :result="getAdapterTestResult(adapter)"
-              />
-            </div>
+                    <div class="flex min-w-0 items-center justify-between gap-2">
+                      <span
+                        class="model-provider-chip"
+                        :style="providerStyle(adapter)"
+                      >
+                        <i aria-hidden="true" />
+                        <span>{{ modelProviderMeta(adapter).label }}</span>
+                      </span>
+                      <span
+                        class="truncate whitespace-nowrap rounded-[6px] bg-[var(--color-surface-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-text-secondary)]"
+                        :title="adapterEndpoint(adapter)"
+                      >
+                        {{ adapterEndpoint(adapter) }}
+                      </span>
+                    </div>
 
-            <div class="model-card-foot center-row shrink-0 justify-end gap-1.5 border-t border-[var(--color-border)]">
-              <Button
-                variant="default"
-                class="btn-sm"
-                :disabled="appState.configSaving || batchTesting || isAdapterTesting(adapter)"
-                @click="handleTestModelAdapter(adapter)"
-              >
-                {{ isAdapterTesting(adapter) ? "测试中..." : "测试" }}
-              </Button>
-              <Button variant="default" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="openEditor(appState.modelAdapters.indexOf(adapter))">编辑</Button>
-              <Button variant="text" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="handleDuplicateModelAdapter(appState.modelAdapters.indexOf(adapter))">复制</Button>
-              <Button variant="text" class="btn-sm !text-[var(--color-error-text)]" :disabled="appState.configSaving || batchTesting"
-                @click="handleDeleteModelAdapter(appState.modelAdapters.indexOf(adapter))">删除</Button>
+                    <ModelAdapterTestCard
+                      inline
+                      title="测试"
+                      empty-text="未测试"
+                      :result="getAdapterTestResult(adapter)"
+                    />
+                  </div>
+
+                  <div class="model-card-foot center-row shrink-0 justify-end gap-1.5 border-t border-[var(--color-border)]">
+                    <Button
+                      variant="default"
+                      class="btn-sm"
+                      :disabled="appState.configSaving || batchTesting || isAdapterTesting(adapter)"
+                      @click="handleTestModelAdapter(adapter)"
+                    >
+                      {{ isAdapterTesting(adapter) ? "测试中..." : "测试" }}
+                    </Button>
+                    <Button variant="default" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="openEditor(appState.modelAdapters.indexOf(adapter))">编辑</Button>
+                    <Button variant="text" class="btn-sm" :disabled="appState.configSaving || batchTesting" @click="handleDuplicateModelAdapter(appState.modelAdapters.indexOf(adapter))">复制</Button>
+                    <Button variant="text" class="btn-sm !text-[var(--color-error-text)]" :disabled="appState.configSaving || batchTesting"
+                      @click="handleDeleteModelAdapter(appState.modelAdapters.indexOf(adapter))">删除</Button>
+                  </div>
+                </Card>
+              </template>
             </div>
-          </Card>
+          </div>
         </div>
       </div>
       <div class="config-action-bar">

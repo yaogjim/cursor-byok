@@ -87,6 +87,9 @@ watch(
 );
 
 const accessTabTo = computed(() => accessRouteLocation(lastAccessClient.value));
+const appVersionLabel = computed(() => (
+  appState.appVersion ? `v${appState.appVersion}` : ""
+));
 
 const navItems = computed(() => [
   {
@@ -94,14 +97,12 @@ const navItems = computed(() => [
     to: "/",
     label: "总览",
     title: "数据概览",
-    icon: "icon-[mdi--home-outline]",
   },
   {
     path: ACCESS_PATH,
     to: accessTabTo.value,
     label: "接入",
     title: "接入中心",
-    icon: "icon-[mdi--lightning-bolt-outline]",
     badge: accessConnectedCount.value > 0 ? `${accessConnectedCount.value} 已接入` : "",
     dirty: Boolean(configSectionDirty.access),
   },
@@ -110,7 +111,6 @@ const navItems = computed(() => [
     to: "/models",
     label: "模型",
     title: "上游模型",
-    icon: "icon-[mdi--server-outline]",
     badge: String((appState.modelAdapters || []).length),
     dirty: Boolean(configSectionDirty.models),
   },
@@ -119,10 +119,13 @@ const navItems = computed(() => [
     to: "/settings",
     label: "设置",
     title: "系统设置",
-    icon: "icon-[mdi--cog-outline]",
     dirty: Boolean(configSectionDirty.settings),
   },
 ]);
+
+function navTitle(item) {
+  return item.badge ? `${item.title} · ${item.badge}` : item.title;
+}
 
 function isNavActive(item) {
   return route.path === item.path;
@@ -195,7 +198,10 @@ onUnmounted(() => {
     >
       <div class="app-brand shrink-0">
         <div class="app-brand-mark" aria-hidden="true">C</div>
-        <div class="app-brand-name">Cursor 助手</div>
+        <div class="app-brand-text">
+          <div class="app-brand-name">Cursor 助手</div>
+          <div v-if="appVersionLabel" class="app-brand-version">{{ appVersionLabel }}</div>
+        </div>
       </div>
 
       <nav class="app-tabs relative z-10" aria-label="主导航" style="--wails-draggable: no-drag">
@@ -203,12 +209,11 @@ onUnmounted(() => {
           v-for="item in navItems"
           :key="item.path"
           :to="item.to"
-          :title="item.title"
+          :title="navTitle(item)"
           class="app-tab"
           :class="isNavActive(item) ? 'is-active' : ''"
           :aria-current="isNavActive(item) ? 'page' : undefined"
         >
-          <span :class="[item.icon, 'text-[17px]']" aria-hidden="true" />
           <span>{{ item.label }}</span>
           <span v-if="item.badge" class="app-tab-tag" :class="item.path === ACCESS_PATH && accessConnectedCount > 0 ? 'is-live' : ''">
             {{ item.badge }}
@@ -240,7 +245,7 @@ onUnmounted(() => {
         >
           <button
             type="button"
-            class="text-[20px] center-row justify-center w-[30px] h-[23px] rounded-[4px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)] cursor-pointer"
+            class="app-win-btn"
             aria-label="最小化"
             @click="minimizeWindow"
           >
@@ -248,7 +253,7 @@ onUnmounted(() => {
           </button>
           <button
             type="button"
-            class="text-[20px] center-row justify-center w-[30px] h-[23px] rounded-[4px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)] cursor-pointer"
+            class="app-win-btn"
             aria-label="关闭"
             @click="closeWindow"
           >

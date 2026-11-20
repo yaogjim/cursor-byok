@@ -249,7 +249,7 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
     <div class="flex flex-col gap-3">
       <div class="page-title-row">
         <div class="page-title-block">
-          <h2 class="page-title">使用分析</h2>
+          <h2 class="page-title">总览</h2>
         </div>
         <div
           class="flex min-w-0 flex-wrap items-center justify-end gap-2"
@@ -312,11 +312,21 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
         </div>
       </div>
 
-      <div class="ui-card ui-card--flush">
-        <div
-          class="ui-card-body grid grid-cols-2 gap-4 min-[900px]:grid-cols-5"
-        >
-        <div class="flex min-h-0 min-w-0 flex-col justify-between gap-1">
+      <section class="home-hero" aria-label="本次会话概况">
+        <div>
+          <div class="type-kicker">缓存命中率 · {{ selectedCacheRateModeLabel }}</div>
+          <div class="home-hero-number type-num">{{ selectedCacheHitRate == null ? '—' : formatRateLabel(selectedCacheHitRate) }}</div>
+          <p class="home-muted">有效 {{ formatInteger(metrics.validTurnsTotal) }} / 异常 {{ formatInteger(metrics.invalidTurnsTotal) }} 轮对话</p>
+        </div>
+        <div class="home-hero-summary">
+          <div class="type-kicker">本次会话价值 · 估算</div>
+          <strong class="type-num">{{ formatUSD(estimatedTokenCost.total) }}</strong>
+          <p class="home-muted">缓存读取 {{ formatCompactInteger(cacheReadTokensTotal) }} Token<br>缓存写入 {{ formatCompactInteger(cacheWriteTokensTotal) }} Token</p>
+        </div>
+      </section>
+      <div>
+        <div class="home-rate-control">
+        <div class="home-rate-chart">
           <div class="center-row justify-start gap-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
             <span>缓存命中率</span>
             <Tooltip>
@@ -343,7 +353,9 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
           </div>
           <CacheHitRateChart :rate="selectedCacheHitRate" />
         </div>
-
+        <p class="home-muted">{{ cacheTooltipContent }}</p>
+        </div>
+        <div class="home-kpis">
         <div class="flex min-h-0 min-w-0 flex-col justify-between gap-1">
           <div class="center-row justify-start gap-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
             <span>对话轮次</span>
@@ -425,10 +437,7 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
               {{ formatUSD(estimatedTokenCost.total) }}
             </div>
             <div class="mt-1 text-[11px] leading-4 text-[var(--color-text-faint)]">
-              缓存读写
-              <span :title="formatUSD(estimatedTokenCost.cacheRead + estimatedTokenCost.cacheWrite)">
-                {{ formatUSD(estimatedTokenCost.cacheRead + estimatedTokenCost.cacheWrite) }}
-              </span>
+              固定单价估算 · 非实际账单
             </div>
           </div>
         </div>

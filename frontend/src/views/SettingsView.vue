@@ -1,8 +1,9 @@
 <script setup>
 import Button from "@/components/ui/Button.vue";
-import Card from "@/components/ui/Card.vue";
 import LocaleSelect from "@/components/LocaleSelect.vue";
 import Select from "@/components/ui/Select.vue";
+import SegmentedControl from "@/components/ui/SegmentedControl.vue";
+import PalettePicker from "@/components/ui/PalettePicker.vue";
 import Switch from "@/components/ui/Switch.vue";
 import Input from "@/components/ui/Input.vue";
 import { useMessage } from "@/composables/useMessage";
@@ -20,12 +21,15 @@ import {
   reloadUserConfig,
   setLaunchAtLogin,
   syncLogCaptureStatus,
-  THEME_OPTIONS,
   toUserError,
 } from "@/state/appState";
 import { computed, onMounted, ref } from "vue";
 
-const themeOptions = THEME_OPTIONS;
+const themeOptions = [
+  { value: "system", label: "跟随系统" },
+  { value: "light", label: "亮色" },
+  { value: "dark", label: "暗色" },
+];
 const settingsPanel = ref("basic");
 const settingsSections = [
   { id: "basic", label: "基本设置" },
@@ -166,12 +170,11 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="page-shell page-shell--fill gap-3 text-[var(--color-text)]">
-    <div class="page-title-row">
-      <div class="page-title-block">
-        <h2 class="page-title">系统设置</h2>
-      </div>
-      <div class="seg shrink-0" role="group" aria-label="设置分组">
+  <div class="page-shell page-shell--fill settings-page">
+    <div class="settings-body">
+      <aside class="settings-rail">
+        <div class="type-kicker">系统设置</div>
+        <div class="settings-navigation" role="group" aria-label="设置分组">
         <button
           v-for="section in settingsSections"
           :key="section.id"
@@ -182,41 +185,39 @@ onMounted(async () => {
         >
           {{ section.label }}
         </button>
-      </div>
-    </div>
-
-    <Card v-show="settingsPanel === 'basic'" :padded="false" class="compact-card min-h-0 flex-1">
-      <div class="compact-card-body">
-        <div class="card-h">
-          <div>
-            <h2 class="card-title">基本设置</h2>
-            <div class="card-sub">界面偏好、启动窗口、广告与更新</div>
-          </div>
         </div>
-        <div class="grid2">
-          <div class="field">
-            <span class="field-l">界面语言</span>
-            <LocaleSelect wrapper-class="w-full" />
-            <span class="field-h">多语言界面将在后续版本提供</span>
-          </div>
-          <div class="field">
-            <span class="field-l">界面主题</span>
-            <Select
-              v-model="appState.appearanceTheme"
-              :options="themeOptions"
-              placeholder="选择主题"
-            />
-            <span class="field-h">保存后同步应用到所有客户端窗口</span>
-          </div>
-        </div>
-        <div class="hr" />
-        <div class="grid2" style="column-gap: 32px">
+        <p class="settings-hint">点击即时应用，保存设置后保留</p>
+      </aside>
+      <div class="settings-detail">
+      <div class="settings-document">
+      <section v-show="settingsPanel === 'basic'" aria-labelledby="settings-basic-title">
+        <header class="settings-heading">
           <div>
-            <div class="setting-t" style="margin-bottom: 4px">启动与窗口</div>
-            <div v-if="appState.platform === 'darwin'" class="setting-row">
-              <div class="setting-l">
-                <div class="setting-t">登录时启动</div>
-                <div class="setting-s">{{ loginItemDescription }}</div>
+            <h1 id="settings-basic-title" class="settings-title">基本设置</h1>
+            <p class="settings-description">界面偏好、启动窗口、广告与更新</p>
+          </div>
+        </header>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">01</span><span class="type-section">外观与语言</span></h2>
+          <div class="settings-row">
+            <div class="settings-label"><b>界面语言</b><p>多语言界面将在后续版本提供</p></div>
+            <div class="settings-control"><LocaleSelect /></div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label"><b>界面主题</b><p>点击即时应用，保存设置后保留</p></div>
+            <div class="settings-control"><SegmentedControl v-model="appState.appearanceTheme" :options="themeOptions" label="界面外观" /></div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label"><b>界面配色</b><p>点击即时应用，保存设置后保留</p></div>
+            <div class="settings-control"><PalettePicker v-model="appState.appearancePalette" :theme="appState.effectiveAppearanceTheme" /></div>
+          </div>
+        </section>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">02</span><span class="type-section">启动与窗口</span></h2>
+            <div v-if="appState.platform === 'darwin'" class="settings-row">
+              <div class="settings-label">
+                <div class="settings-label-title">登录时启动</div>
+                <div class="settings-description">{{ loginItemDescription }}</div>
               </div>
               <Switch
                 standalone
@@ -226,10 +227,10 @@ onMounted(async () => {
                 @change="handleLoginItemChange"
               />
             </div>
-            <div class="setting-row">
-              <div class="setting-l">
-                <div class="setting-t">关闭窗口后继续运行</div>
-                <div class="setting-s">关闭窗口时隐藏到托盘并保持代理运行；关闭此项后，关闭窗口将退出应用</div>
+            <div class="settings-row">
+              <div class="settings-label">
+                <div class="settings-label-title">关闭窗口后继续运行</div>
+                <div class="settings-description">关闭窗口时隐藏到托盘并保持代理运行；关闭此项后，关闭窗口将退出应用</div>
               </div>
               <Switch
                 standalone
@@ -239,10 +240,10 @@ onMounted(async () => {
                 @change="appState.exitOnWindowClose = !$event"
               />
             </div>
-            <div v-if="appState.platform === 'darwin'" class="setting-row">
-              <div class="setting-l">
-                <div class="setting-t">在 Dock 中显示图标</div>
-                <div class="setting-s">开启后在 Dock 和 Cmd+Tab 中显示应用；点击 Dock 图标可恢复隐藏的窗口</div>
+            <div v-if="appState.platform === 'darwin'" class="settings-row">
+              <div class="settings-label">
+                <div class="settings-label-title">在 Dock 中显示图标</div>
+                <div class="settings-description">开启后在 Dock 和 Cmd+Tab 中显示应用；点击 Dock 图标可恢复隐藏的窗口</div>
               </div>
               <Switch
                 standalone
@@ -252,10 +253,10 @@ onMounted(async () => {
                 @change="appState.showDockIcon = $event"
               />
             </div>
-            <div class="setting-row">
-              <div class="setting-l">
-                <div class="setting-t">启动时隐藏主窗口</div>
-                <div class="setting-s">启动后只保留托盘入口；可从托盘或 Dock 恢复窗口</div>
+            <div class="settings-row">
+              <div class="settings-label">
+                <div class="settings-label-title">启动时隐藏主窗口</div>
+                <div class="settings-description">启动后只保留托盘入口；可从托盘或 Dock 恢复窗口</div>
               </div>
               <Switch
                 standalone
@@ -265,10 +266,10 @@ onMounted(async () => {
                 @change="appState.hideWindowOnStartup = $event"
               />
             </div>
-          </div>
-          <div>
-            <div class="setting-t" style="margin-bottom: 4px">内容与更新</div>
-            <div class="setting-row">
+        </section>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">03</span><span class="type-section">内容与更新</span></h2>
+            <div class="settings-row">
               <Switch
                 compact
                 :show-state="false"
@@ -279,7 +280,7 @@ onMounted(async () => {
                 disabled
               />
             </div>
-            <div class="setting-row">
+            <div class="settings-row">
               <Switch
                 compact
                 :show-state="false"
@@ -291,17 +292,14 @@ onMounted(async () => {
                 @change="appState.updateCheckOnStartup = $event"
               />
             </div>
-          </div>
-        </div>
-      </div>
-    </Card>
+        </section>
+      </section>
 
-    <Card v-show="settingsPanel === 'logs'" :padded="false" class="compact-card min-h-0 flex-1">
-      <div class="compact-card-body">
-        <div class="card-h">
+      <section v-show="settingsPanel === 'logs'" aria-labelledby="settings-logs-title">
+        <header class="settings-heading">
           <div>
-            <h2 class="card-title">会话与日志</h2>
-            <div class="card-sub">采集级别、容量控制与日志维护</div>
+            <h1 id="settings-logs-title" class="settings-title">会话与日志</h1>
+            <p class="settings-description">采集级别、容量控制与日志维护</p>
           </div>
           <span
             class="status-pill"
@@ -310,10 +308,11 @@ onMounted(async () => {
             <i aria-hidden="true" />
             {{ appState.logCaptureStatus.enabled ? "采集中" : "采集未运行" }}
           </span>
-        </div>
-
-        <div class="grid3">
-          <label class="field">
+        </header>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">01</span><span class="type-section">采集与容量</span></h2>
+        <div class="settings-fields">
+          <label class="settings-field-row">
             <span class="field-l">日志采集</span>
             <Select
               v-model="appState.observabilityMode"
@@ -322,7 +321,7 @@ onMounted(async () => {
             />
             <span class="field-h">warning/error 始终保存</span>
           </label>
-          <label class="field">
+          <label class="settings-field-row">
             <span class="field-l">保留天数</span>
             <input
               v-model.number="appState.observabilityRetentionDays"
@@ -335,7 +334,7 @@ onMounted(async () => {
             >
             <span class="field-h">范围 1–90 天</span>
           </label>
-          <label class="field">
+          <label class="settings-field-row">
             <span class="field-l">最大空间</span>
             <input
               v-model.number="appState.observabilityMaxDiskMB"
@@ -357,7 +356,10 @@ onMounted(async () => {
           完整调试日志可能包含 Prompt、源码片段、diff 和工具输入输出，仅应在排障期间开启。凭据仍会在写盘前强制清洗。
         </div>
 
-        <div class="note plain mt-3">
+        </section>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">02</span><span class="type-section">状态与目录</span></h2>
+        <div class="settings-note">
           <span class="icon-[mdi--folder-outline] text-[15px] shrink-0" aria-hidden="true" />
           <span>
             <span class="mono-chip">{{ appState.logCaptureStatus.logsRoot || "~/.cursor-local-assistant-v2/logs" }}</span>
@@ -386,10 +388,13 @@ onMounted(async () => {
           {{ appState.logCaptureStatus.appLogDropped }} 条
         </div>
 
-        <div class="setting-row">
-          <div class="setting-l">
-            <div class="setting-t">日志维护</div>
-            <div class="setting-s">刷新采集状态、打开目录或按当前策略清理</div>
+        </section>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">03</span><span class="type-section">日志维护</span></h2>
+        <div class="settings-row">
+          <div class="settings-label">
+            <div class="settings-label-title">日志维护</div>
+            <div class="settings-description">刷新采集状态、打开目录或按当前策略清理</div>
           </div>
           <div class="row-inline">
             <Button class="btn-sm" :disabled="appState.logCaptureLoading" @click="syncLogCaptureStatus">
@@ -402,10 +407,10 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="setting-row">
-          <div class="setting-l">
-            <div class="setting-t text-[var(--color-text-muted)]">立即清空全部日志</div>
-            <div class="setting-s">不受保留策略影响，立即删除所有日志，包括当前采集会话；清空后立即开始新会话</div>
+        <div class="settings-row">
+          <div class="settings-label">
+            <div class="settings-label-title text-[var(--color-text-muted)]">立即清空全部日志</div>
+            <div class="settings-description">不受保留策略影响，立即删除所有日志，包括当前采集会话；清空后立即开始新会话</div>
           </div>
           <Button
             variant="default"
@@ -416,18 +421,19 @@ onMounted(async () => {
             {{ appState.logClearRunning ? "清空中..." : "清空全部" }}
           </Button>
         </div>
-      </div>
-    </Card>
+        </section>
+      </section>
 
-    <Card v-show="settingsPanel === 'network'" :padded="false" class="compact-card min-h-0">
-      <div class="compact-card-body flex flex-col gap-3">
-        <div class="flex items-start justify-between gap-3">
+      <section v-show="settingsPanel === 'network'" aria-labelledby="settings-network-title">
+        <header class="settings-heading">
           <div>
-            <h2 class="card-title">网络与请求</h2>
-            <div class="card-sub">上游请求与只读 Task 恢复策略</div>
+            <h1 id="settings-network-title" class="settings-title">网络与请求</h1>
+            <p class="settings-description">上游请求与只读 Task 恢复策略</p>
           </div>
-        </div>
-        <div class="setting-row is-planned" inert>
+        </header>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">01</span><span class="type-section">请求与恢复策略</span></h2>
+        <div class="settings-row is-planned" inert>
           <Switch
             compact
             :show-state="false"
@@ -438,7 +444,10 @@ onMounted(async () => {
             disabled
           />
         </div>
-        <div class="setting-row">
+        </section>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">02</span><span class="type-section">出站代理</span></h2>
+        <div class="settings-row">
           <Switch
             compact
             :show-state="false"
@@ -450,7 +459,7 @@ onMounted(async () => {
             @change="appState.outboundProxy.enabled = $event"
           />
         </div>
-        <label class="field">
+        <label class="settings-field-row">
           <span class="field-l">代理 URL</span>
           <Input
             v-model="appState.outboundProxy.url"
@@ -461,31 +470,37 @@ onMounted(async () => {
           />
           <span class="field-h">仅在启用时校验协议；支持标准 URL 认证。关闭时保留输入但不使用。</span>
         </label>
-        <div class="setting-row is-planned" inert>
-          <div>
+        </section>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">03</span><span class="type-section">请求选项 <span class="badge-soon">计划中</span></span></h2>
+        <div class="settings-row is-planned" inert>
+          <div class="settings-label">
             <div class="text-sm font-medium text-[var(--color-text-muted)]">请求超时（秒）</div>
             <div class="text-xs text-[var(--color-text-muted)]">上游请求的全局超时时间</div>
           </div>
           <input class="h-10 w-20 rounded-[10px] border border-[var(--color-border)] bg-[var(--color-surface-muted)] px-3 text-sm" type="number" value="30" disabled>
         </div>
-        <div class="setting-row is-planned" inert>
-          <div>
+        <div class="settings-row is-planned" inert>
+          <div class="settings-label">
             <div class="text-sm font-medium text-[var(--color-text-muted)]">跳过 SSL 验证</div>
             <div class="text-xs text-[var(--color-text-muted)]">仅用于开发或自签名证书</div>
           </div>
           <button type="button" class="relative inline-flex h-[22px] w-[40px] shrink-0 rounded-full bg-[var(--color-border-strong)] opacity-55" disabled aria-label="跳过 SSL 验证，计划中" />
         </div>
-      </div>
-    </Card>
+        </section>
+      </section>
 
-    <Card v-show="settingsPanel === 'recovery'" :padded="false" class="compact-card min-h-0">
-      <div class="compact-card-body flex flex-col gap-3">
-        <div>
-          <h2 class="card-title">数据与恢复</h2>
-          <div class="card-sub">低频维护与恢复操作</div>
-        </div>
-        <div class="setting-row is-planned" inert>
+      <section v-show="settingsPanel === 'recovery'" aria-labelledby="settings-recovery-title">
+        <header class="settings-heading">
           <div>
+            <h1 id="settings-recovery-title" class="settings-title">数据与恢复</h1>
+            <p class="settings-description">低频维护与恢复操作</p>
+          </div>
+        </header>
+        <section class="settings-group">
+          <h2 class="settings-group-title"><span class="type-num">01</span><span class="type-section">恢复设置</span></h2>
+        <div class="settings-row is-planned" inert>
+          <div class="settings-label">
             <div class="flex items-center gap-2 text-sm font-medium text-[var(--color-text-muted)]">
               重置所有设置 <span class="badge-soon">计划中</span>
             </div>
@@ -493,8 +508,11 @@ onMounted(async () => {
           </div>
           <Button disabled>重置设置</Button>
         </div>
+        </section>
+      </section>
       </div>
-    </Card>
+      </div>
+    </div>
 
     <div class="config-action-bar">
       <span
