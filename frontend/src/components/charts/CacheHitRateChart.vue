@@ -85,8 +85,8 @@ const chartTheme = computed(() => {
   void appState.appearanceTheme;
   void appState.effectiveAppearanceTheme;
   return {
-    success: readThemeColor("--color-chart-success", "rgb(74 222 128)"),
-    track: readThemeColor("--color-chart-track", "rgb(215 222 232)"),
+    success: readThemeColor("--c-rate", "#6b5a8e"),
+    track: readThemeColor("--line-soft", "#e9e2d2"),
   };
 });
 

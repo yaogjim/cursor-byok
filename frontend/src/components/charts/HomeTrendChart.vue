@@ -33,7 +33,7 @@ const ariaLabel = computed(() => {
   }
   const totalInput = points.reduce((sum, point) => sum + point.inputTokens, 0);
   const totalOutput = points.reduce((sum, point) => sum + point.outputTokens, 0);
-  return `Token 使用趋势，Input ${formatCompactInteger(totalInput)}，Output ${formatCompactInteger(totalOutput)}，命中率使用独立百分比轴`;
+  return `Token 使用趋势，Prompt ${formatCompactInteger(totalInput)}，Output ${formatCompactInteger(totalOutput)}，命中率使用独立百分比轴`;
 });
 
 function readThemeColor(name, fallback) {
@@ -48,9 +48,14 @@ const chartTheme = computed(() => {
   void appState.appearanceTheme;
   void appState.effectiveAppearanceTheme;
   return {
-    text: readThemeColor("--color-text-muted", "#6b7280"),
-    grid: readThemeColor("--color-border", "#e8ecef"),
-    surface: readThemeColor("--color-surface", "#ffffff"),
+    text: readThemeColor("--ink-3", "#6c6454"),
+    grid: readThemeColor("--line", "#e0d8c6"),
+    surface: readThemeColor("--paper-raised", "#fbf8f1"),
+    prompt: readThemeColor("--c-prompt", "#3c5f86"),
+    output: readThemeColor("--c-output", "#9b3c2c"),
+    cacheWrite: readThemeColor("--c-cache-w", "#a8802e"),
+    cacheRead: readThemeColor("--c-cache-r", "#2e7d8a"),
+    rate: readThemeColor("--c-rate", "#6b5a8e"),
   };
 });
 
@@ -58,11 +63,11 @@ const chartData = computed(() => ({
   labels: series.value.map((point) => point.label),
   datasets: [
     {
-      label: "Input",
+      label: "Prompt",
       data: series.value.map((point) => point.inputTokens),
       yAxisID: "tokens",
-      borderColor: "#3B82F6",
-      backgroundColor: "#3B82F6",
+      borderColor: chartTheme.value.prompt,
+      backgroundColor: chartTheme.value.prompt,
       borderWidth: 2,
       pointRadius: 0,
       tension: 0.25,
@@ -71,8 +76,8 @@ const chartData = computed(() => ({
       label: "Output",
       data: series.value.map((point) => point.outputTokens),
       yAxisID: "tokens",
-      borderColor: "#10B981",
-      backgroundColor: "#10B981",
+      borderColor: chartTheme.value.output,
+      backgroundColor: chartTheme.value.output,
       borderWidth: 2,
       pointRadius: 0,
       tension: 0.25,
@@ -81,8 +86,8 @@ const chartData = computed(() => ({
       label: "Cache 写入",
       data: series.value.map((point) => point.cacheWriteTokens),
       yAxisID: "tokens",
-      borderColor: "#F59E0B",
-      backgroundColor: "#F59E0B",
+      borderColor: chartTheme.value.cacheWrite,
+      backgroundColor: chartTheme.value.cacheWrite,
       borderWidth: 2,
       pointRadius: 0,
       tension: 0.25,
@@ -91,8 +96,8 @@ const chartData = computed(() => ({
       label: "Cache 读取",
       data: series.value.map((point) => point.cacheReadTokens),
       yAxisID: "tokens",
-      borderColor: "#06B6D4",
-      backgroundColor: "#06B6D4",
+      borderColor: chartTheme.value.cacheRead,
+      backgroundColor: chartTheme.value.cacheRead,
       borderWidth: 2,
       pointRadius: 0,
       tension: 0.25,
@@ -101,8 +106,8 @@ const chartData = computed(() => ({
       label: "缓存命中率",
       data: series.value.map((point) => point.cacheHitPercent),
       yAxisID: "rate",
-      borderColor: "#8B5CF6",
-      backgroundColor: "#8B5CF6",
+      borderColor: chartTheme.value.rate,
+      backgroundColor: chartTheme.value.rate,
       borderWidth: 2,
       borderDash: [7, 7],
       pointRadius: 0,
