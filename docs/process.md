@@ -7,6 +7,16 @@
 
 ## 一、待完成的内容
 
+### UI 重设计落地（B · Paper，2026-11-19；verified-partial，桌面验收已完成安全范围）
+
+- 范围：P0 基线 → P1 令牌与四配色 → P2 外观/配色端到端（Go 窗口底色 + 前端 + 设置控件）→ P3 外壳导航 → P4 设置单列文档 → P5 总览（真实字段 + 右栏）→ P6 模型页来源归组 → P7 接入页两组 rail → P8 非桌面收口。
+- 协作：主控 pane 拆分、下发工单（`docs/features/ui-redesign/work-orders/`）、逐阶段代码/截图复核与文档收口；执行 pane 按工单 TDD 实施、留证；两处范围/口径争议（缓存节省金额、`clientApi` 参数透传、API 密钥 rail 项）由主控裁定并记入 plan P4/P5 与 execution。
+- 验证：Go build + 三包测试绿；六条前端命令（含 216 项对比度）与构建绿；四页 × 8 组合 32 次读数与 1440/980 无页面横向溢出；孤儿组件与 `color-mix` 清零；控制台仅已知无后端错误。
+- 真实桌面验收（2026-11-19，用户要求提交前执行）：隔离 HOME/TMPDIR + 临时包标识启动当前分支副本，安装版与真实 Cursor 全程未动（启动前后 config.yaml、Cursor settings.json、state.vscdb 哈希一致）。通过：四页真实路由 × 1440/1100/980 无页面溢出；设置页点击 9 种外观组合即时生效；保存重启保持、未保存重启回退；日志保留天数写盘并重启生效；页面控制台 0 错误。未覆盖：屏幕录像/辅助功能未授权 → 无桌面截图、原生窗口底色与白边；后端端口被安装版占用 → 带后端控制台、服务启停；真实订阅授权、OS 外观、Windows 按钮按安全边界不执行。另首轮启动的 `osascript` 曾触发一次 System Events 自动化授权询问（未作答，之后以空 PATH 启动阻断），如屏幕出现提示可拒绝。
+- 新增回归修复：真实桌面英文环境下「亮色/暗色」等 128 条新增文案回落中文；已补 en-US/ja-JP/ru-RU 各 128 条译文（键不变），主控复跑 `npm run build`（含扫描）后三文件逐字节不变，五条前端门禁与 Go 三包测试全绿。
+- 缺口：原生像素级视觉与后端联动（env / permission-secret）、真实订阅授权（product-decision）、模型启用/排序与模型→接入跳转（data）、Windows 按钮；模型页按来源直达接入页链接、接入 rail 面板内改动即时刷新。
+- 证据：`docs/features/ui-redesign/evidence/p0-baseline.md` … `p8.md`、`p8-desktop.md`；阶段复核结论见 `execution.md` §3–§5。未 commit/push。
+
 ### v1.94.0 发布（2026-11-17；提交待推送）
 
 - 版本来源：`build/config.yml` 的 `info.version` 由 1.93.0 升至 1.94.0；`wails3 task common:update:build-assets` 生成 `build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`wails_tools.nsh`、`wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml`，回读版本均为 1.94.0。
