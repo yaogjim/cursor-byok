@@ -235,8 +235,8 @@ func Run(resources EmbeddedResources) error {
 	mainWindow = app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:                mainWindowName,
 		Title:               appName,
-		Width:               1100,
-		Height:              720,
+		Width:               980,
+		Height:              650,
 		MinWidth:            980,
 		MinHeight:           640,
 		DisableResize:       false,

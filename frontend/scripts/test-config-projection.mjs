@@ -92,7 +92,7 @@ const projected = buildClientPreferencesFromState({
   updateCheckOnStartup: true,
 });
 const expected = {
-  appearance: { theme: "dark", palette: "xuanshi" },
+  appearance: { theme: "dark", palette: "nuanbai" },
   advertising: { enabled: true },
   updates: { checkOnStartup: true },
 };
@@ -104,7 +104,7 @@ const defaults = normalizeClientPreferences({
   updates: {},
 });
 const expectedDefaults = {
-  appearance: { theme: "light", palette: "xuanshi" },
+  appearance: { theme: "light", palette: "nuanbai" },
   advertising: { enabled: false },
   updates: { checkOnStartup: false },
 };
@@ -129,18 +129,18 @@ assertEqual(resolveEffectiveTheme("system", false), "light", "system follows OS 
 assertEqual(resolveEffectiveTheme("unsupported", true), "light", "invalid theme resolves to default light");
 assertEqual(resolveEffectiveTheme("", true), "light", "empty theme resolves to default light");
 
-assertEqual(DEFAULT_APPEARANCE_PALETTE, "xuanshi", "默认配色为宣纸");
+assertEqual(DEFAULT_APPEARANCE_PALETTE, "nuanbai", "默认配色为暖白·墨绿");
 assertEqual(APPEARANCE_PALETTES.map((item) => item.id), ["xuanshi", "nuanbai", "lengbai", "zhongxing"], "四套配色顺序");
 for (const value of ["xuanshi", "nuanbai", "lengbai", "zhongxing"]) {
   assertEqual(normalizePalette(value), value, "合法配色保留");
   assertEqual(resolveEffectivePalette(value), value, "配色独立于系统主题");
 }
 for (const value of [undefined, "", "warm", "dark"]) {
-  assertEqual(normalizePalette(value), "xuanshi", "缺失或非法配色回落宣纸");
+  assertEqual(normalizePalette(value), "nuanbai", "缺失或非法配色回落暖白");
 }
 assertEqual(normalizePalette(" NUANBAI "), "nuanbai", "配色归一化大小写及空格");
-assertEqual(normalizeClientPreferences({ appearance: { palette: " LEN G " } }).appearance.palette, "xuanshi", "偏好非法配色回落");
-assertEqual(normalizeClientPreferences({ appearance: { palette: " LEN GBAI " } }).appearance.palette, "xuanshi", "不接受内部空格");
+assertEqual(normalizeClientPreferences({ appearance: { palette: " LEN G " } }).appearance.palette, "nuanbai", "偏好非法配色回落暖白");
+assertEqual(normalizeClientPreferences({ appearance: { palette: " LEN GBAI " } }).appearance.palette, "nuanbai", "不接受内部空格且回落暖白");
 assertEqual(buildClientPreferencesFromState({ appearanceTheme: "system", appearancePalette: " ZHONGXING " }).appearance, { theme: "system", palette: "zhongxing" }, "保存投影保留主题和配色");
 
 const legacyFull = normalizeObservabilityConfig(undefined, true);
@@ -2255,10 +2255,15 @@ assert(
   globalStyleSource.includes(".subscription-account-head {\n  display: flex;\n  align-items: baseline;"),
   "subscription account count and description must share the title row",
 );
-const subscriptionFooterStart = subscriptionAuthSource.indexOf('<div class="subscription-account-footer">');
+const subscriptionFooterStart = subscriptionAuthSource.indexOf('class="subscription-account-footer"');
 const subscriptionFooterEnd = subscriptionAuthSource.indexOf("</Card>", subscriptionFooterStart);
 const subscriptionFooterSource = subscriptionAuthSource.slice(subscriptionFooterStart, subscriptionFooterEnd);
 assert(subscriptionFooterStart >= 0 && subscriptionFooterEnd > subscriptionFooterStart, "subscription pane must keep its account footer");
+// 页脚保留给已有账号的“当前激活 / 清除全部”；0 个账号时它与空态重复显示“未配置”，因此按账号数隐藏。
+assert(
+  /v-if="accountCount > 0"[\s\S]{0,80}?class="subscription-account-footer"/.test(subscriptionAuthSource),
+  "account footer is retained for account management and hidden when the list is empty",
+);
 assert(!subscriptionFooterSource.includes("导入 auth.json"), "account footer must not duplicate auth.json import");
 assert(!subscriptionFooterSource.includes("导入 sub2api"), "account footer must not duplicate sub2api import");
 assert(!subscriptionFooterSource.includes("设备码授权"), "account footer must not duplicate device authorization");

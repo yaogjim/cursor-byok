@@ -510,13 +510,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page-shell page-shell--fill gap-3 text-[var(--color-text)]">
-    <div class="page-title-row">
-      <div class="page-title-block">
-        <h2 class="page-title">模型管理</h2>
-      </div>
-    </div>
-
+  <div class="page-shell page-shell--fill model-page gap-3 text-[var(--color-text)]">
     <Card :padded="false" class="compact-card min-h-0 flex-1">
       <div class="ui-card-body shrink-0 pb-3">
         <div class="page-toolbar">
@@ -855,8 +849,6 @@ onBeforeUnmount(() => {
               </template>
             </div>
           </div>
-        </div>
-      </div>
       <div class="config-action-bar">
         <span
           class="config-action-status"
@@ -882,6 +874,8 @@ onBeforeUnmount(() => {
           >
             {{ appState.configSaving ? "保存中..." : "保存模型配置" }}
           </Button>
+        </div>
+      </div>
         </div>
       </div>
     </Card>

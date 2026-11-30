@@ -8,14 +8,14 @@ func TestNormalizePalette(t *testing.T) {
 		input string
 		want  string
 	}{
-		{name: "missing", input: "", want: PaletteXuanshi},
+		{name: "missing", input: "", want: PaletteNuanbai},
 		{name: "xuanshi", input: "xuanshi", want: PaletteXuanshi},
 		{name: "nuanbai", input: "nuanbai", want: PaletteNuanbai},
 		{name: "lengbai", input: "lengbai", want: PaletteLengbai},
 		{name: "zhongxing", input: "zhongxing", want: PaletteZhongxing},
 		{name: "case and space", input: "  NUANBAI ", want: PaletteNuanbai},
-		{name: "invalid", input: "warm", want: DefaultPalette},
-		{name: "invalid dark", input: "dark", want: DefaultPalette},
+		{name: "invalid", input: "warm", want: PaletteNuanbai},
+		{name: "invalid dark", input: "dark", want: PaletteNuanbai},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -27,7 +27,7 @@ func TestNormalizePalette(t *testing.T) {
 }
 
 func TestPaletteConstants(t *testing.T) {
-	if DefaultPalette != PaletteXuanshi {
-		t.Fatalf("DefaultPalette = %q, want %q", DefaultPalette, PaletteXuanshi)
+	if DefaultPalette != PaletteNuanbai {
+		t.Fatalf("DefaultPalette = %q, want %q", DefaultPalette, PaletteNuanbai)
 	}
 }

@@ -1,4 +1,4 @@
-export const DEFAULT_APPEARANCE_PALETTE = "xuanshi";
+export const DEFAULT_APPEARANCE_PALETTE = "nuanbai";
 export const APPEARANCE_PALETTES = Object.freeze([
   { id: "xuanshi", label: "宣纸 · 朱砂", light: { paper: "#f7f3ea", accent: "#9b3c2c" }, dark: { paper: "#15120e", accent: "#d17a5f" } },
   { id: "nuanbai", label: "暖白 · 墨绿", light: { paper: "#f6f5f1", accent: "#1c6b47" }, dark: { paper: "#131511", accent: "#5fb98d" } },

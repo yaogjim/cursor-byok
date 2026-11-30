@@ -255,12 +255,6 @@ function selectClient(client) {
 
 <template>
   <div class="page-shell page-shell--fill gap-3 text-[var(--color-text)]">
-    <div class="page-title-row">
-      <div class="page-title-block">
-        <h2 class="page-title">接入中心</h2>
-      </div>
-    </div>
-
     <div class="access-split min-h-0 flex-1">
       <aside class="access-master" aria-label="接入方式">
         <div
@@ -268,8 +262,7 @@ function selectClient(client) {
           :key="group.id"
           class="access-rail-group"
         >
-          <h2 class="type-section access-rail-title">{{ group.title }}</h2>
-          <p class="access-rail-note">{{ group.note }}</p>
+          <h2 class="type-section access-rail-title">{{ group.title }}<span class="access-rail-note"> · {{ group.note }}</span></h2>
           <button
             v-for="item in group.items"
             :key="item.id"
@@ -334,9 +327,8 @@ function selectClient(client) {
           <section class="access-section access-section--fill">
             <div class="access-section-head">
               <span class="access-section-index type-num">01</span>
-              <h2 class="access-section-title">配置</h2>
+              <h2 class="access-section-title">配置<span class="access-section-sub"> · {{ configSectionCopy }}</span></h2>
             </div>
-            <p class="access-section-sub">{{ configSectionCopy }}</p>
             <div class="access-section-body access-section-body--fill">
               <GatewayCard v-if="activeClient === 'gateway'" />
               <CursorView v-else embedded />

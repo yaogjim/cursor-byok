@@ -7,7 +7,7 @@ const (
 	PaletteNuanbai   = "nuanbai"
 	PaletteLengbai   = "lengbai"
 	PaletteZhongxing = "zhongxing"
-	DefaultPalette   = PaletteXuanshi
+	DefaultPalette   = PaletteNuanbai
 )
 
 func NormalizePalette(value string) string {

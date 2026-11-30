@@ -2,7 +2,6 @@
 import Button from "@/components/ui/Button.vue";
 import Card from "@/components/ui/Card.vue";
 import OverviewMetrics from "@/components/home/OverviewMetrics.vue";
-import OverviewAside from "@/components/home/OverviewAside.vue";
 import HomeAnalyticsPanel from "@/components/HomeAnalyticsPanel.vue";
 import { useMessage } from "@/composables/useMessage";
 import { showActionError } from "@/composables/useActionError";
@@ -21,6 +20,7 @@ import {
   stopService,
   syncHomeMetricsReport,
   syncRequestList,
+  syncRequestListFilterOptions,
   toUserError,
   updateRequestListFilters,
 } from "@/state/appState";
@@ -37,10 +37,11 @@ const message = useMessage();
 
 const adRuntime = ref(null);
 let unsubscribeAdUpdated = null;
-const analyticsView = ref("trend");
+const homeView = ref("overview");
 const activityDaily = ref([]);
 const activityLoading = ref(false);
 const activityError = ref("");
+const recentSummary = ref({});
 const launchCursorBusy = ref(false);
 
 function asString(value) {
@@ -153,9 +154,19 @@ async function loadActivityDaily() {
   }
 }
 
+async function loadRecentSummary() {
+  try {
+    const report = normalizeHomeMetricsReport(await getHomeMetricsReport("30d"));
+    recentSummary.value = report.summary && typeof report.summary === "object" ? report.summary : {};
+  } catch (_error) {
+    recentSummary.value = {};
+  }
+}
+
 async function handleRefreshMetrics() {
   const result = await syncHomeMetricsReport();
   await loadActivityDaily();
+  await loadRecentSummary();
   if (result.ok) {
     message("刷新成功", { tone: "success" });
     return;
@@ -183,10 +194,6 @@ async function loadRequestList() {
   requestFailureMessage(await syncRequestList());
 }
 
-async function loadRequestListWithOptions() {
-  requestFailureMessage(await updateRequestListFilters({}));
-}
-
 async function handleRequestRangeChange(range) {
   requestFailureMessage(await updateRequestListFilters({ range }));
 }
@@ -211,10 +218,17 @@ async function handleRequestNextPage() {
   requestFailureMessage(await setRequestListPage(Number(appState.requestListResult?.page || 1) + 1));
 }
 
-async function handleAnalyticsViewChange(view) {
-  analyticsView.value = view;
+async function handleHomeViewChange(view) {
+  if (!["overview", "trend", "requests"].includes(view)) {
+    return;
+  }
+  if (view === homeView.value) {
+    return;
+  }
+  homeView.value = view;
   if (view === "requests") {
-    await loadRequestListWithOptions();
+    await syncRequestListFilterOptions();
+    requestFailureMessage(await syncRequestList());
   }
 }
 
@@ -229,6 +243,7 @@ async function handleResetMetrics() {
   }
   const result = await resetHomeMetrics();
   await loadActivityDaily();
+  await loadRecentSummary();
   if (result.ok) {
     message("统计已重置", { tone: "success" });
     return;
@@ -295,6 +310,7 @@ onMounted(() => {
   void syncAdRuntimeQuietly();
   void syncHomeMetricsReport();
   void loadActivityDaily();
+  void loadRecentSummary();
 });
 
 onBeforeUnmount(() => {
@@ -429,28 +445,30 @@ onBeforeUnmount(() => {
       </Card>
     </div>
 
-    <div class="home-body">
-    <div class="home-main">
     <OverviewMetrics
       :metrics="appState.homeMetrics"
+      :activity-daily="activityDaily"
+      :activity-loading="activityLoading"
+      :activity-error="activityError"
+      :recent-summary="recentSummary"
+      @retry-activity="loadActivityDaily"
       :loading="appState.homeMetricsLoading"
       :resetting="appState.homeMetricsResetting"
       :error="appState.homeMetricsError"
       :home-ads="homeAds"
+      :view="homeView"
       @refresh="handleRefreshMetrics"
       @reset="handleResetMetrics"
       @open-ad="handleOpenHomeAd"
+      @view-change="handleHomeViewChange"
     >
       <template #analytics>
         <HomeAnalyticsPanel
           :report="appState.homeMetricsReport"
-          :activity-daily="activityDaily"
           :range="appState.homeMetricsRange"
-          :view="analyticsView"
+          :view="homeView"
           :loading="appState.homeMetricsReportLoading"
           :error="appState.homeMetricsReportError"
-          :activity-loading="activityLoading"
-          :activity-error="activityError"
           :request-list="appState.requestListResult"
           :request-options="appState.requestListOptions"
           :request-range="appState.requestListRange"
@@ -460,21 +478,16 @@ onBeforeUnmount(() => {
           :request-loading="appState.requestListLoading"
           :request-error="appState.requestListError"
           @range-change="handleRangeChange"
-          @view-change="handleAnalyticsViewChange"
           @request-range-change="handleRequestRangeChange"
           @request-provider-change="handleRequestProviderChange"
           @request-model-change="handleRequestModelChange"
           @request-status-change="handleRequestStatusChange"
           @request-previous-page="handleRequestPreviousPage"
-        @request-next-page="handleRequestNextPage"
+          @request-next-page="handleRequestNextPage"
           @request-retry="loadRequestList"
           @retry="handleRetryAnalytics"
-          @retry-activity="loadActivityDaily"
         />
       </template>
     </OverviewMetrics>
-    </div>
-    <aside class="home-aside"><OverviewAside /></aside>
-    </div>
   </div>
 </template>

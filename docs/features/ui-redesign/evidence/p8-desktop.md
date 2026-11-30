@@ -197,6 +197,25 @@ git diff --check
 ### 本工单状态
 
 - 译文补齐、静态契约、相关回归与英文前端抽查：**PASS**。
-- 严格按工单全部验收：**BLOCKED / `verified-partial`**，仅扫描构建验证因禁止条款冲突未执行；不能把无扫描构建替代证据写成扫描通过。整体桌面验收原有缺口不变。
+- 本节写作时，扫描构建因工单 §1 禁止条款未执行，故当时记为 BLOCKED；该阻断已由用户授权后的 §13 复验解除，以 §13 为准。
 - 未 commit/push；本轮受跟踪文件改动仅三语值及本节追加，未修改其他任务或过程文档。
 
+## 13. P8-D2 · 扫描构建复验（用户授权 `npm run build`）
+
+- 授权：用户明确「允许跑 npm run build 验证扫描」，解除 §12 记录的工单 §1/§2 冲突。
+- 起点：HEAD `444535b`，工作区 `git status --porcelain --untracked-files=all` 为空。提交由主控侧完成，本执行窗未 commit/push。
+- 实际执行 `npm run build` → `run-vite-build.mjs --scan --mode production`：147 modules，`✓ built`，仅 localstorage-file、Browserslist 数据老旧、chunk 1.42 MB 三类警告。
+- 构建后 `git status --porcelain --untracked-files=all` 仍为空：无残留或新增文件。
+- 四份 locale 与 `generated/catalog.json` 的 mtime 均刷新（证明扫描确实写入），但内容与构建前快照及 HEAD 全等：`git diff -- src/i18n/` 为空。
+
+| 核对项 | 结果 |
+|---|---|
+| en-US / ja-JP / ru-RU 键数 | 817 / 817 / 817，与 zh-CN 键集合完全相同 |
+| 128 条本轮译文 | 全部保留、值未变、占位符序列一致 |
+| 空值数 | en-US 0；ja-JP、ru-RU 各 286（均为工单范围外旧键） |
+| zh-CN 的 128 个 id | 全部存在且源串一致 |
+| `node scripts/test-config-projection.mjs` | 通过 |
+
+- 附注：外部提交 `678a239` 曾将 zh-CN 由 756 键重建为 817 键（新增 69、移除 8 条陈旧键）；移除项与本工单 128 条无交集，id 映射不受影响。
+- 结论：**扫描插件保留已有译文，PASS**；P8-D2 工单全部验收项满足。整体交付仍为 `verified-partial`（桌面像素级视觉、后端联动、真实账号等原有缺口不变）。
+- 证据文件：`frontend/.ui-refresh-evidence/ui-redesign-p8d2/scan-build.txt`。

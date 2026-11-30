@@ -186,17 +186,11 @@ onMounted(async () => {
           {{ section.label }}
         </button>
         </div>
-        <p class="settings-hint">点击即时应用，保存设置后保留</p>
       </aside>
       <div class="settings-detail">
+      <div class="settings-scroll">
       <div class="settings-document">
-      <section v-show="settingsPanel === 'basic'" aria-labelledby="settings-basic-title">
-        <header class="settings-heading">
-          <div>
-            <h1 id="settings-basic-title" class="settings-title">基本设置</h1>
-            <p class="settings-description">界面偏好、启动窗口、广告与更新</p>
-          </div>
-        </header>
+      <section v-show="settingsPanel === 'basic'">
         <section class="settings-group">
           <h2 class="settings-group-title"><span class="type-num">01</span><span class="type-section">外观与语言</span></h2>
           <div class="settings-row">
@@ -512,7 +506,6 @@ onMounted(async () => {
       </section>
       </div>
       </div>
-    </div>
 
     <div class="config-action-bar">
       <span
@@ -528,6 +521,8 @@ onMounted(async () => {
         <Button variant="primary" class="btn-sm" :disabled="appState.configSaving || !configSectionDirty.settings" @click="handleSaveConfig">
           {{ settingsSaveLabel }}
         </Button>
+      </div>
+    </div>
       </div>
     </div>
   </div>

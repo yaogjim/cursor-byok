@@ -24,8 +24,8 @@ func TestWindowBackgroundColourMatchesPaperTokens(t *testing.T) {
 		{"dark/lengbai", "dark", appearance.PaletteLengbai, application.RGBA{Red: 15, Green: 20, Blue: 19, Alpha: 255}},
 		{"dark/zhongxing", "dark", appearance.PaletteZhongxing, application.RGBA{Red: 16, Green: 19, Blue: 21, Alpha: 255}},
 		{"normalizes input", " DARK ", " NUANBAI ", application.RGBA{Red: 19, Green: 21, Blue: 17, Alpha: 255}},
-		{"invalid palette falls back to xuanshi", "light", "warm", application.RGBA{Red: 247, Green: 243, Blue: 234, Alpha: 255}},
-		{"empty palette falls back to xuanshi", "dark", "", application.RGBA{Red: 21, Green: 18, Blue: 14, Alpha: 255}},
+		{"invalid palette falls back to nuanbai", "light", "warm", application.RGBA{Red: 246, Green: 245, Blue: 241, Alpha: 255}},
+		{"empty palette falls back to nuanbai", "dark", "", application.RGBA{Red: 19, Green: 21, Blue: 17, Alpha: 255}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,8 +38,8 @@ func TestWindowBackgroundColourMatchesPaperTokens(t *testing.T) {
 
 func TestNewWindowServiceStartsWithDefaultPalette(t *testing.T) {
 	service := NewWindowService()
-	if service.appearancePalette != appearance.DefaultPalette {
-		t.Fatalf("initial palette = %q, want %q", service.appearancePalette, appearance.DefaultPalette)
+	if service.appearancePalette != appearance.PaletteNuanbai {
+		t.Fatalf("initial palette = %q, want %q", service.appearancePalette, appearance.PaletteNuanbai)
 	}
 }
 
@@ -54,7 +54,7 @@ func TestSetAppearanceThemeStoresResolvedThemeAndPalette(t *testing.T) {
 	}
 
 	service.SetAppearanceTheme("light", "unsupported")
-	if service.appearancePalette != appearance.DefaultPalette {
-		t.Fatalf("invalid palette stored as %q, want %q", service.appearancePalette, appearance.DefaultPalette)
+	if service.appearancePalette != appearance.PaletteNuanbai {
+		t.Fatalf("invalid palette stored as %q, want %q", service.appearancePalette, appearance.PaletteNuanbai)
 	}
 }

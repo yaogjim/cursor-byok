@@ -1,7 +1,7 @@
 <script setup>
 import { APPEARANCE_PALETTES } from "@/state/configProjection";
 defineProps({
-  modelValue: { type: String, default: "xuanshi" },
+  modelValue: { type: String, default: "nuanbai" },
   theme: { type: String, default: "light" },
 });
 const emit = defineEmits(["update:modelValue"]);
