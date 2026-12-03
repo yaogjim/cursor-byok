@@ -7,6 +7,14 @@
 
 ## 一、待完成的内容
 
+### v2.1.0 发布（2026-12-03）
+
+- 版本来源：`build/config.yml` 的 `info.version` 由 2.0.0 升至 2.1.0；`build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`wails_tools.nsh`、`wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml` 同步为 2.1.0，`build/` 下无 2.0.0 残留。本机未安装 wails3，按既有生成格式手工同步同一字段；CI 的 `wails3 task common:update:build-assets` 一致性校验仍是发布门禁。
+- 随本次提交的内容：B·Paper UI 重设计首个发布版本（feat/ui-redesign e722d3c 经 b4fd24c 合入 main）——四页重排、四套配色、窗口 980×650、i18n 补齐；`release-notes.md` 标题更新为 v2.1.0。v2.0.0 未单独打 tag，其内容随本版本一并发布。
+- 验证：2026-12-03 已在合并提交 b4fd24c 上复跑 `go build ./...`、Go 受影响包测试（forwarder / appearance / bridge / config / app，隔离 HOME）、前端五项门禁、`npm run build` 与 `git diff --check`，全部通过；本次仅改版本元数据与文档，未再复跑。
+- 本次未编译：未传 `--build`，未在本机构建安装包；macOS、Windows、Linux 安装包由 tag 触发的远端 CI 构建。
+- 已知缺口不因发布改变：UI 重设计仍为 verified-partial（原生截图、真实数据写盘、桌面全主题未覆盖），详见上文「UI 重设计落地」。
+
 ### v2.0.0 合入 main 的集成验证（2026-12-03）
 
 - 合并源：feat/ui-redesign e722d3c（v2.0.0），merge-base 6fa008e；main 侧含 v1.95.0/v1.96.0 两项 forwarder 修复。
@@ -70,7 +78,7 @@
 - `release-notes.md` 当时重写为 1.94.0 内容：使用分析请求列表、桌面壳四项设置、provider 配额错误分类、basic 模式运行时错误文本，并列出明确的验收缺口。
 - 当时未编译：未传 `--build`，未重新构建本机 DMG；三平台安装包由 tag 触发的 CI 构建。
 - 已知缺口不因发布改变：桌面四项功能与请求列表仍为真机/浏览器未验收，配额分类缺少真实 quota 样本，详见上文各任务小节。
-- 该小节保留为历史记录；当前待发布版本为 v2.0.0（已合入 feat/ui-redesign）。
+- 该小节保留为历史记录；当前发布版本为 v2.1.0。
 
 ### 使用分析请求列表（2026-11-17；wired-not-verified）
 

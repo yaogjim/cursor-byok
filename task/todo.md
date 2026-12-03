@@ -55,6 +55,14 @@ DELIVERY_STATUS: verified-partial
 - 批次 4 用户真机反馈补充（2026-11-18，verified-partial）：按确认保留启动深绿/停止红字；编辑弹窗测速压为 30px 单行，摘要与需重测标记并存；Anthropic 禁用、移除计划中与占位说明；修正选择 guard 的 computed `.value` 读取。密度/投影/反馈测试、build 与 diff --check 通过；浅深截图已查看，合成 stale 及原始返回悬停已验证，支持项 Cursor 实际切换成功。详细证据见 `evidence/batch-4.md` §7（截图 batch5 目录）。24h 空而 7d 有数据尚无确认根因，本机索引目录缺失不能解释用户所见，保留 data/env gap，未改后端/真实数据。旧 DMG 不含本次补充，未重打包；待主控与桌面验收，不标 accepted。
 - 缺口：已有浏览器预览交互证据；Wails 桌面成功保存/导入及人工视觉确认仍缺，不能用预览探针代替。本批未 commit/push。
 
+### v2.1.0 发布（2026-12-03）
+
+- 版本：`build/config.yml` 的 `info.version` 2.0.0 → 2.1.0；`build/darwin`、`build/windows`、`build/linux` 资产同步为 2.1.0（回读无 2.0.0 残留）；`release-notes.md` 标题更新为 v2.1.0。
+- 随本次提交的内容：B·Paper UI 重设计（feat/ui-redesign e722d3c 经 b4fd24c 合入 main）的首个发布版本；v2.0.0 未单独打 tag，其内容随本版本一并发布。
+- 验证：沿用合并提交 b4fd24c 上的复跑结果——`go build ./...`、Go 受影响包测试（forwarder / appearance / bridge / config / app，隔离 HOME）、前端五项门禁、`npm run build`、`git diff --check` 全部通过；本次仅改版本元数据与文档，未再复跑。
+- 本地未编译：未传 `--build`，未在本机构建 DMG 或安装包；三平台安装包由 tag 触发的远端 CI 构建。
+- 未做：UI 重设计的原生截图、真实数据写盘与桌面全主题验收仍缺，任务保持 verified-partial。
+
 ### v1.96.0 发布（2026-11-20）
 
 - 版本：`build/config.yml` 1.95.0 → 1.96.0；`wails3 update build-assets` 同步 `build/darwin`、`build/windows`、`build/linux` 资产（回读均为 1.96.0，无残留 1.95.0）；`release-notes.md` 按本版本内容重写。
