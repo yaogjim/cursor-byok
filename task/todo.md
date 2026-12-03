@@ -19,19 +19,26 @@ DELIVERY_STATUS: verified-partial
 - 范围不含：GetBlob、父 ID 推断、全历史扫描、内容清理、迁移或真实历史改写；回退代码但保留已存内容。未 commit/push。
 
 
-### UI 重设计落地（B · Paper + 四配色，2026-11-18；planned）
+### UI 重设计落地（B · Paper + 四配色，2026-11-19；in_progress）
 
 TASK_ID: ui-redesign-20261118
-STATUS: planned
-OWNER: 当前会话
-DELIVERY_STATUS: planned
+STATUS: in_progress
+OWNER: 主控 pane（管理/调度/复核）+ 执行 pane `ui-redesign-executor`（实施/自测/留证）
+DELIVERY_STATUS: verified-partial
 
 - 设计真源：`docs/features/ui-redesign/design-analysis.md`；视觉定稿 `docs/features/ui-redesign/finals/`（四页亮/暗 + 配色对照）；实施计划 `docs/features/ui-redesign/plan.md`。
 - 用户决策（2026-11-18）：界面按定稿执行；设置页需支持外观（跟随系统/亮色/暗色）与配色（宣纸·朱砂/暖白·墨绿/冷白·松针/中性·靛蓝）独立选择；Claude 订阅排第三位且系统暂不支持。
 - 计划范围：令牌与兼容映射（P1）→ 配色配置端到端（P2）→ 外壳（P3）→ 设置（P4）→ 总览（P5）→ 模型按来源归组（P6）→ 接入（P7）→ 收口（P8）。约 12–13 人日，按阶段独立可回退。
 - 明确不做：订阅→模型自动同步（无后端能力，建议独立立项）、Claude 用量展示、新文案多语言人工翻译、模型编辑器字段逻辑。
-- 待用户确认：D1 模型页是否保留「自动同步/检查更新」入口（建议不保留）；D2 最小窗口 980 是否提到 1040（建议保持 980 + 断点）；D3 模型页是否显示 Claude 订阅空分组（建议不显示）。
-- 计划已写，尚未进入编码；未 commit/push。
+- 用户决策（2026-11-19）：D1 模型页「自动同步/检查更新」**保留禁用入口并标「计划中」**（覆盖原建议「不保留」）；D2 最小窗口保持 980 + 断点；D3 模型页不显示 Claude 分组；总览侧栏改用真实数据（订阅本周用量 / 系统代理 / 活跃模型 / 最近请求），去掉启动时长与出站延迟。
+- 主控裁定（2026-11-19）：页面边距按 plan P3-2 的 32px/24px；外观与配色点击即时应用、保存写盘；缓存金额以随后 P5 取证修正为准（此前净额裁定撤销）；设置页语言仍禁用、「设置实时生效」改为保存语义；测试断言只迁移不删除。详见 plan §10.1。
+- 主控裁定（2026-11-19，P5 数据口径）：源码无逐模型价格字段 → 不显示「缓存节省」金额、不推导净额，只展示缓存读写 token 数，KPI 用现有价值估算；订阅用量取 ready 且优先 active 的账号，显示「provider · 已用 X% · 重置时间」，无可用显示「未连接」。原净额公式撤销，详见 plan P5。
+- 当前工作（P12，2026-11-23）：用户确认推荐示意后由执行Pane实施，主控只读复核通过；三Tab、总览热力图、去重复标题、内容列保存栏落地。最终六组浏览器与隔离WKWebView证据、主控独立门禁结果统一见 `docs/features/ui-redesign/evidence/p12.md` §8。默认650完整热力图同屏，最小640允许约8px面板内部滚动；接入左栏完整说明自然换行、字号11px。delivery_status=verified-partial：真实数据/写盘、原生截图/输入、桌面全主题与非空热力图未覆盖。取证剪贴板未恢复已披露。未提交，不自动发布或打包。
+- P12总览追加反馈（2026-11-23）：近30天摘要、月份按周列定位、图例对齐网格及服务卡下横线删除已落地；摘要撑高回归已压为11px行内展示。六组最终浏览器复测通过，980×650完整同屏（352/352）、640仅面板内部滚动；详细证据仅见 `docs/features/ui-redesign/evidence/p12.md` §9。仍verified-partial：真实数据、其他语言/跨年边界、最终摘要原生桌面未覆盖；DMG未包含本轮追加改动，未自动重打包或提交。
+- 历史工作（P11，2026-11-22）：删除总览右栏、三分析 Tab 靠右、Hero 三列及模型/设置保存栏统一已实施；24 组浏览器尺寸/亮暗/Tab 与 50 条合成请求内部滚动通过，六条前端门禁通过。证据 `docs/features/ui-redesign/evidence/p11.md`。状态 verified-partial：本轮未重跑 Wails 桌面、未覆盖真实后端/订阅数据；订阅独立授权卡已由用户确认保留并压缩，不再待决。未提交。
+- 历史工作（P10，2026-11-22）：小窗口 980×650、服务轻分组、总览/趋势/活跃度/请求四 Tab、代理详情移除、订阅账号区紧凑化**已实施并通过主控独立复核**（浏览器 + 真实隔离桌面 + 六条前端门禁 + Go 构建/三包测试全绿；返工 Tab 重复点击与 Hero 节奏摘要）。证据 `evidence/p10.md`，工单 `work-orders/p10-compact-tabs.md`。状态 verified-partial：桌面原生截图、真实订阅/后端数据未覆盖；订阅授权卡是否并入 01 账号区待用户确认。P9/P10 工作区未提交，不主动提交；此前 P0–P8 的一次性提交授权不可沿用。
+- 当前进展：P0 基线 accepted；P1 令牌地基 accepted（8 组合 216 项对比度 PASS、`color-mix` 清零、图表读 `--c-*`；`--ink-3` 因 4.5:1 门禁微调，见 `evidence/p1.md`）；P2 主控复核通过、delivery_status=verified-partial（Go build/三包测试、六条前端命令、diff --check 全绿；8 组合预览通过，真实 Wails 保存/重启、原生底色及 OS 联动待 P8，详见 `evidence/p2.md`）；P3 主控代码与预览复核通过、verified-partial（六条前端命令全绿、三宽度导航证据与截图通过；真实 Wails/Windows 缺口见 `evidence/p3.md`）；P4 设置页主控代码与预览复核通过、verified-partial（四分区单列文档、设置项全保留；真实写盘与系统开关待 P8）；P5 总览页主控代码与预览复核通过、verified-partial（字段映射真实、配额时间格式统一；缓存节省金额撤销净额、真实 Wails 待 P8）；P6 模型页来源归组主控代码与预览复核通过、verified-partial（来源 rail 默认、两轴并存、检查更新禁用不发请求；真实订阅数据与写盘待 P8）；P7 接入页主控代码与预览复核通过、verified-partial（两组 rail、右栏 01/02/03、API 密钥只读项；真实授权与写盘待 P8）；P8 非桌面收口主控复核通过：全量命令复跑全绿、32 次组合读数无溢出、孤儿清零；文档状态已修正（design-analysis、plan 追踪矩阵/P8、execution、process）。**真实桌面验收（隔离副本）已完成安全范围**：四页三宽度、9 组合点击切换、保存/重启保持、未保存回退、日志保留天数写盘均通过，真实数据前后哈希一致（`evidence/p8-desktop.md`）；像素级视觉（原生底色/白边/桌面截图）、带后端控制台、真实订阅授权、OS 外观与 Windows 按钮受权限、端口占用与安全边界限制未覆盖。桌面暴露的回归「英文界面 128 条新增文案回落中文」已补齐 en/ja/ru 译文并复跑全绿。，整体保持 verified-partial。整体 UI 尚未验收完成。尚未 commit/push。
+- 2026-12-03 已合入 main：合并 feat/ui-redesign（v2.0.0），冲突按版本元数据 2.0.0 + 文档并集解决；go build、Go 受影响包、前端五项与构建、git diff --check 通过；UI 仍 verified-partial；未推送/未打 tag。
 
 
 ### UI 交互改造（四批，2026-11-17；in_progress）

@@ -386,7 +386,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="subscription-access-panel">
+  <div class="subscription-access-panel subscription-access-panel--compact">
     <div class="subscription-access-head">
       <div class="min-w-0">
         <h2 class="subscription-access-title">{{ panelTitle }}</h2>
@@ -523,7 +523,7 @@ onUnmounted(() => {
       </div>
       <div v-if="lastError" class="mx-7 mb-4 note text-[var(--color-error-text)]">{{ lastError }}</div>
 
-      <div class="subscription-account-footer">
+      <div v-if="accountCount > 0" class="subscription-account-footer">
         <span class="config-action-status">
           {{ accountFooterText }}
         </span>

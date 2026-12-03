@@ -97,7 +97,7 @@ func Run(resources EmbeddedResources) error {
 	adAssetBaseURL := browserReachableLoopbackBaseURL(startupConfig.BackendListenAddr)
 	metricsService := bridge.NewMetricsService()
 	windowService := bridge.NewWindowService()
-	windowService.SetAppearanceTheme(startupConfig.Appearance.Theme)
+	windowService.SetAppearanceTheme(startupConfig.Appearance.Theme, startupConfig.Appearance.Palette)
 	adCore := ads.NewService(ads.Options{
 		StoreRoot:    appdata.AdsRootPath(),
 		HTTPClient:   netproxy.NewHTTPClient(30 * time.Second),
@@ -235,8 +235,8 @@ func Run(resources EmbeddedResources) error {
 	mainWindow = app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:                mainWindowName,
 		Title:               appName,
-		Width:               1100,
-		Height:              720,
+		Width:               980,
+		Height:              650,
 		MinWidth:            980,
 		MinHeight:           640,
 		DisableResize:       false,
@@ -247,7 +247,7 @@ func Run(resources EmbeddedResources) error {
 		MinimiseButtonState: application.ButtonEnabled,
 		MaximiseButtonState: application.ButtonEnabled,
 		CloseButtonState:    application.ButtonEnabled,
-		BackgroundColour:    bridge.WindowBackgroundColour(startupConfig.Appearance.Theme),
+		BackgroundColour:    bridge.WindowBackgroundColour(startupConfig.Appearance.Theme, startupConfig.Appearance.Palette),
 		Mac: application.MacWindow{
 			Backdrop:      application.MacBackdropLiquidGlass,
 			DisableShadow: false,
@@ -411,7 +411,7 @@ func Run(resources EmbeddedResources) error {
 		if cfg, ok := event.Data.(serverconfig.Config); ok {
 			exitOnWindowClose.Store(cfg.Desktop.ExitOnWindowClose)
 			applyDockIcon(dockIcon, cfg.Desktop.ShowDockIcon)
-			windowService.SetAppearanceTheme(cfg.Appearance.Theme)
+			windowService.SetAppearanceTheme(cfg.Appearance.Theme, cfg.Appearance.Palette)
 			adCore.SetEnabled(cfg.Advertising.Enabled)
 			refreshAdRuntime()
 			if cfg.Advertising.Enabled {

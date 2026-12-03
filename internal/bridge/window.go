@@ -22,6 +22,7 @@ type WindowService struct {
 	app               *application.App
 	updater           *updater.Manager
 	appearanceTheme   string
+	appearancePalette string
 	mainWindow        *application.WebviewWindow
 	modelConfigWindow *application.WebviewWindow
 	mu                sync.RWMutex
@@ -29,13 +30,14 @@ type WindowService struct {
 
 // NewWindowService 用于处理与 NewWindowService 相关的逻辑。
 func NewWindowService() *WindowService {
-	return &WindowService{appearanceTheme: "light"}
+	return &WindowService{appearanceTheme: appearance.Light, appearancePalette: appearance.DefaultPalette}
 }
 
-func (s *WindowService) SetAppearanceTheme(theme string) {
+func (s *WindowService) SetAppearanceTheme(theme, palette string) {
 	s.mu.Lock()
 	s.appearanceTheme = appearance.Resolve(theme)
-	background := windowBackgroundColour(s.appearanceTheme)
+	s.appearancePalette = appearance.NormalizePalette(palette)
+	background := windowBackgroundColour(s.appearanceTheme, s.appearancePalette)
 	windows := []*application.WebviewWindow{s.mainWindow, s.modelConfigWindow}
 	s.mu.Unlock()
 
@@ -158,7 +160,7 @@ func (s *WindowService) OpenModelConfigWindow() {
 		MinimiseButtonState: application.ButtonEnabled,
 		MaximiseButtonState: application.ButtonEnabled,
 		CloseButtonState:    application.ButtonEnabled,
-		BackgroundColour:    WindowBackgroundColour(s.appearanceTheme),
+		BackgroundColour:    WindowBackgroundColour(s.appearanceTheme, s.appearancePalette),
 		Mac: application.MacWindow{
 			Backdrop:      application.MacBackdropLiquidGlass,
 			DisableShadow: false,
@@ -196,15 +198,33 @@ func (s *WindowService) OpenHistoryWindow() {
 	openDirectory(client.ResolveLogsRootPath())
 }
 
-func WindowBackgroundColour(theme string) application.RGBA {
-	return windowBackgroundColour(appearance.Resolve(theme))
+func WindowBackgroundColour(theme, palette string) application.RGBA {
+	return windowBackgroundColour(appearance.Resolve(theme), appearance.NormalizePalette(palette))
 }
 
-func windowBackgroundColour(effective string) application.RGBA {
-	if effective == appearance.Dark {
-		return application.RGBA{Red: 25, Green: 25, Blue: 25, Alpha: 255}
+func windowBackgroundColour(effectiveTheme, palette string) application.RGBA {
+	if effectiveTheme == appearance.Dark {
+		switch palette {
+		case appearance.PaletteNuanbai:
+			return application.RGBA{Red: 19, Green: 21, Blue: 17, Alpha: 255}
+		case appearance.PaletteLengbai:
+			return application.RGBA{Red: 15, Green: 20, Blue: 19, Alpha: 255}
+		case appearance.PaletteZhongxing:
+			return application.RGBA{Red: 16, Green: 19, Blue: 21, Alpha: 255}
+		default:
+			return application.RGBA{Red: 21, Green: 18, Blue: 14, Alpha: 255}
+		}
 	}
-	return application.RGBA{Red: 246, Green: 248, Blue: 251, Alpha: 255}
+	switch palette {
+	case appearance.PaletteNuanbai:
+		return application.RGBA{Red: 246, Green: 245, Blue: 241, Alpha: 255}
+	case appearance.PaletteLengbai:
+		return application.RGBA{Red: 245, Green: 246, Blue: 243, Alpha: 255}
+	case appearance.PaletteZhongxing:
+		return application.RGBA{Red: 244, Green: 244, Blue: 241, Alpha: 255}
+	default:
+		return application.RGBA{Red: 247, Green: 243, Blue: 234, Alpha: 255}
+	}
 }
 
 // openDirectory 用于处理与 openDirectory 相关的逻辑。

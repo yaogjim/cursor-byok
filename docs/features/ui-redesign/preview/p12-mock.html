@@ -1,0 +1,521 @@
+<title>界面细节调整示意</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  /* 布局概念：一张“前后对照”的评审板，每项变更左侧现状、右侧建议，注解直接落在示意上 */
+  :root {
+    --paper: #f6f5f1;
+    --surface: #fbfbf9;
+    --surface-muted: #edebe4;
+    --line: #e2e0d6;
+    --line-soft: #eceadf;
+    --ink: #14150f;
+    --ink-2: #4a4c44;
+    --ink-3: #696b60;
+    --accent: #1c6b47;
+    --accent-soft: #e2efe8;
+    --flag: #b03a2a;
+    --flag-soft: #f8e7e2;
+    --radius: 12px;
+    --font: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper: #131511;
+      --surface: #191c17;
+      --surface-muted: #232620;
+      --line: #2f322b;
+      --line-soft: #262923;
+      --ink: #e9ece4;
+      --ink-2: #b3b8ac;
+      --ink-3: #888d83;
+      --accent: #5fb98d;
+      --accent-soft: #1c2f26;
+      --flag: #e2765c;
+      --flag-soft: #33201a;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper: #131511;
+    --surface: #191c17;
+    --surface-muted: #232620;
+    --line: #2f322b;
+    --line-soft: #262923;
+    --ink: #e9ece4;
+    --ink-2: #b3b8ac;
+    --ink-3: #888d83;
+    --accent: #5fb98d;
+    --accent-soft: #1c2f26;
+    --flag: #e2765c;
+    --flag-soft: #33201a;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font);
+    font-size: 15px;
+    line-height: 1.65;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 40px 72px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px; }
+  .kicker { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-3); }
+  h1 { margin: 8px 0 10px; font-size: clamp(26px, 4vw, 34px); line-height: 1.2; letter-spacing: -.02em; text-wrap: balance; font-weight: 650; }
+  .lede { margin: 0; max-width: 62ch; color: var(--ink-2); font-size: 14px; }
+  .meta { margin-top: 12px; font-size: 12px; color: var(--ink-3); }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 18px; font-size: 12px; color: var(--ink-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .swatch { width: 18px; height: 11px; border-radius: 3px; }
+  .swatch.now { border: 1px dashed var(--flag); background: var(--flag-soft); }
+  .swatch.next { border: 1px solid var(--accent); background: var(--accent-soft); }
+  .swatch.keep { border: 1px solid var(--line); background: var(--surface-muted); }
+
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; min-width: 0; }
+  .card h2 { margin: 0 0 12px; font-size: 14px; letter-spacing: .04em; color: var(--ink-2); font-weight: 650; }
+  .table-scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 560px; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  th { font-size: 11px; letter-spacing: .08em; color: var(--ink-3); font-weight: 600; }
+  td.item-id { font-family: var(--mono); color: var(--ink-3); white-space: nowrap; width: 34px; }
+  td strong { font-weight: 600; }
+
+  .item { border-top: 1px solid var(--line); padding-top: 30px; }
+  .item-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .item-head .num { font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
+  .item-head h2 { margin: 0; font-size: 19px; letter-spacing: -.01em; text-wrap: balance; }
+  .item-note { margin: 0 0 18px; color: var(--ink-2); font-size: 13px; max-width: 70ch; }
+  .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+  .board { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; min-width: 0; }
+  .board-label { display: flex; align-items: center; gap: 8px; font-size: 11px; font-weight: 650; letter-spacing: .1em; margin-bottom: 10px; }
+  .board.now .board-label { color: var(--flag); }
+  .board.next .board-label { color: var(--accent); }
+  .board-label i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .board-foot { margin-top: 10px; font-size: 11.5px; color: var(--ink-3); line-height: 1.6; }
+  .board-foot b { color: var(--ink-2); font-weight: 600; }
+
+  /* 迷你窗口 */
+  .win { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--paper); }
+  .win-bar { display: flex; align-items: center; gap: 5px; padding: 6px 9px; background: var(--surface); border-bottom: 1px solid var(--line-soft); }
+  .win-bar i { width: 6px; height: 6px; border-radius: 50%; background: var(--surface-muted); }
+  .win-name { margin-left: 6px; font-size: 10.5px; font-weight: 600; color: var(--ink-2); }
+  .win-nav { margin-left: auto; display: flex; gap: 8px; font-size: 10px; color: var(--ink-3); }
+  .win-body { padding: 9px; display: flex; flex-direction: column; gap: 8px; }
+  .box { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 7px 8px; min-width: 0; }
+  .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .bar { height: 5px; border-radius: 3px; background: var(--surface-muted); }
+  .w30 { width: 30%; } .w45 { width: 45%; } .w55 { width: 55%; } .w70 { width: 70%; }
+  .txt { font-size: 10.5px; color: var(--ink-3); line-height: 1.45; }
+  .txt.strong { color: var(--ink); font-weight: 600; font-size: 11.5px; }
+  .svc-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  .chip { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 9.5px; border: 1px solid var(--line); background: var(--surface-muted); color: var(--ink-2); white-space: nowrap; }
+  .chip.ok { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); background: var(--accent-soft); }
+
+  /* Tab 行 */
+  .tabs { display: flex; align-items: center; gap: 10px; font-size: 11px; padding: 4px 1px; }
+  .tabs .right { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+  .tab { color: var(--ink-3); white-space: nowrap; }
+  .now .tab.is-on { color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; }
+  .next .tab.is-on { color: var(--ink); font-weight: 650; padding-bottom: 3px; box-shadow: inset 0 -2px 0 var(--accent); }
+  .next .tabs { border-bottom: 1px solid color-mix(in srgb, var(--ink) 22%, transparent); padding-bottom: 3px; }
+  .tabbtn { border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: 9.5px; color: var(--ink-3); background: var(--surface); }
+
+  /* Hero 三列 */
+  .hero3 { display: grid; grid-template-columns: 1.05fr 1.15fr .9fr; gap: 7px; border-block: 1px solid var(--line-soft); padding: 7px 0; }
+  .hero-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; border-left: 1px solid var(--line-soft); padding-left: 7px; }
+  .hero-cell:first-child { border-left: 0; padding-left: 0; }
+  .big { font-family: var(--mono); font-size: 15px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .ring { width: 34px; height: 34px; border-radius: 50%; border: 5px solid var(--surface-muted); border-top-color: var(--accent); border-right-color: var(--accent); margin-top: 4px; }
+
+  .blank { height: 74px; border: 1px dashed var(--flag); border-radius: 8px; background: var(--flag-soft); display: grid; place-items: center; text-align: center; font-size: 10px; color: var(--flag); padding: 6px; }
+  .heat-panel { border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .heat-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .heat-head .txt.strong { color: var(--accent); }
+  .heat-grid { display: grid; grid-template-rows: repeat(7, 6px); grid-auto-flow: column; grid-auto-columns: 6px; gap: 2px; }
+  .heat-grid i { border-radius: 1.5px; background: var(--surface-muted); }
+  .heat-legend { display: flex; align-items: center; gap: 4px; font-size: 9px; color: var(--ink-3); }
+  .heat-legend i { width: 6px; height: 6px; border-radius: 1.5px; background: var(--surface-muted); display: inline-block; }
+  .heat-legend i:nth-child(2) { background: color-mix(in srgb, var(--accent) 35%, var(--surface-muted)); }
+  .heat-legend i:nth-child(3) { background: color-mix(in srgb, var(--accent) 65%, var(--surface-muted)); }
+  .heat-legend i:nth-child(4) { background: var(--accent); }
+
+  /* 测量标注 */
+  .measure { display: flex; align-items: center; gap: 6px; color: var(--flag); font-size: 9.5px; }
+  .measure::before, .measure::after { content: ""; height: 1px; background: var(--flag); flex: 1; opacity: .5; }
+  .gap-now { height: 30px; display: grid; place-items: center; }
+  .gap-next { height: 9px; display: grid; place-items: center; }
+  .next .measure { color: var(--accent); }
+  .next .measure::before, .next .measure::after { background: var(--accent); }
+  .content-title { font-size: 12px; font-weight: 650; }
+  .divider { border-top: 1px solid var(--line); }
+
+  /* 接入 */
+  .access-mini { display: grid; grid-template-columns: 1fr 1.15fr; gap: 8px; }
+  .rail-group { display: flex; flex-direction: column; gap: 4px; }
+  .group-title { font-size: 10px; font-weight: 650; color: var(--ink-2); }
+  .group-note { font-size: 9.5px; color: var(--ink-3); }
+  .flagged { outline: 1px dashed var(--flag); outline-offset: 3px; border-radius: 4px; }
+  .one-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; }
+  .one-line .sep { color: var(--ink-3); }
+
+  /* 模型 / 设置底栏 */
+  .toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .toolbar .search { flex: 1; min-width: 70px; height: 16px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+  .split { display: grid; grid-template-columns: 27% 1fr; gap: 7px; min-height: 86px; }
+  .railcol { border-right: 1px solid var(--line-soft); padding-right: 6px; display: flex; flex-direction: column; gap: 5px; }
+  .listcol { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .model-line { display: flex; align-items: center; gap: 5px; padding: 4px 0; border-top: 1px solid var(--line-soft); }
+  .toggle { width: 16px; height: 9px; border-radius: 5px; background: var(--surface-muted); flex: none; }
+  .toggle.on { background: var(--accent); }
+  .foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border-top: 1px solid var(--line-soft); background: var(--surface-muted); font-size: 10px; color: var(--ink-2); border-radius: 0 0 7px 7px; }
+  .foot .actions { display: flex; gap: 5px; }
+  .foot-btn { border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; background: var(--surface); white-space: nowrap; }
+  .foot-btn.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .foot.next { border: 1px solid var(--accent); border-radius: 7px; background: var(--accent-soft); color: var(--accent); }
+  .foot.next .foot-btn { color: var(--ink-2); }
+  .foot.next .foot-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .settings-mini { display: grid; grid-template-columns: 26% 1fr; gap: 7px; }
+  .detailcol { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .page-head { display: flex; flex-direction: column; gap: 3px; }
+  .page-head .t { font-size: 14px; font-weight: 700; }
+  .page-head .s { font-size: 9.5px; color: var(--ink-3); }
+
+  .closing { border-top: 1px solid var(--line); padding-top: 26px; display: grid; grid-template-columns: 1fr 1fr; gap: 26px; }
+  .closing h2 { font-size: 15px; margin: 0 0 10px; }
+  .closing ul { margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
+  .closing li b { color: var(--ink); font-weight: 600; }
+  .ask { background: var(--surface); border: 1px solid var(--accent); border-radius: 12px; padding: 16px 18px; }
+  .ask h2 { margin: 0 0 10px; font-size: 14px; color: var(--accent); }
+  .ask ol { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink-2); display: flex; flex-direction: column; gap: 8px; }
+  .ask b { color: var(--ink); }
+
+  @media (max-width: 860px) {
+    .compare, .closing { grid-template-columns: 1fr; }
+    body { font-size: 14px; }
+    .win-body { padding: 8px; }
+    .hero3 { grid-template-columns: 1fr 1fr; }
+    .hero3 .hero-cell:last-child { grid-column: 1 / -1; border-left: 0; padding-left: 0; border-top: 1px solid var(--line-soft); padding-top: 6px; }
+    .one-line { white-space: normal; }
+  }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="kicker">P12 · 设计示意</div>
+    <h1>界面细节调整示意</h1>
+    <p class="lede">依据 11 月 23 日的五张真机截图，把总览、Tab 行、接入、模型、设置五处改动画成前后对照。图上数值与列表为示意，不代表真实统计；确认后由执行 Pane 落地，本 Pane 只做设计与验收。</p>
+    <div class="meta">默认窗口 980×650 · 暖白 · 墨绿 · 只动展示层，不改指标口径、保存语义与请求筛选</div>
+    <div class="legend">
+      <span><i class="swatch now"></i>现状 / 待删除或待收紧</span>
+      <span><i class="swatch next"></i>建议</span>
+      <span><i class="swatch keep"></i>保持不变</span>
+    </div>
+  </header>
+
+  <section class="card">
+    <h2>五处改动一览</h2>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>#</th><th>位置</th><th>改动</th><th>不动的部分</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="item-id">01</td><td><strong>总览</strong></td><td>活跃度热力图移入 Hero 下方，删除「活跃度」Tab</td><td>命中率、三项 KPI、价值估算口径</td></tr>
+          <tr><td class="item-id">02</td><td><strong>请求</strong></td><td>Tab 行与内容线间距收紧，选中态统一为文字 + 下划线</td><td>筛选、排序、翻页与内部滚动</td></tr>
+          <tr><td class="item-id">03</td><td><strong>接入</strong></td><td>删除「接入中心」标题；两处两行说明各并为一行</td><td>左栏分组、01/02/03 结构与全部配置项</td></tr>
+          <tr><td class="item-id">04</td><td><strong>模型</strong></td><td>删除「模型管理」标题；保存栏收进列表列</td><td>搜索、导入导出、测试、来源 rail</td></tr>
+          <tr><td class="item-id">05</td><td><strong>设置</strong></td><td>删除「基本设置」标题；保存栏收进详情列</td><td>四个分区、全部设置项与保存逻辑</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="item">
+    <div class="item-head"><span class="num">01</span><h2>总览：活跃度入页</h2></div>
+    <p class="item-note">Hero 之下目前是整片空白。把「活跃度」整块搬进这块区域，Tab 只剩总览 / 趋势 / 请求，首屏不再需要为空白留位置。</p>
+    <div class="compare">
+      <article class="board now">
+        <div class="board-label"><i></i>现状</div>
+        <div class="win">
+          <div class="win-bar"><i></i><i></i><i></i><span class="win-name">Cursor 助手</span><span class="win-nav"><span>总览</span><span>接入</span><span>模型</span><span>设置</span></span></div>
+          <div class="win-body">
+            <div class="svc-row">
+              <div class="box"><div class="row"><span class="txt strong">Cursor</span><span class="chip ok">运行中</span></div><div class="bar w70" style="margin-top:5px"></div></div>
+              <div class="box"><div class="row"><span class="txt strong">Gateway</span><span class="chip">未启用</span></div><div class="bar w55" style="margin-top:5px"></div></div>
+            </div>
+            <div class="tabs">
+              <span class="tab is-on">总览</span>
+              <span class="right"><span class="tab">趋势</span><span class="tab">活跃度</span><span class="tab">请求</span><span class="tabbtn">↻</span><span class="tabbtn">重置</span></span>
+            </div>
+            <div class="hero3">
+              <div class="hero-cell"><span class="txt">缓存命中率</span><span class="big">95.76%</span><span class="ring"></span></div>
+              <div class="hero-cell"><span class="txt">对话轮次</span><span class="big">1.2K</span><span class="txt">LLM 调用 41K</span></div>
+              <div class="hero-cell"><span class="txt">价值估算</span><span class="big">$4129.09</span><span class="txt">缓存读取 4.6B</span></div>
+            </div>
+            <div class="blank">空白区域：约占首屏四成高度，没有任何内容</div>
+          </div>
+        </div>
+        <p class="board-foot"><b>问题：</b>Tab 多一个入口，首屏又留下一大块无内容区域；活跃度要切走才能看。</p>
+      </article>
+      <article class="board next">
+        <div class="board-label"><i></i>建议</div>
+        <div class="win">
+          <div class="win-bar"><i></i><i></i><i></i><span class="win-name">Cursor 助手</span><span class="win-nav"><span>总览</span><span>接入</span><span>模型</span><span>设置</span></span></div>
+          <div class="win-body">
+            <div class="svc-row">
+              <div class="box"><div class="row"><span class="txt strong">Cursor</span><span class="chip ok">运行中</span></div><div class="bar w70" style="margin-top:5px"></div></div>
+              <div class="box"><div class="row"><span class="txt strong">Gateway</span><span class="chip">未启用</span></div><div class="bar w55" style="margin-top:5px"></div></div>
+            </div>
+            <div class="tabs">
+              <span class="tab is-on">总览</span>
+              <span class="right"><span class="tab">趋势</span><span class="tab">请求</span><span class="tabbtn">↻</span><span class="tabbtn">重置</span></span>
+            </div>
+            <div class="hero3">
+              <div class="hero-cell"><span class="txt">缓存命中率</span><span class="big">95.76%</span><span class="ring"></span></div>
+              <div class="hero-cell"><span class="txt">对话轮次</span><span class="big">1.2K</span><span class="txt">LLM 调用 41K</span></div>
+              <div class="hero-cell"><span class="txt">价值估算</span><span class="big">$4129.09</span><span class="txt">缓存读取 4.6B</span></div>
+            </div>
+            <div class="heat-panel">
+              <div class="heat-head">
+                <span class="txt strong">近 52 周活跃度</span>
+                <span class="heat-legend">少<i></i><i></i><i></i><i></i>多</span>
+              </div>
+              <div class="heat-grid" id="heatGrid" aria-hidden="true"></div>
+              <div class="row"><span class="txt">12 月　1 月　2 月　3 月　4 月　5 月　6 月　7 月　8 月　9 月　10 月　11 月</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="board-foot"><b>说明：</b>热力图沿用现有近 52 周数据与配色，固定 52 周、无范围切换；单元悬停仍显示「日期 · 次数」。删除「活跃度」Tab 后，趋势与请求两个入口不变。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="item">
+    <div class="item-head"><span class="num">02</span><h2>请求页：Tab 行与内容线的间距</h2></div>
+    <p class="item-note">截图里 Tab 文字与下方内容线之间空出一大截；选中 Tab 又是白色胶囊，和顶部导航的下划线风格不一致。建议 Tab 整行收紧，选中态改为文字 + 下划线，并让一条细线直接承接它。</p>
+    <div class="compare">
+      <article class="board now">
+        <div class="board-label"><i></i>现状</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="tabs">
+              <span class="tab">总览</span>
+              <span class="right"><span class="tab">趋势</span><span class="tab">活跃度</span><span class="tab is-on">请求</span><span class="tabbtn">↻</span><span class="tabbtn">重置</span></span>
+            </div>
+            <div class="gap-now measure">约 30–40px 空白，没有视觉承接</div>
+            <div class="row"><span class="content-title">请求明细</span><span class="chip">今天</span><span class="chip">24 小时</span><span class="chip">30 天</span></div>
+            <div class="row"><span class="txt">91 个请求 · 输入 894K · 输出 64.1K</span></div>
+            <div class="box"><div class="bar w70"></div><div class="bar w55" style="margin-top:5px"></div><div class="bar w45" style="margin-top:5px"></div></div>
+          </div>
+        </div>
+        <p class="board-foot"><b>问题：</b>选中胶囊与导航风格不一致；Tab 与内容之间没有分隔线，视觉上悬空。</p>
+      </article>
+      <article class="board next">
+        <div class="board-label"><i></i>建议</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="tabs">
+              <span class="tab">总览</span>
+              <span class="right"><span class="tab">趋势</span><span class="tab is-on">请求</span><span class="tabbtn">↻</span><span class="tabbtn">重置</span></span>
+            </div>
+            <div class="gap-next measure">8px</div>
+            <div class="content-title">请求明细</div>
+            <div class="row"><span class="chip">今天</span><span class="chip">24 小时</span><span class="chip">7 天</span><span class="chip">30 天</span><span class="chip">全部供应商</span><span class="chip">全部模型</span></div>
+            <div class="row"><span class="txt">91 个请求 · 输入 894K · 输出 64.1K</span></div>
+            <div class="box"><div class="bar w70"></div><div class="bar w55" style="margin-top:5px"></div><div class="bar w45" style="margin-top:5px"></div></div>
+          </div>
+        </div>
+        <p class="board-foot"><b>说明：</b>Tab 文字 12px / 行高收紧，选中为墨色加粗 + 2px 墨绿下划线；下划线正下方 8px 处一条 1px 分隔线，标题距线 12px。内容、筛选与内部滚动都不变。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="item">
+    <div class="item-head"><span class="num">03</span><h2>接入：删标题，说明各自收成一行</h2></div>
+    <p class="item-note">「接入中心」大标题与顶部导航重复；左栏分组说明、右栏 01 标题说明都是两行，垂直空间被吃掉。说明文字不改写，只把第二行并回第一行。</p>
+    <div class="compare">
+      <article class="board now">
+        <div class="board-label"><i></i>现状</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="page-head flagged"><span class="t">接入中心</span></div>
+            <div class="access-mini">
+              <div class="rail-group">
+                <div class="flagged"><div class="group-title">对外提供服务</div><div class="group-note">本工具把模型提供给别人使用。</div></div>
+                <div class="box"><div class="row"><span class="txt strong">共享入口</span><span class="chip">未启用</span></div></div>
+                <div class="box"><div class="row"><span class="txt strong">Cursor 接入</span><span class="chip ok">运行中</span></div></div>
+              </div>
+              <div class="rail-group">
+                <div class="flagged"><div class="group-title"><span style="font-family:var(--mono)">01</span>　配置</div><div class="group-note">共享入口的启用、监听地址与公开模型。</div></div>
+                <div class="box"><div class="txt strong">共享入口</div><div class="bar w70" style="margin-top:5px"></div><div class="bar w45" style="margin-top:4px"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="board-foot"><b>问题：</b>页面标题与导航重复；两处说明各占两行，首屏少放了约 60px 内容。</p>
+      </article>
+      <article class="board next">
+        <div class="board-label"><i></i>建议</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="access-mini">
+              <div class="rail-group">
+                <div class="one-line"><span class="group-title">对外提供服务</span><span class="sep">·</span><span class="group-note">本工具把模型提供给别人使用</span></div>
+                <div class="box"><div class="row"><span class="txt strong">共享入口</span><span class="chip">未启用</span></div></div>
+                <div class="box"><div class="row"><span class="txt strong">Cursor 接入</span><span class="chip ok">运行中</span></div></div>
+              </div>
+              <div class="rail-group">
+                <div class="one-line"><span class="group-title" style="font-family:var(--mono)">01</span><span class="group-title">配置</span><span class="sep">·</span><span class="group-note">共享入口的启用、监听地址与公开模型</span></div>
+                <div class="box"><div class="txt strong">共享入口</div><div class="bar w70" style="margin-top:5px"></div><div class="bar w45" style="margin-top:4px"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="board-foot"><b>说明：</b>删除「接入中心」；左栏「对外提供服务 · 本工具把模型提供给别人使用」一行；右栏「01 配置 · 共享入口的启用、监听地址与公开模型」一行。序号 01 保留，说明文案不改写。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="item">
+    <div class="item-head"><span class="num">04</span><h2>模型：删标题，保存栏收进列表列</h2></div>
+    <p class="item-note">「模型管理」与导航重复。底栏目前横跨整张卡片，连来源 rail 下方也在内；建议把「已保存 · 共 37 个模型」和按钮收到列表列正下方，与列表左缘对齐。</p>
+    <div class="compare">
+      <article class="board now">
+        <div class="board-label"><i></i>现状</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="page-head flagged"><span class="t">模型管理</span></div>
+            <div class="toolbar"><span class="search"></span><span class="chip">导入</span><span class="chip">导出</span><span class="chip">＋ 新建模型</span></div>
+            <div class="split">
+              <div class="railcol"><span class="txt strong">按来源</span><span class="txt">全部 37</span><span class="txt">ChatGPT 2</span><span class="txt">API 密钥 35</span></div>
+              <div class="listcol">
+                <div class="txt strong">ChatGPT 订阅</div>
+                <div class="model-line"><span class="toggle"></span><span class="txt">gpt-5.6-sol-local</span><span class="chip">未测试</span></div>
+                <div class="model-line"><span class="toggle on"></span><span class="txt">smartdk</span><span class="chip">未测试</span></div>
+                <div class="model-line"><span class="toggle on"></span><span class="txt">gpt-6.2-sol-211</span><span class="chip">未测试</span></div>
+              </div>
+            </div>
+            <div class="foot"><span>已保存 · 共 37 个模型</span><span class="actions"><span class="foot-btn">重新加载</span><span class="foot-btn primary">保存模型配置</span></span></div>
+          </div>
+        </div>
+        <p class="board-foot"><b>问题：</b>底栏跨越 rail 与列表两列，状态归属不清；标题占一行。</p>
+      </article>
+      <article class="board next">
+        <div class="board-label"><i></i>建议</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="toolbar"><span class="search"></span><span class="chip">导入</span><span class="chip">导出</span><span class="chip">＋ 新建模型</span></div>
+            <div class="split">
+              <div class="railcol"><span class="txt strong">按来源</span><span class="txt">全部 37</span><span class="txt">ChatGPT 2</span><span class="txt">API 密钥 35</span></div>
+              <div class="listcol">
+                <div class="txt strong">ChatGPT 订阅</div>
+                <div class="model-line"><span class="toggle"></span><span class="txt">gpt-5.6-sol-local</span><span class="chip">未测试</span></div>
+                <div class="model-line"><span class="toggle on"></span><span class="txt">smartdk</span><span class="chip">未测试</span></div>
+                <div class="model-line"><span class="toggle on"></span><span class="txt">gpt-6.2-sol-211</span><span class="chip">未测试</span></div>
+                <div class="foot next"><span>已保存 · 共 37 个模型</span><span class="actions"><span class="foot-btn">重新加载</span><span class="foot-btn primary">保存模型配置</span></span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="board-foot"><b>说明：</b>底栏成为列表列的页脚，左缘与列表对齐，底部圆角跟随卡片；rail 列延伸到底。保存状态、重新加载与禁用条件都不变。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="item">
+    <div class="item-head"><span class="num">05</span><h2>设置：删标题，保存栏收进详情列</h2></div>
+    <p class="item-note">左栏已经标着「基本设置」，右侧再写一遍是重复；底栏横跨全宽，把左栏也包进来。建议直接从 01 开始，底栏只覆盖右侧详情列。</p>
+    <div class="compare">
+      <article class="board now">
+        <div class="board-label"><i></i>现状</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="settings-mini">
+              <div class="railcol"><span class="txt">系统设置</span><span class="txt strong">基本设置</span><span class="txt">会话与日志</span><span class="txt">网络与请求</span></div>
+              <div class="detailcol">
+                <div class="page-head flagged"><span class="t">基本设置</span><span class="s">界面偏好、启动窗口、广告与更新</span></div>
+                <div class="txt strong">01　外观与语言</div>
+                <div class="row"><span class="txt">界面语言</span><span class="chip">简体中文</span></div>
+                <div class="row"><span class="txt">界面主题</span><span class="chip">跟随系统</span><span class="chip">亮色</span><span class="chip">暗色</span></div>
+              </div>
+            </div>
+            <div class="foot"><span>已保存</span><span class="actions"><span class="foot-btn">重新加载</span><span class="foot-btn primary">保存设置</span></span></div>
+          </div>
+        </div>
+        <p class="board-foot"><b>问题：</b>标题与左栏重复；底栏横跨全宽，与「设置只作用于右侧详情」不对应。</p>
+      </article>
+      <article class="board next">
+        <div class="board-label"><i></i>建议</div>
+        <div class="win">
+          <div class="win-body">
+            <div class="settings-mini">
+              <div class="railcol"><span class="txt">系统设置</span><span class="txt strong">基本设置</span><span class="txt">会话与日志</span><span class="txt">网络与请求</span></div>
+              <div class="detailcol">
+                <div class="txt strong">01　外观与语言</div>
+                <div class="row"><span class="txt">界面语言</span><span class="chip">简体中文</span></div>
+                <div class="row"><span class="txt">界面主题</span><span class="chip">跟随系统</span><span class="chip">亮色</span><span class="chip">暗色</span></div>
+                <div class="row"><span class="txt">界面配色</span><span class="chip">暖白 · 墨绿</span><span class="chip">宣纸 · 朱砂</span></div>
+                <div class="foot next"><span>已保存</span><span class="actions"><span class="foot-btn">重新加载</span><span class="foot-btn primary">保存设置</span></span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="board-foot"><b>说明：</b>删除「基本设置 / 界面偏好、启动窗口、广告与更新」；详情直接从 01 外观与语言开始。底栏宽 = 详情列，左右缩进与内容一致，固定在列底部。</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="closing">
+    <div>
+      <h2>落地口径</h2>
+      <ul>
+        <li><b>只动展示层</b>：不删数据、不改接口、不改保存语义与请求筛选分页。</li>
+        <li><b>总览</b>：活跃度热力图放在 Hero 下方，数据沿用现有近 52 周；Tab 变为总览 / 趋势 / 请求。</li>
+        <li><b>请求</b>：Tab 去胶囊，选中用墨色 + 2px 下划线；Tab 行下 8px 一条 1px 分隔线。</li>
+        <li><b>接入 / 模型 / 设置</b>：删除三处重复大标题；说明合并为一行，文案不改写；保存栏归属各自内容列。</li>
+        <li><b>验收</b>：980×650、980×640、1440×900 × 亮暗 × 各视图；长列表仅在内容区内部滚动；隔离副本跑一次原生桌面。</li>
+        <li><b>流程</b>：确认后写成 P12 工单，交执行 Pane 实施；本 Pane 只复核与收口。</li>
+      </ul>
+    </div>
+    <div class="ask">
+      <h2>需要你确认的 3 点</h2>
+      <ol>
+        <li><b>总览放什么</b>：只放「近 52 周活跃度」热力图（推荐），还是热力图 + 最近请求摘要？</li>
+        <li><b>请求页 Tab 选中态</b>：文字 + 下划线（推荐，与顶部导航一致），还是保留胶囊只缩间距？</li>
+        <li><b>接入页说明文字</b>：保留并各并成一行（推荐），还是直接删掉两段说明只留标题？</li>
+      </ol>
+    </div>
+  </section>
+</div>
+
+<script>
+  (function () {
+    var grid = document.getElementById("heatGrid");
+    if (!grid) return;
+    var tones = ["0", "1", "2", "3", "4"];
+    // 示意用固定图案，不声称真实数据
+    var pattern = [0,1,2,2,3,4,3, 1,2,3,4,4,3,2, 2,3,4,4,3,3,1, 1,1,2,3,3,4,4, 3,4,4,3,2,2,1, 0,1,2,3,4,4,3, 2,3,3,2,1,1,0];
+    var cells = 22 * 7;
+    var html = "";
+    for (var i = 0; i < cells; i++) {
+      var tone = pattern[(i * 7 + Math.floor(i / 7) * 3) % pattern.length];
+      html += '<i data-t="' + tone + '"></i>';
+    }
+    grid.innerHTML = html;
+    var colors = [
+      "var(--surface-muted)",
+      "color-mix(in srgb, var(--accent) 22%, var(--surface-muted))",
+      "color-mix(in srgb, var(--accent) 40%, var(--surface-muted))",
+      "color-mix(in srgb, var(--accent) 62%, var(--surface-muted))",
+      "var(--accent)"
+    ];
+    Array.prototype.forEach.call(grid.querySelectorAll("i"), function (el) {
+      el.style.background = colors[Number(el.getAttribute("data-t"))] || colors[0];
+    });
+  })();
+</script>

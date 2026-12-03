@@ -61,8 +61,8 @@ const (
 	DefaultGatewayListenAddr      = "127.0.0.1:18091"
 	MaxGatewayPublicModelIDLength = 128
 	GatewayTokenByteLength        = 32
-	PreGatewayBackupSuffix   = ".bak-pre-gateway"
-	configFilePerm           = 0o600
+	PreGatewayBackupSuffix        = ".bak-pre-gateway"
+	configFilePerm                = 0o600
 
 	DefaultStreamContinuationMaxPerTurn         = 1
 	MaxStreamContinuationMaxPerTurn             = 1
@@ -119,7 +119,8 @@ type HomeMetricsConfig struct {
 }
 
 type AppearanceConfig struct {
-	Theme string `json:"theme" yaml:"theme"`
+	Theme   string `json:"theme" yaml:"theme"`
+	Palette string `json:"palette" yaml:"palette"`
 }
 
 type AdvertisingConfig struct {
@@ -250,7 +251,8 @@ func DefaultConfig() Config {
 			Mode: DefaultRoutingMode,
 		},
 		Appearance: AppearanceConfig{
-			Theme: DefaultTheme,
+			Theme:   DefaultTheme,
+			Palette: appearance.DefaultPalette,
 		},
 		Advertising: AdvertisingConfig{
 			Enabled: false,
@@ -290,6 +292,7 @@ func normalizeConfig(input Config, previousAdapters []ModelAdapterConfig) (Confi
 	output.ProxyListenAddr = proxyListenAddr
 	output.HomeMetrics.IncludeCacheWriteInHitRate = input.HomeMetrics.IncludeCacheWriteInHitRate
 	output.Appearance.Theme = appearance.Normalize(input.Appearance.Theme)
+	output.Appearance.Palette = appearance.NormalizePalette(input.Appearance.Palette)
 	output.Advertising.Enabled = input.Advertising.Enabled
 	output.Desktop.ExitOnWindowClose = input.Desktop.ExitOnWindowClose
 	output.Desktop.ShowDockIcon = input.Desktop.ShowDockIcon

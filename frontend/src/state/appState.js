@@ -25,6 +25,7 @@ import {
   collapseGatewayPublicModelsForPersist,
   gatewayPublicModelInvalid,
   normalizeTheme,
+  normalizePalette,
   resolveEffectiveTheme,
 } from "@/state/configProjection";
 import {
@@ -728,6 +729,7 @@ function normalizeConfig(source) {
     },
     appearance: {
       theme: normalizeTheme(appearance.theme),
+      palette: normalizePalette(appearance.palette),
     },
     advertising: {
       enabled: asBoolean(advertising.enabled),
@@ -850,6 +852,7 @@ function snapshotSettingsSection(source = appState) {
     observabilityRetentionDays: Number(source.observabilityRetentionDays) || 0,
     observabilityMaxDiskMB: Number(source.observabilityMaxDiskMB) || 0,
     appearanceTheme: normalizeTheme(source.appearanceTheme),
+    appearancePalette: normalizePalette(source.appearancePalette),
     advertisingEnabled: Boolean(source.advertisingEnabled),
     exitOnWindowClose: Boolean(source.exitOnWindowClose),
     showDockIcon: Boolean(source.showDockIcon),
@@ -903,6 +906,7 @@ function applyConfigSectionSnapshot(scope, raw) {
     appState.observabilityRetentionDays = Number(parsed.observabilityRetentionDays) || 0;
     appState.observabilityMaxDiskMB = Number(parsed.observabilityMaxDiskMB) || 0;
     appState.appearanceTheme = normalizeTheme(parsed.appearanceTheme);
+    appState.appearancePalette = normalizePalette(parsed.appearancePalette);
     appState.advertisingEnabled = Boolean(parsed.advertisingEnabled);
     appState.exitOnWindowClose = Boolean(parsed.exitOnWindowClose);
     appState.showDockIcon = Boolean(parsed.showDockIcon);
@@ -1022,6 +1026,7 @@ function applyConfigToState(config, { modelAdaptersOnly = false, savedScope = ""
   appState.routingMode = normalized.routing.mode;
   appState.includeCacheWriteInHitRate = normalized.homeMetrics.includeCacheWriteInHitRate;
   appState.appearanceTheme = normalized.appearance.theme;
+  appState.appearancePalette = normalized.appearance.palette;
   appState.advertisingEnabled = normalized.advertising.enabled;
   appState.exitOnWindowClose = normalized.desktop.exitOnWindowClose;
   appState.showDockIcon = normalized.desktop.showDockIcon;
@@ -1383,6 +1388,7 @@ export const appState = reactive({
   routingMode: cachedConfig.routing.mode,
   includeCacheWriteInHitRate: cachedConfig.homeMetrics.includeCacheWriteInHitRate,
   appearanceTheme: cachedConfig.appearance.theme,
+  appearancePalette: cachedConfig.appearance.palette,
   effectiveAppearanceTheme: resolveEffectiveTheme(cachedConfig.appearance.theme, false),
   advertisingEnabled: cachedConfig.advertising.enabled,
   exitOnWindowClose: cachedConfig.desktop.exitOnWindowClose,
@@ -1517,7 +1523,15 @@ export function applyAppearanceTheme(value) {
   if (typeof document !== "undefined") {
     document.documentElement.dataset.theme = effective;
   }
-  syncNativeWindowBackground(effective);
+  syncNativeWindowBackground(effective, normalizePalette(appState.appearancePalette));
+}
+
+export function applyAppearancePalette(value) {
+  const palette = normalizePalette(value);
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.palette = palette;
+  }
+  syncNativeWindowBackground(appState.effectiveAppearanceTheme, palette);
 }
 
 function readSystemPrefersDark() {
@@ -1533,12 +1547,13 @@ function readSystemPrefersDark() {
 
 let lastSyncedNativeTheme = "";
 
-function syncNativeWindowBackground(effective) {
-  if (effective === lastSyncedNativeTheme) {
+function syncNativeWindowBackground(effective, palette) {
+  const key = `${effective}/${palette}`;
+  if (key === lastSyncedNativeTheme) {
     return;
   }
-  lastSyncedNativeTheme = effective;
-  setAppearanceTheme(effective).catch(() => {});
+  lastSyncedNativeTheme = key;
+  setAppearanceTheme(effective, palette).catch(() => {});
 }
 
 function bindSystemThemeMedia() {
@@ -1567,6 +1582,9 @@ function bindSystemThemeMedia() {
 
 watchSyncEffect(() => {
   applyAppearanceTheme(appState.appearanceTheme);
+});
+watchSyncEffect(() => {
+  applyAppearancePalette(appState.appearancePalette);
 });
 bindSystemThemeMedia();
 
@@ -1919,6 +1937,7 @@ export async function persistUserConfig() {
     },
     appearance: {
       theme: normalizeTheme(appState.appearanceTheme),
+      palette: normalizePalette(appState.appearancePalette),
     },
     advertising: {
       enabled: asBoolean(appState.advertisingEnabled),

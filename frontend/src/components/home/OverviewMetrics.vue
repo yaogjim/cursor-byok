@@ -1,12 +1,19 @@
 <script setup>
+import ActivityHeatmap from "@/components/home/ActivityHeatmap.vue";
 import CacheHitRateChart from "@/components/charts/CacheHitRateChart.vue";
 import Switch from "@/components/ui/Switch.vue";
 import Tooltip from "@/components/ui/Tooltip.vue";
 import { appState, saveIncludeCacheWriteInHitRate } from "@/state/appState";
 import { formatCompactInteger, formatInteger } from "@/utils/numberFormat";
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 
-const emit = defineEmits(["refresh", "reset", "open-ad"]);
+const emit = defineEmits(["refresh", "reset", "open-ad", "view-change", "retry-activity"]);
+
+const HOME_VIEW_TABS = [
+  { value: "overview", label: "总览" },
+  { value: "trend", label: "趋势" },
+  { value: "requests", label: "请求" },
+];
 
 const TOKEN_PRICE_PER_MILLION = {
   input: 5,
@@ -16,6 +23,10 @@ const TOKEN_PRICE_PER_MILLION = {
 };
 
 const props = defineProps({
+  activityDaily: { type: Array, default: () => [] },
+  activityLoading: { type: Boolean, default: false },
+  activityError: { type: String, default: "" },
+  recentSummary: { type: Object, default: () => ({}) },
   metrics: {
     type: Object,
     required: true,
@@ -39,6 +50,10 @@ const props = defineProps({
   homeAds: {
     type: Array,
     default: () => [],
+  },
+  view: {
+    type: String,
+    default: "overview",
   },
 });
 
@@ -242,14 +257,74 @@ const normalizedHomeAds = computed(() => {
 });
 
 const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
+
+const recentSummaryRows = computed(() => {
+  const summary = props.recentSummary && typeof props.recentSummary === "object" ? props.recentSummary : {};
+  const calls = normalizeNumber(summary.providerCallsTotal);
+  const cacheRead = normalizeNumber(summary.cacheReadTokens);
+  const cacheWrite = normalizeNumber(summary.cacheWriteTokens);
+  const prompt = normalizeNumber(summary.promptTokensTotal);
+  const nonCacheInput = Math.max(0, prompt - cacheRead - cacheWrite);
+  const derivedRate = calculateRate(cacheRead, cacheRead + nonCacheInput);
+  const hitRate = summary.cacheHitRate == null ? derivedRate : Number(summary.cacheHitRate);
+  const input = priceTokens(nonCacheInput, TOKEN_PRICE_PER_MILLION.input);
+  const output = priceTokens(Math.max(0, normalizeNumber(summary.requestTokensTotal) - prompt), TOKEN_PRICE_PER_MILLION.output);
+  const cacheReadCost = priceTokens(cacheRead, TOKEN_PRICE_PER_MILLION.cacheRead);
+  const cacheWriteCost = priceTokens(cacheWrite, TOKEN_PRICE_PER_MILLION.cacheWrite);
+  const hasData = calls > 0 || prompt > 0 || Number.isFinite(hitRate);
+  return {
+    hasData,
+    calls,
+    hitRate: Number.isFinite(hitRate) ? formatRateLabel(hitRate) : "—",
+    cost: hasData ? formatUSD(input + output + cacheReadCost + cacheWriteCost) : "—",
+  };
+});
+
+function handleTabKeydown(event) {
+  const current = HOME_VIEW_TABS.findIndex((tab) => tab.value === props.view);
+  let next = null;
+  if (event.key === "ArrowRight") {
+    next = (current + 1) % HOME_VIEW_TABS.length;
+  } else if (event.key === "ArrowLeft") {
+    next = (current - 1 + HOME_VIEW_TABS.length) % HOME_VIEW_TABS.length;
+  } else if (event.key === "Home") {
+    next = 0;
+  } else if (event.key === "End") {
+    next = HOME_VIEW_TABS.length - 1;
+  }
+  if (next == null) {
+    return;
+  }
+  event.preventDefault();
+  const list = event.currentTarget.closest('[role="tablist"]');
+  const tabs = list ? Array.from(list.querySelectorAll('[role="tab"]')) : [];
+  emit("view-change", HOME_VIEW_TABS[next].value);
+  nextTick(() => tabs[next]?.focus());
+}
 </script>
 
 <template>
-  <div>
-    <div class="flex flex-col gap-3">
-      <div class="page-title-row">
+  <div class="home-metrics">
+    <div class="home-metrics-content flex flex-col gap-3">
+      <div class="page-title-row home-view-header">
         <div class="page-title-block">
-          <h2 class="page-title">使用分析</h2>
+          <div class="home-view-tabs" role="tablist" aria-label="统计视图">
+            <button
+              v-for="tab in HOME_VIEW_TABS"
+              :id="`home-view-tab-${tab.value}`"
+              :key="tab.value"
+              type="button"
+              role="tab"
+              aria-controls="home-view-panel"
+              :aria-selected="view === tab.value"
+              :tabindex="view === tab.value ? 0 : -1"
+              :class="view === tab.value ? 'is-on' : ''"
+              @click="emit('view-change', tab.value)"
+              @keydown="handleTabKeydown"
+            >
+              {{ tab.label }}
+            </button>
+          </div>
         </div>
         <div
           class="flex min-w-0 flex-wrap items-center justify-end gap-2"
@@ -312,38 +387,49 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
         </div>
       </div>
 
-      <div class="ui-card ui-card--flush">
-        <div
-          class="ui-card-body grid grid-cols-2 gap-4 min-[900px]:grid-cols-5"
-        >
-        <div class="flex min-h-0 min-w-0 flex-col justify-between gap-1">
-          <div class="center-row justify-start gap-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
-            <span>缓存命中率</span>
-            <Tooltip>
-              <div class="w-[280px] space-y-3">
-                <div class="border-b border-[var(--color-border)] pb-3">
-                  <Switch
-                    compact
-                    label="计入缓存创建"
-                    description="开启后把缓存创建纳入分母"
-                    enabled-text="当前按复用率口径显示"
-                    disabled-text="当前按默认命中率口径显示"
-                    :enabled="includeCacheWriteInHitRate"
-                    :busy="homeMetricsConfigSaving"
-                    :disabled="homeMetricsConfigSaving"
-                    @change="toggleIncludeCacheWriteInHitRate"
-                  />
+      <div
+        id="home-view-panel"
+        role="tabpanel"
+        :aria-labelledby="`home-view-tab-${view}`"
+      >
+        <template v-if="view === 'overview'">
+      <section class="home-hero" aria-label="本次会话概况">
+        <div class="home-hero-main">
+          <div class="home-hero-rate">
+            <div class="home-hero-label center-row justify-start gap-1 type-kicker">
+              <span>缓存命中率 · {{ selectedCacheRateModeLabel }}</span>
+              <Tooltip>
+                <div class="w-[280px] space-y-3">
+                  <div class="border-b border-[var(--color-border)] pb-3">
+                    <Switch
+                      compact
+                      label="计入缓存创建"
+                      description="开启后把缓存创建纳入分母"
+                      enabled-text="当前按复用率口径显示"
+                      disabled-text="当前按默认命中率口径显示"
+                      :enabled="includeCacheWriteInHitRate"
+                      :busy="homeMetricsConfigSaving"
+                      :disabled="homeMetricsConfigSaving"
+                      @change="toggleIncludeCacheWriteInHitRate"
+                    />
+                  </div>
+                  <div class="whitespace-pre-wrap">{{ cacheTooltipContent }}</div>
+                  <div v-if="homeMetricsConfigError" class="text-[11px] text-[var(--color-error-text)]">
+                    {{ homeMetricsConfigError }}
+                  </div>
                 </div>
-                <div class="whitespace-pre-wrap">{{ cacheTooltipContent }}</div>
-                <div v-if="homeMetricsConfigError" class="text-[11px] text-[var(--color-error-text)]">
-                  {{ homeMetricsConfigError }}
-                </div>
-              </div>
-            </Tooltip>
+              </Tooltip>
+            </div>
+            <div class="home-hero-number type-num">{{ selectedCacheHitRate == null ? '—' : formatRateLabel(selectedCacheHitRate) }}</div>
+            <div class="home-hero-chart">
+              <CacheHitRateChart :rate="selectedCacheHitRate" />
+            </div>
+            <div class="home-hero-detail">
+              <p class="home-muted">有效 {{ formatInteger(metrics.validTurnsTotal) }} / 异常 {{ formatInteger(metrics.invalidTurnsTotal) }} 轮对话</p>
+            </div>
           </div>
-          <CacheHitRateChart :rate="selectedCacheHitRate" />
         </div>
-
+        <div class="home-kpis">
         <div class="flex min-h-0 min-w-0 flex-col justify-between gap-1">
           <div class="center-row justify-start gap-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
             <span>对话轮次</span>
@@ -411,8 +497,9 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
           </div>
         </div>
 
-        <div class="flex min-h-0 min-w-0 flex-col justify-between gap-1">
-          <div class="center-row justify-start gap-1 text-[11px] font-semibold text-[var(--color-text-muted)]">
+        </div>
+        <div class="home-hero-summary">
+          <div class="center-row justify-end gap-1 type-kicker">
             <span>价值估算</span>
             <Tooltip :content="costTooltipContent" />
           </div>
@@ -425,14 +512,22 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
               {{ formatUSD(estimatedTokenCost.total) }}
             </div>
             <div class="mt-1 text-[11px] leading-4 text-[var(--color-text-faint)]">
-              缓存读写
-              <span :title="formatUSD(estimatedTokenCost.cacheRead + estimatedTokenCost.cacheWrite)">
-                {{ formatUSD(estimatedTokenCost.cacheRead + estimatedTokenCost.cacheWrite) }}
-              </span>
+              固定单价估算 · 非实际账单
             </div>
           </div>
+          <p class="home-muted">缓存读取 {{ formatCompactInteger(cacheReadTokensTotal) }} Token<br>缓存写入 {{ formatCompactInteger(cacheWriteTokensTotal) }} Token</p>
+          <p
+            class="home-hero-recent mt-1.5 leading-4 text-[11px] text-[var(--color-text-muted)]"
+            title="非实际账单"
+          >
+            <span class="font-semibold">近 30 天</span>
+            <span> · 请求 {{ recentSummaryRows.hasData ? formatInteger(recentSummaryRows.calls) : "—" }}</span>
+            <span> · 命中 {{ recentSummaryRows.hitRate }}</span>
+            <span> · 约 {{ recentSummaryRows.cost }}</span>
+          </p>
         </div>
-      </div>
+      </section>
+      <div>
       <div
         v-if="error"
         class="px-[var(--card-pad)] pb-3"
@@ -443,12 +538,17 @@ const hasHomeAd = computed(() => normalizedHomeAds.value.length > 0);
           {{ error }}
         </div>
       </div>
-      <div
-        v-if="$slots.analytics"
-        class="border-t border-[var(--color-border)] px-[var(--card-pad)] py-4"
-      >
-        <slot name="analytics" />
       </div>
+          <ActivityHeatmap
+            :activity-daily="activityDaily"
+            :activity-loading="activityLoading"
+            :activity-error="activityError"
+            @retry="emit('retry-activity')"
+          />
+        </template>
+        <div v-else class="home-analytics-panel">
+          <slot name="analytics" />
+        </div>
       </div>
     </div>
   </div>
