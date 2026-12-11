@@ -2,6 +2,7 @@ package modeladapter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -736,19 +737,82 @@ func TestOpenAIChatPreEventEOFRetriesAndDeadlineDoesNot(t *testing.T) {
 	})
 }
 
-func TestOpenAIHalfFrameDoesNotRetryOrConcatResponses(t *testing.T) {
+func TestOpenAIChatPartialFrameRecoversOnceWithoutConcat(t *testing.T) {
+	var mu sync.Mutex
 	hits := 0
+	requestHashes := make([]string, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
 		hits++
+		current := hits
+		requestHashes = append(requestHashes, fmt.Sprintf("%x", sha256.Sum256(body)))
+		mu.Unlock()
+
 		writer.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(writer, `data: {"choices":[]}`+"\n\n")
+		if current == 1 {
+			// 14 字节的部分 SSE 字段行；没有 data 行，EOF 后不得与下一次响应拼接。
+			_, _ = writer.Write([]byte("event: message"))
+			return
+		}
+		_, _ = fmt.Fprint(writer, "data: {\"model\":\"gpt-test\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(writer, "data: [DONE]\n\n")
 	}))
 	defer server.Close()
-	adapter := &OpenAIAdapter{client: server.Client(), retry: instantRetry()}
-	_, err := collectOpenAIStreamEventsWithServer(t, adapter, server.URL, "/v1/chat/completions")
-	assertOpenAIStreamTruncated(t, err, "missing completion marker")
-	if hits != 1 {
-		t.Fatalf("hits=%d, want 1", hits)
+
+	diagnostics := &StreamDiagnostics{}
+	adapter := &OpenAIAdapter{client: server.Client()}
+	events := make([]ModelEvent, 0, 4)
+	err := adapter.Stream(context.Background(), StreamRequest{
+		RequestID:         "request-1",
+		RunID:             "run-1",
+		ModelCallID:       "model-call-1",
+		BaseURL:           server.URL,
+		APIKey:            "test-key",
+		ProviderModelID:   "gpt-test",
+		OpenAIEndpoint:    "/v1/chat/completions",
+		Messages:          []Message{{Role: "user", Content: "hello"}},
+		MaxTokens:         128,
+		StreamDiagnostics: diagnostics,
+	}, func(event ModelEvent) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream failed: %v", err)
+	}
+	mu.Lock()
+	gotHits := hits
+	gotHashes := append([]string(nil), requestHashes...)
+	mu.Unlock()
+	if gotHits != 2 {
+		t.Fatalf("hits = %d, want 2", gotHits)
+	}
+	if len(gotHashes) != 2 || gotHashes[0] != gotHashes[1] {
+		t.Fatalf("recovery request bodies differ: %#v", gotHashes)
+	}
+	assertOpenAIEventKindCount(t, events, ModelEventKindTextDelta, 1)
+	assertOpenAIEventKindCount(t, events, ModelEventKindTurnFinished, 1)
+	if text := firstOpenAIEventForTest(events, ModelEventKindTextDelta); text == nil || text.Text != "hello" {
+		t.Fatalf("text events = %#v", events)
+	}
+
+	snapshot := diagnostics.Snapshot()
+	if snapshot.StreamRecoveryAttempts != 1 {
+		t.Fatalf("stream_recovery_attempts = %d, want 1", snapshot.StreamRecoveryAttempts)
+	}
+	if snapshot.RecoveryTrigger != RecoveryTriggerRawBytesEOF || snapshot.PreRecoveryByteCount != 14 {
+		t.Fatalf("pre-recovery diagnostics = %#v", snapshot)
+	}
+	if snapshot.PreRecoveryHTTPStatus != http.StatusOK || snapshot.PreRecoveryHTTPAttempt != 1 {
+		t.Fatalf("pre-recovery HTTP = status:%d attempt:%d", snapshot.PreRecoveryHTTPStatus, snapshot.PreRecoveryHTTPAttempt)
+	}
+	if snapshot.HostedToolPresent || snapshot.HostedItemObserved {
+		t.Fatalf("function-only request should have no hosted tool/item: %#v", snapshot)
 	}
 }
 

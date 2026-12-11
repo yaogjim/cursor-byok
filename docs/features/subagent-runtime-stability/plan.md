@@ -241,7 +241,7 @@ G2/G3/G4 的长会话减负候选与独立验收标准见 [修订设计 D1–D5]
 
 后续只读核查确认：§19.3m 只承诺本机内容库可回退；A 的干净 Host 条件是客户端自足性取证，不是本机 fork 的回归判据。当前 GUI 静态证据与历史零预取样本一致，但未新增 GUI 运行样本；A 仍未通过，B 故障注入通过的结论不变。当次证据见 [GUI/fork](evidence/gui-fork-observation.md) 与 [Blob 读取契约](evidence/blob-read-contract.md)。
 
-未完成缺口已登记台账，见 `task/todo.md`「未完成缺口台账（2026-12-10）」；构建/安装/发布由用户另行处理。
+未完成缺口已登记台账，见 `task/todo.md`「未完成缺口台账（2026-12-10）」；构建/安装/发布由用户另行处理。v2.2.0 单会话的断线收尾与后续 HTTP 200 流提前结束另记 GAP-16/17（[现场证据](evidence/interrupted-resume-stream-decode.md)），不归入暂停追查的 GAP-05（60 秒/502）。
 
 | 链路环节 | 目标锚点 | 设计/证据锚点 | 任务 | 预期证据 | 当前状态 |
 |---|---|---|---|---|---|
@@ -282,6 +282,9 @@ G2/G3/G4 的长会话减负候选与独立验收标准见 [修订设计 D1–D5]
 - 2026-12-09 21:23 语言切换安装（用户授权）：构建 `bin/local-build-20261209-lang/cursor-byok`（构建 SHA256 `28a14cce...`，含当前工作树 B3 与 reasoning 诊断），完整备份 `/Applications/cursor-byok.app.bak-20261209-212252-lang`，PID 79154 → 1365，监听 18080/18090，安装后 SHA256 `dc76d691...`。该安装不改变本工作流验证结论；真实 Cursor 入口 429→fallback 仍未验收。
 - 2026-12-09 长会话/结果一致性本地压力审计（不修改产品代码）：新增唯一测试 `internal/backend/forwarder/long_session_result_consistency_test.go`，使用 240 条合成历史条目、200 个在线 subagent run、24 个迟到 run，共 288 次派发（含 40 个在线重复、24 个迟到重复）。结果：224 个唯一结果各恰好 1 条 `tool_result`，无重复/无静默丢失；所有 run 进入终态且 `result.json` 完整；`bidi_stage_timing`、`actor_command_timing`、`session_store_io`、`pending_exec_observation` 在长会话负载下可用且字段未越白名单。非 `-race` 测试 22.70s（在线唯一批最大 19.12s），`-race` 163.83s（最大 2m25.27s，无 DATA RACE）；定向相关测试合集 28.553s；`go vet ./internal/backend/forwarder` 通过。该证据只代表本地 file store 压力，不代表真实 Cursor 长会话或生产流量；`transport_error_kind` 属 MITM 跨层，未由本测试覆盖；大规模结果突发下延迟随会话规模增长，已记录为风险而非缺陷。详见 `evidence/issue2.md`「长会话/结果一致性覆盖审计」。
 - 当前整体为 `verified-partial`：B-lite/B3 已安装运行，真实入口合成 Subagent 成功一次；429→fallback 已在真实客户端合成场景补证；长会话运行稳定性已在真实 CLI + 本地 mock 下验证 36 轮；结果一致性已有本地长会话压力证据（240 条目/200 在线/24 迟到/288 派发）；但真实 DeepSeek 长会话、自动压缩、真实流量下的结果一致性、生产流量与线上 60s/502 根因仍未验收；21:23 安装的构建已包含 19:07 后新增诊断，验证结论不变。
+- 2026-12-10 流截断错误提示修正（WS-A，`internal/backend/forwarder/service.go` + 2 个测试文件）：真实故障 `HTTP 200 + 14 bytes + EOF` 的终态详情原为 `stream_decode (no HTTP status)`，与 `additionalInfo.http_status=200` 矛盾。新增受限补全：仅当错误自身无 HTTP 状态、终态统计为数字状态且分类为 `stream_decode` 时输出 `stream_decode (HTTP 200; response stream incomplete)`；`closeStreamWithProviderError` 与 `failStream` 两处均取终态统计，其余分类文案不变，不泄露正文。主控复跑定向组 PASS（0.551s），WS-A 包级 117.168s PASS；运行实例未重建，生产未生效。证据 `evidence/stream-error-detail-fix.md`。相关缺口 GAP-17 的“文案误导”部分在代码层收紧，端到端待安装后验证。
+- 2026-12-10 安全重试只读分析（WS-B，`evidence/safe-stream-retry-analysis.md`）：现场三层恢复（低层 body 重发、适配器零事件恢复、渠道 fallback）均因“已见原始字节”阻断；最小落点为适配器 `runStreamWithZeroEventRecovery` 在零模型事件 + 有字节时发一次全新请求（同一输入快照、新 scanner、最多一次、不切渠道、不 continuation），前提是新增“实际请求不含 provider 托管工具（Responses `image_generation`）”门禁；HTTP 200 后上游已计费不可证。`Design Readiness=not-ready`，待用户决定是否启用自动重发、是否设更短恢复时限（选项 A/B/C）。未实现、未启用。
+- 2026-12-10 选项 A 实现与加固（用户选 A，WS-A 实施、WS-B 独立复核）：`runStreamWithZeroEventRecovery` 在“零模型事件 + 可恢复截断”基础上，允许有原始字节时用同一 `StreamRequest` 再发一次全新请求，条件是最后一次 HTTP 为 2xx、未恢复过、HTTP 预算未耗尽、无 provider 托管工具/未知 output item。WS-B 复核发现 extra params 注入、Anthropic server tool、L1 零字节重发、响应侧未知 item、pre 字段后写覆盖等绕过面；加固后按**最终序列化请求体**判定（OpenAI Chat/Responses、Anthropic 三条链），L1/L2 共用同一事实，响应侧未知 item 置 `hosted_item_observed`，pre 字段 first-writer-wins。主控复跑 model/forwarder 相关组 PASS，并补测 debug recorder 白名单。可声称范围仅限三条适配器链 L1/L2 同渠道重发的离线合成门禁（`verified-partial`）；不能声称托管工具绝不第二次执行（零字节 hosted 抑制后 fallback 仍可切渠道，GAP-18）、生产已验证或整链 accepted。证据 `evidence/zero-output-recovery-implementation.md`、`evidence/zero-output-recovery-hardening.md`、`evidence/zero-output-recovery-review.md`。
 - 2026-12-09 的安装/重启是用户当次明确授权的一次性操作；后续安装、重启、发布仍需新的明确授权。保持不读写真实会话、不提交。
 - 任何“已修复”声明必须对应同层证据：单测不能证明真实 DeepSeek 兼容；隔离复现不能证明真实 Cursor 入口；`backend_unavailable` 减少不能证明结果不丢失。
 

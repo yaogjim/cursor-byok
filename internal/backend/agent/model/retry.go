@@ -21,20 +21,21 @@ import (
 const (
 	providerRequestMaxAttempts = 2
 
-	retryDecisionRetry                  = "retry"
-	retryDecisionSuccess                = "success"
-	retryDecisionSuccessAfterRetry      = "success_after_retry"
-	retryDecisionExhausted              = "exhausted"
-	retryDecisionNoRetryStatus          = "no_retry_status"
-	retryDecisionNoRetryContext         = "no_retry_context"
-	retryDecisionNoRetryBuild           = "no_retry_request_build"
-	retryDecisionNoRetryWaitBudget      = "no_retry_wait_budget"
-	retryDecisionStreamPreEventEOF      = "retry_stream_pre_event_eof"
-	retryDecisionNoRetryStreamError     = "no_retry_stream_error"
-	retryDecisionNoRetryStreamEvent     = "no_retry_stream_event_observed"
-	retryDecisionNoRetryStreamContext   = "no_retry_stream_context"
-	retryDecisionNoRetryStreamExhausted = "no_retry_stream_exhausted"
-	retryDecisionNoRetryStreamRawBytes  = "no_retry_stream_raw_bytes"
+	retryDecisionRetry                   = "retry"
+	retryDecisionSuccess                 = "success"
+	retryDecisionSuccessAfterRetry       = "success_after_retry"
+	retryDecisionExhausted               = "exhausted"
+	retryDecisionNoRetryStatus           = "no_retry_status"
+	retryDecisionNoRetryContext          = "no_retry_context"
+	retryDecisionNoRetryBuild            = "no_retry_request_build"
+	retryDecisionNoRetryWaitBudget       = "no_retry_wait_budget"
+	retryDecisionStreamPreEventEOF       = "retry_stream_pre_event_eof"
+	retryDecisionNoRetryStreamError      = "no_retry_stream_error"
+	retryDecisionNoRetryStreamEvent      = "no_retry_stream_event_observed"
+	retryDecisionNoRetryStreamContext    = "no_retry_stream_context"
+	retryDecisionNoRetryStreamExhausted  = "no_retry_stream_exhausted"
+	retryDecisionNoRetryStreamRawBytes   = "no_retry_stream_raw_bytes"
+	retryDecisionNoRetryStreamHostedTool = "no_retry_stream_hosted_tool"
 
 	defaultRetryBaseDelay    = 200 * time.Millisecond
 	defaultRetryMaxDelay     = 2 * time.Second
@@ -260,12 +261,41 @@ func runStreamWithZeroEventRecovery(
 		return err
 	}
 	maxAttempts := applyStreamRequestRetry(providerRetry{}, req).maxAttempts
+	var snapshot StreamDiagnosticsSnapshot
 	if req.StreamDiagnostics != nil {
-		snapshot := req.StreamDiagnostics.Snapshot()
-		if snapshot.RawBytesObserved || snapshot.RawByteCount > 0 || snapshot.StreamRecoveryAttempts >= 1 || snapshot.HTTPAttempt >= maxAttempts {
+		snapshot = req.StreamDiagnostics.Snapshot()
+		// 托管工具/未知 output item 的事实由适配器按最终序列化请求体与响应流写入；
+		// 任一为 true 都禁止发起第二次请求，避免重复 provider 侧副作用。
+		if snapshot.HostedToolPresent || snapshot.HostedItemObserved {
 			return err
 		}
-		req.StreamDiagnostics.BeginStreamRecoveryAttempt()
+	}
+	rawBytesObserved := false
+	var truncated *StreamTruncatedError
+	if errors.As(err, &truncated) && truncated != nil && truncated.RawBytesObserved {
+		rawBytesObserved = true
+	}
+	if req.FallbackSafety != nil {
+		rawBytesObserved = rawBytesObserved || req.FallbackSafety.Snapshot().RawBytesObserved
+	}
+	trigger := RecoveryTriggerZeroByteEOF
+	if req.StreamDiagnostics != nil {
+		if snapshot.StreamRecoveryAttempts >= 1 || snapshot.HTTPAttempt >= maxAttempts {
+			return err
+		}
+		if snapshot.RawBytesObserved || snapshot.RawByteCount > 0 {
+			rawBytesObserved = true
+		}
+		if rawBytesObserved {
+			if snapshot.HTTPStatus < 200 || snapshot.HTTPStatus >= 300 {
+				return err
+			}
+			trigger = RecoveryTriggerRawBytesEOF
+		}
+		req.StreamDiagnostics.BeginStreamRecoveryAttemptWithTrigger(trigger)
+	} else if rawBytesObserved {
+		// 没有诊断快照时无法证明字节来自 2xx 响应，保守禁止恢复。
+		return err
 	}
 	req.StreamRecoveryAttempt++
 	// 第二轮内部禁止再次扩大 HTTP 重试；恢复总量严格限制为一次新请求。
@@ -717,6 +747,12 @@ func (body *retryingStreamBody) retryAfterPreEventFailure(cause error) error {
 		body.recordDecision(retryDecisionNoRetryStreamContext, err)
 		return err
 	}
+	if body.retry.diagnostics.Snapshot().HostedToolPresent {
+		body.mu.Unlock()
+		body.retry.diagnostics.RecordRetrySuppression("hosted_tool_present")
+		body.recordDecision(retryDecisionNoRetryStreamHostedTool, truncatedErr)
+		return truncatedErr
+	}
 	if body.canRetry == nil || !body.canRetry() {
 		body.mu.Unlock()
 		body.recordDecision(retryDecisionNoRetryStreamEvent, truncatedErr)
@@ -762,7 +798,8 @@ func (body *retryingStreamBody) retryAfterPreEventFailure(cause error) error {
 	body.mu.Lock()
 	body.state.waited += delay
 	body.mu.Unlock()
-	body.retry.diagnostics.BeginStreamRecoveryAttempt()
+	body.retry.diagnostics.RecordClose(truncatedErr)
+	body.retry.diagnostics.BeginStreamRecoveryAttemptWithTrigger(RecoveryTriggerPreEventEOF)
 
 	for {
 		body.mu.Lock()

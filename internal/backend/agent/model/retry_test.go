@@ -1402,7 +1402,7 @@ func TestRunStreamWithZeroEventRecoverySafetyBoundary(t *testing.T) {
 		name    string
 		prepare func(*StreamDiagnostics, func(ModelEvent) error)
 	}{
-		{name: "raw bytes observed", prepare: func(diagnostics *StreamDiagnostics, _ func(ModelEvent) error) { diagnostics.RecordBytes(1, time.Now()) }},
+		{name: "raw bytes without 2xx status", prepare: func(diagnostics *StreamDiagnostics, _ func(ModelEvent) error) { diagnostics.RecordBytes(1, time.Now()) }},
 		{name: "model event observed", prepare: func(_ *StreamDiagnostics, sink func(ModelEvent) error) {
 			_ = sink(ModelEvent{Kind: ModelEventKindTextDelta})
 		}},

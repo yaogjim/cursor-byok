@@ -359,6 +359,14 @@ type ProviderStreamStats struct {
 	LastSSESequence          int64
 	LastResponseStatus       string
 	StreamRecoveryAttempts   int
+	RecoveryTrigger          string
+	PreRecoveryByteCount     int64
+	PreRecoverySSEType       string
+	PreRecoveryHTTPStatus    int
+	PreRecoveryHTTPAttempt   int
+	PreRecoveryCloseCause    string
+	HostedToolPresent        bool
+	HostedItemObserved       bool
 	Attribution              string
 	CompletionMarker         bool
 	ModelEventCount          int

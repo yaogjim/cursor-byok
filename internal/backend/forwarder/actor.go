@@ -755,6 +755,17 @@ func applyProviderStreamDiagnostics(stats *ProviderStreamStats, diagnostics *mod
 	stats.LastSSESequence = snap.LastSSESequence
 	stats.LastResponseStatus = snap.LastResponseStatus
 	stats.StreamRecoveryAttempts = snap.StreamRecoveryAttempts
+	stats.RecoveryTrigger = snap.RecoveryTrigger
+	stats.PreRecoveryByteCount = snap.PreRecoveryByteCount
+	stats.PreRecoverySSEType = snap.PreRecoverySSEType
+	stats.PreRecoveryHTTPStatus = snap.PreRecoveryHTTPStatus
+	stats.PreRecoveryHTTPAttempt = snap.PreRecoveryHTTPAttempt
+	stats.PreRecoveryCloseCause = snap.PreRecoveryCloseCause
+	stats.HostedToolPresent = snap.HostedToolPresent
+	stats.HostedItemObserved = snap.HostedItemObserved
+	if snap.RetrySuppressionReason != "" {
+		stats.RetrySuppressionReason = snap.RetrySuppressionReason
+	}
 	if snap.TransportOutcome != "" {
 		stats.TransportOutcome = snap.TransportOutcome
 	}
@@ -898,8 +909,16 @@ func providerTerminalFields(modelCallID string, stats ProviderStreamStats) map[s
 		"raw_byte_count": stats.RawByteCount, "last_error_type": firstNonEmpty(stats.LastErrorType, "not_recorded"),
 		"last_sse_event_type": firstNonEmpty(stats.LastSSEEventType, "not_recorded"), "last_sse_event_id_hash": firstNonEmpty(stats.LastSSEEventIDHash, "not_recorded"),
 		"last_sse_sequence": stats.LastSSESequence, "last_response_status": firstNonEmpty(stats.LastResponseStatus, "not_recorded"),
-		"stream_recovery_attempts": stats.StreamRecoveryAttempts,
-		"provider":                 firstNonEmpty(stats.Provider, "unknown"), "model": firstNonEmpty(stats.Model, "unknown"), "attribution": firstNonEmpty(stats.Attribution, "unknown"),
+		"stream_recovery_attempts":         stats.StreamRecoveryAttempts,
+		"recovery_trigger":                 firstNonEmpty(stats.RecoveryTrigger, "not_recorded"),
+		"pre_recovery_raw_byte_count":      stats.PreRecoveryByteCount,
+		"pre_recovery_last_sse_event_type": firstNonEmpty(stats.PreRecoverySSEType, "not_recorded"),
+		"pre_recovery_http_status":         providerHTTPStatusValue(stats.PreRecoveryHTTPStatus),
+		"pre_recovery_http_attempt":        providerHTTPAttemptField(stats.PreRecoveryHTTPAttempt),
+		"pre_recovery_close_cause":         firstNonEmpty(stats.PreRecoveryCloseCause, "not_recorded"),
+		"hosted_tool_present":              stats.HostedToolPresent,
+		"hosted_item_observed":             stats.HostedItemObserved,
+		"provider":                         firstNonEmpty(stats.Provider, "unknown"), "model": firstNonEmpty(stats.Model, "unknown"), "attribution": firstNonEmpty(stats.Attribution, "unknown"),
 		"completion_marker": stats.CompletionMarker, "model_event_count": stats.ModelEventCount,
 		"chunk_count": stats.ChunkCount, "visible_text_bytes": stats.VisibleTextBytes,
 		"reasoning_bytes": stats.ReasoningBytes, "partial_tool_count": stats.PartialToolCount,
@@ -971,6 +990,13 @@ func providerHTTPAttemptField(attempt int) any {
 		return "not_recorded"
 	}
 	return attempt
+}
+
+func providerHTTPStatusValue(status int) any {
+	if status < 100 {
+		return "not_recorded"
+	}
+	return fmt.Sprintf("%d", status)
 }
 
 func providerProtocolStatus(protocolStatus string) string {

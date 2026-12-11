@@ -609,12 +609,19 @@ func TestProviderStreamDiagnosticsProjectsFinalRecoveryAttempt(t *testing.T) {
 		StatusCode: http.StatusOK, Proto: "HTTP/2.0", Header: http.Header{"Content-Encoding": []string{"gzip"}}, ContentLength: -1,
 	}, 1, time.Now())
 	diag.RecordConnection(true, true)
-	diag.BeginStreamRecoveryAttempt()
+	diag.RecordSSEEvent("response.created", "resp-1", 1, "in_progress")
+	diag.RecordBytes(14, time.Now())
+	diag.RecordClose(io.ErrUnexpectedEOF)
+	diag.RecordProviderHostedToolPresence(true)
+	diag.BeginStreamRecoveryAttemptWithTrigger(modeladapter.RecoveryTriggerRawBytesEOF)
+	diag.BeginHTTPAttempt()
 	diag.RecordHTTPResponse(&http.Response{
 		StatusCode: http.StatusOK, Proto: "HTTP/1.1", Header: make(http.Header), ContentLength: -1,
 	}, 2, time.Now())
 	diag.RecordConnection(false, false)
 	diag.RecordBytes(8, time.Now())
+	diag.MarkHostedOutputItemObserved()
+	diag.RecordRetrySuppression("hosted_tool_present")
 
 	applyProviderStreamDiagnostics(&stats, diag, &modeladapter.StreamTruncatedError{Err: io.ErrUnexpectedEOF}, false)
 	if stats.HTTPAttempt != 2 || stats.HTTPProtocol != "HTTP/1.1" || stats.ContentEncoding != "identity" {
@@ -622,6 +629,62 @@ func TestProviderStreamDiagnosticsProjectsFinalRecoveryAttempt(t *testing.T) {
 	}
 	if stats.ConnectionReused || stats.ConnectionWasIdle || !stats.ConnectionObserved || stats.RawByteCount != 8 || stats.StreamRecoveryAttempts != 1 {
 		t.Fatalf("final attempt diagnostics = %#v", stats)
+	}
+	if stats.RecoveryTrigger != modeladapter.RecoveryTriggerRawBytesEOF ||
+		stats.PreRecoveryByteCount != 14 ||
+		stats.PreRecoverySSEType != "response.created" ||
+		stats.PreRecoveryHTTPStatus != http.StatusOK ||
+		stats.PreRecoveryHTTPAttempt != 1 ||
+		stats.PreRecoveryCloseCause != modeladapter.StreamCloseCauseUnexpectedEOF {
+		t.Fatalf("pre-recovery diagnostics were overwritten: %#v", stats)
+	}
+	if !stats.HostedToolPresent || !stats.HostedItemObserved || stats.RetrySuppressionReason != "hosted_tool_present" {
+		t.Fatalf("hosted diagnostics = %#v", stats)
+	}
+	fields := providerTerminalFields("call-1", stats)
+	if fields["recovery_trigger"] != modeladapter.RecoveryTriggerRawBytesEOF ||
+		fields["pre_recovery_raw_byte_count"] != int64(14) ||
+		fields["pre_recovery_last_sse_event_type"] != "response.created" ||
+		fields["pre_recovery_http_status"] != "200" ||
+		fields["pre_recovery_http_attempt"] != 1 ||
+		fields["pre_recovery_close_cause"] != modeladapter.StreamCloseCauseUnexpectedEOF {
+		t.Fatalf("pre-recovery terminal fields = %#v", fields)
+	}
+	if fields["hosted_tool_present"] != true || fields["hosted_item_observed"] != true || fields["retry_suppression_reason"] != "hosted_tool_present" {
+		t.Fatalf("hosted terminal fields = %#v", fields)
+	}
+}
+
+func TestProviderStreamRecoveryPreFieldsFirstWriterWins(t *testing.T) {
+	diag := &modeladapter.StreamDiagnostics{}
+	diag.RecordHTTPResponse(&http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, 1, time.Now())
+	diag.RecordSSEEvent("response.created", "resp-1", 1, "in_progress")
+	diag.RecordBytes(14, time.Now())
+	diag.RecordClose(io.ErrUnexpectedEOF)
+	diag.BeginStreamRecoveryAttemptWithTrigger(modeladapter.RecoveryTriggerRawBytesEOF)
+
+	diag.RecordHTTPResponse(&http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, 1, time.Now())
+	diag.RecordSSEEvent("response.output_text.delta", "resp-1", 2, "in_progress")
+	diag.RecordBytes(3, time.Now())
+	diag.RecordClose(io.EOF)
+	diag.BeginStreamRecoveryAttemptWithTrigger(modeladapter.RecoveryTriggerPreEventEOF)
+
+	snapshot := diag.Snapshot()
+	if snapshot.StreamRecoveryAttempts != 2 {
+		t.Fatalf("stream_recovery_attempts = %d, want 2", snapshot.StreamRecoveryAttempts)
+	}
+	if snapshot.RecoveryTrigger != modeladapter.RecoveryTriggerRawBytesEOF ||
+		snapshot.PreRecoveryByteCount != 14 ||
+		snapshot.PreRecoverySSEType != "response.created" ||
+		snapshot.PreRecoveryHTTPStatus != http.StatusOK ||
+		snapshot.PreRecoveryHTTPAttempt != 1 ||
+		snapshot.PreRecoveryCloseCause != modeladapter.StreamCloseCauseUnexpectedEOF {
+		t.Fatalf("first recovery fields were overwritten: %#v", snapshot)
+	}
+	stats := ProviderStreamStats{}
+	applyProviderStreamDiagnostics(&stats, diag, &modeladapter.StreamTruncatedError{Err: io.EOF}, false)
+	if stats.RecoveryTrigger != modeladapter.RecoveryTriggerRawBytesEOF || stats.PreRecoveryByteCount != 14 || stats.StreamRecoveryAttempts != 2 {
+		t.Fatalf("projected first recovery fields = %#v", stats)
 	}
 }
 
@@ -772,6 +835,67 @@ func TestProviderStreamDiagnosticsPostOutputTransportCloseKeepsReplayGate(t *tes
 	}
 	if payload["close_cause"] != "unexpected_eof" || payload["retryable"] != "false" || payload["retry_suppression_reason"] != "output_or_tool_progress" {
 		t.Fatalf("post-output diagnostics payload = %#v", payload)
+	}
+}
+
+func TestProviderStreamHTTP200TruncatedTerminalDetailMatchesAdditionalInfo(t *testing.T) {
+	service, stream, _ := providerTerminalCaptureFixture(t)
+	headerAt := time.Now().UTC().Add(-2 * time.Second)
+	firstByteAt := headerAt.Add(20 * time.Millisecond)
+	diag := &modeladapter.StreamDiagnostics{}
+	diag.RecordHeader(http.StatusOK, 1, headerAt)
+	diag.RecordBytes(14, firstByteAt)
+	diag.RecordClose(io.ErrUnexpectedEOF)
+	stream.mu.Lock()
+	stream.CurrentProviderToken = 1
+	stream.CurrentModelCallID = "model-call-1"
+	stream.ProviderPassCount = 1
+	stream.ProviderActive = true
+	stream.Status = StreamStatusStreaming
+	stream.Phase = TurnPhaseProviderRunning
+	stream.ProviderStreamDiagnostics = diag
+	stream.ProviderStreamStats = ProviderStreamStats{Attempt: 1, ProtocolFinalStatus: "streaming", HTTPStatus: "not_recorded"}
+	stream.mu.Unlock()
+
+	err := service.handleProviderDoneEvent(stream, &streamProviderEvent{
+		Token: 1,
+		Done:  true,
+		Err: providerTerminalError{cause: &modeladapter.StreamTruncatedError{
+			Provider:         "openai",
+			Err:              io.ErrUnexpectedEOF,
+			RawBytesObserved: true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("handleProviderDoneEvent() error = %v", err)
+	}
+	acknowledgeCheckpointBlobs(t, service, stream)
+
+	var terminal StreamEvent
+	found := false
+	for _, event := range readCheckpointTestEvents(t, service, stream) {
+		if event.End {
+			terminal = event
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing failed terminal event")
+	}
+	const wantDetail = "stream_decode (HTTP 200; response stream incomplete)"
+	if terminal.TerminalErrorMessage != wantDetail {
+		t.Fatalf("terminal message = %q, want %q", terminal.TerminalErrorMessage, wantDetail)
+	}
+	if terminal.TerminalHTTPStatus != "200" {
+		t.Fatalf("terminal http status = %q, want 200", terminal.TerminalHTTPStatus)
+	}
+	details := extractRunSSEErrorDetails(t, buildTerminalStreamError(terminal))
+	custom := details.GetDetails()
+	if custom.GetDetail() != wantDetail {
+		t.Fatalf("RunSSE detail = %q, want %q", custom.GetDetail(), wantDetail)
+	}
+	if custom.GetAdditionalInfo()["http_status"] != "200" {
+		t.Fatalf("RunSSE additional_info = %#v, want http_status=200", custom.GetAdditionalInfo())
 	}
 }
 

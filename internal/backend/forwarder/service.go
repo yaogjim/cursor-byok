@@ -2513,6 +2513,26 @@ func safeProviderTerminalMessage(err error) string {
 	return category + " (no HTTP status)"
 }
 
+// safeProviderTerminalMessageWithHTTPStatus 只在错误本身没有 HTTPStatusError、
+// 但终态统计已知状态时，为 stream_decode 补充状态说明，避免与 additionalInfo 冲突。
+func safeProviderTerminalMessageWithHTTPStatus(err error, httpStatus string) string {
+	message := safeProviderTerminalMessage(err)
+	status := strings.TrimSpace(httpStatus)
+	if status == "" || status == "not_recorded" || strings.IndexFunc(status, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return message
+	}
+	const noStatusSuffix = " (no HTTP status)"
+	if !strings.HasSuffix(message, noStatusSuffix) {
+		return message
+	}
+	category := strings.TrimSuffix(message, noStatusSuffix)
+	if category != modeladapter.ProviderErrorStreamDecode {
+		return message
+	}
+	// HTTP 已响应但流在完成标记前结束；不能把 200 写成完整成功，也不推断远端原因。
+	return fmt.Sprintf("%s (HTTP %s; response stream incomplete)", category, status)
+}
+
 // closeStreamWithProviderError 在真实 LLM/provider 出错时通过 RunSSE 传回错误，并正常结束流。
 func (service *Service) closeStreamWithProviderError(
 	stream *ActiveStream,
@@ -2534,7 +2554,10 @@ func (service *Service) closeStreamWithProviderError(
 	if stream == nil {
 		return nil
 	}
-	errorText := safeProviderTerminalMessage(providerErr)
+	stream.mu.Lock()
+	terminalHTTPStatus := stream.ProviderStreamStats.HTTPStatus
+	stream.mu.Unlock()
+	errorText := safeProviderTerminalMessageWithHTTPStatus(providerErr, terminalHTTPStatus)
 	modelCallID := strings.TrimSpace(stream.CurrentModelCallID)
 	if err := service.flushFailedProviderOutput(stream, conversationID, turnSeq, requestID, modelCallID, currentProviderPass(stream), accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, allowReasoningOnly, origin); err != nil {
 		return fmt.Errorf("flush provider error assistant output: %w", err)
@@ -2855,13 +2878,14 @@ func (service *Service) failStream(stream *ActiveStream, terminalCode string, ca
 	var providerErr providerTerminalError
 	if errors.As(cause, &providerErr) || resolvedTerminalCode == "provider_error" || providerHTTPStatusFromError(cause) != "" {
 		metadataType = "provider_error"
-		errorText = safeProviderTerminalMessage(cause)
+		stream.mu.Lock()
+		applyProviderTerminalErrorStats(&stream.ProviderStreamStats, cause)
+		terminalHTTPStatus := stream.ProviderStreamStats.HTTPStatus
+		stream.mu.Unlock()
+		errorText = safeProviderTerminalMessageWithHTTPStatus(cause, terminalHTTPStatus)
 		if resolvedTerminalCode == "unknown" {
 			resolvedTerminalCode = "provider_error"
 		}
-		stream.mu.Lock()
-		applyProviderTerminalErrorStats(&stream.ProviderStreamStats, cause)
-		stream.mu.Unlock()
 	}
 	_, _ = service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
 		newMetadataEntry(stream.TurnSeq, stream.RequestID, metadataType, map[string]any{

@@ -236,7 +236,7 @@ func Run(resources EmbeddedResources) error {
 		Name:                mainWindowName,
 		Title:               appName,
 		Width:               980,
-		Height:              650,
+		Height:              700, // 首屏总览按 980×700 适配：高度 650 时概览面板会出现竖向滚动条（与模型配置窗口同高）。
 		MinWidth:            980,
 		MinHeight:           640,
 		DisableResize:       false,

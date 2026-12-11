@@ -145,6 +145,113 @@ func TestFailStreamSanitizesTypedHTTPStatusError(t *testing.T) {
 	}
 }
 
+func TestFailStreamHTTP200TruncatedDetailMatchesAdditionalInfo(t *testing.T) {
+	service, stream, _ := testCheckpointBlobProjection(t)
+	stream.mu.Lock()
+	stream.ProviderStreamStats = ProviderStreamStats{Attempt: 1, HTTPStatus: "200"}
+	stream.mu.Unlock()
+
+	secret := "sk-secret and full prompt"
+	if err := service.failStream(stream, "provider_error", providerTerminalError{cause: &modeladapter.StreamTruncatedError{
+		Provider:         "openai",
+		Err:              errors.New(secret),
+		RawBytesObserved: true,
+	}}); err != nil {
+		t.Fatalf("failStream() error = %v", err)
+	}
+	acknowledgeCheckpointBlobs(t, service, stream)
+
+	var terminal StreamEvent
+	found := false
+	for _, event := range readCheckpointTestEvents(t, service, stream) {
+		if event.End {
+			terminal = event
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing failed terminal event")
+	}
+	const wantDetail = "stream_decode (HTTP 200; response stream incomplete)"
+	if terminal.TerminalErrorMessage != wantDetail {
+		t.Fatalf("terminal message = %q, want %q", terminal.TerminalErrorMessage, wantDetail)
+	}
+	if terminal.TerminalHTTPStatus != "200" {
+		t.Fatalf("terminal http status = %q, want 200", terminal.TerminalHTTPStatus)
+	}
+	if strings.Contains(terminal.TerminalErrorMessage, secret) {
+		t.Fatalf("terminal leaked body: %q", terminal.TerminalErrorMessage)
+	}
+
+	runSSEErr := buildTerminalStreamError(terminal)
+	details := extractRunSSEErrorDetails(t, runSSEErr)
+	custom := details.GetDetails()
+	if custom.GetDetail() != wantDetail {
+		t.Fatalf("RunSSE detail = %q, want %q", custom.GetDetail(), wantDetail)
+	}
+	info := custom.GetAdditionalInfo()
+	if info["http_status"] != "200" {
+		t.Fatalf("RunSSE additional_info = %#v, want http_status=200", info)
+	}
+	if info["error_category"] != modeladapter.ProviderErrorStreamDecode {
+		t.Fatalf("RunSSE additional_info = %#v, want stream_decode category", info)
+	}
+	if strings.Contains(custom.GetDetail(), secret) {
+		t.Fatalf("RunSSE detail leaked body: %q", custom.GetDetail())
+	}
+}
+
+func TestSafeProviderTerminalMessageWithHTTPStatusPreservesExistingMessages(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		status string
+		want   string
+	}{
+		{
+			name:   "typed 524",
+			err:    providerTerminalError{cause: &modeladapter.HTTPStatusError{StatusCode: modeladapter.HTTPStatusCloudflareTimeout, Body: "sk-secret"}},
+			status: "524",
+			want:   "server_5xx status=524",
+		},
+		{
+			name:   "typed 401",
+			err:    providerTerminalError{cause: &modeladapter.HTTPStatusError{StatusCode: 401, Body: "sk-secret"}},
+			status: "401",
+			want:   "status_4xx status=401",
+		},
+		{
+			name:   "transport without response",
+			err:    providerTerminalError{cause: errors.New("connection refused")},
+			status: "not_recorded",
+			want:   "transport error (no HTTP response)",
+		},
+		{
+			name:   "truncated after HTTP 200",
+			err:    providerTerminalError{cause: &modeladapter.StreamTruncatedError{Provider: "openai", Err: errors.New("sk-secret and full prompt")}},
+			status: "200",
+			want:   "stream_decode (HTTP 200; response stream incomplete)",
+		},
+		{
+			name:   "truncated without status",
+			err:    providerTerminalError{cause: &modeladapter.StreamTruncatedError{Provider: "openai"}},
+			status: "not_recorded",
+			want:   "stream_decode (no HTTP status)",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := safeProviderTerminalMessageWithHTTPStatus(test.err, test.status)
+			if got != test.want {
+				t.Fatalf("message = %q, want %q", got, test.want)
+			}
+			if strings.Contains(got, "sk-secret") || strings.Contains(got, "full prompt") {
+				t.Fatalf("message leaked body: %q", got)
+			}
+		})
+	}
+}
+
 func extractRunSSEErrorDetails(t *testing.T, err error) *aiserverv1.ErrorDetails {
 	t.Helper()
 	var connectErr *connect.Error

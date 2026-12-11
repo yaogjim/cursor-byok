@@ -400,6 +400,8 @@ func (adapter *OpenAIAdapter) Stream(ctx context.Context, req StreamRequest, sin
 
 func (adapter *OpenAIAdapter) streamOnce(ctx context.Context, req StreamRequest, sink func(ModelEvent) error) error {
 	ctx = netproxy.WithRequestConfig(ctx, req.OutboundProxy)
+	// 每次 streamOnce 重建 body；先清掉上一个渠道/尝试的请求侧事实。
+	req.StreamDiagnostics.RecordProviderHostedToolPresence(false)
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if baseURL == "" {
 		return fmt.Errorf("openai base url is empty")
@@ -481,6 +483,7 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 	}
 	enforceOpenAIOutputLimit(bodyMap, req, modelID, "chat")
 	enforceOpenAIChatCompletionsImageGenerationToolPolicy(bodyMap)
+	req.StreamDiagnostics.RecordProviderHostedToolPresence(openAIProviderHostedToolRiskInBody(bodyMap))
 	body = bodyMap
 	requestURL := OpenAIEndpointURL(baseURL, req.OpenAIEndpoint)
 	recordLLMRequestArtifact(req, "openai", modelID, "POST", requestURL, body)
@@ -1026,6 +1029,7 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 	requestURL := OpenAIEndpointURL(baseURL, req.OpenAIEndpoint)
 	filterCodexResponsesBody(bodyMap, req, requestURL)
 	applyCodexAffinityToBody(bodyMap, req, requestURL)
+	req.StreamDiagnostics.RecordProviderHostedToolPresence(openAIProviderHostedToolRiskInBody(bodyMap))
 	body = bodyMap
 	recordLLMRequestArtifact(req, "openai", modelID, "POST", requestURL, body)
 
@@ -1528,6 +1532,9 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 	}
 	applyOutputItem := func(item openAIResponsesOutputItem, outputIndex int, complete bool) error {
 		switch strings.TrimSpace(item.Type) {
+		case "message":
+			// 普通 assistant 文本 item，可安全忽略；正文仍由 output_text delta 发布。
+			return nil
 		case "reasoning":
 			return emitReasoningSignature(item.EncryptedContent, item.ID, item.Status, item.Summary)
 		case "function_call":
@@ -1541,6 +1548,8 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 			delete(imageGenerations, key)
 			return completeImageGeneration(key, accumulator)
 		default:
+			// 未识别 item 可能是 provider 已执行的托管工具；只记录布尔，恢复门禁据此阻断。
+			req.StreamDiagnostics.MarkHostedOutputItemObserved()
 			return nil
 		}
 	}

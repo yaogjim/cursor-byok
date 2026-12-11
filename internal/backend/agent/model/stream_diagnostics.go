@@ -36,6 +36,10 @@ const (
 	StreamCloseCauseUnknown           = "unknown"
 	StreamCloseCauseNotRecorded       = "not_recorded"
 
+	RecoveryTriggerRawBytesEOF = "raw_bytes_eof"
+	RecoveryTriggerZeroByteEOF = "zero_byte_eof"
+	RecoveryTriggerPreEventEOF = "pre_event_eof"
+
 	TransportOutcomeStarted   = "started"
 	TransportOutcomeSucceeded = "succeeded"
 	TransportOutcomeFailed    = "failed"
@@ -89,6 +93,16 @@ type StreamDiagnostics struct {
 	lastSSESequence        int64
 	lastResponseStatus     string
 	streamRecoveryAttempts int
+	recoveryTrigger        string
+	preRecoveryRawBytes    int64
+	preRecoverySSEType     string
+	preRecoveryHTTPStatus  int
+	preRecoveryHTTPAttempt int
+	preRecoveryCloseCause  string
+	preRecoveryCaptured    bool
+	hostedToolPresent      bool
+	hostedItemObserved     bool
+	retrySuppressionReason string
 	transportOutcome       string
 }
 
@@ -123,6 +137,15 @@ type StreamDiagnosticsSnapshot struct {
 	LastSSESequence        int64
 	LastResponseStatus     string
 	StreamRecoveryAttempts int
+	RecoveryTrigger        string
+	PreRecoveryByteCount   int64
+	PreRecoverySSEType     string
+	PreRecoveryHTTPStatus  int
+	PreRecoveryHTTPAttempt int
+	PreRecoveryCloseCause  string
+	HostedToolPresent      bool
+	HostedItemObserved     bool
+	RetrySuppressionReason string
 	TransportOutcome       string
 }
 
@@ -280,6 +303,39 @@ func (d *StreamDiagnostics) RecordSSEEvent(eventType, responseID string, sequenc
 	}
 }
 
+// RecordProviderHostedToolPresence 记录本次实际请求体的工具组成。
+// true 表示最终序列化请求含 provider 托管工具或无法解析的 tools；
+// 该事实跨 L0/L1/L2 保持不变，由适配器在 body 定型后覆盖写入。
+func (d *StreamDiagnostics) RecordProviderHostedToolPresence(present bool) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.hostedToolPresent = present
+}
+
+// MarkHostedOutputItemObserved 记录响应流出现未识别/托管 output item。
+// 只记录布尔，不保存 item 正文或工具参数。
+func (d *StreamDiagnostics) MarkHostedOutputItemObserved() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.hostedItemObserved = true
+}
+
+// RecordRetrySuppression 记录本次 attempt 的稳定抑制原因，供终态日志投影。
+func (d *StreamDiagnostics) RecordRetrySuppression(reason string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.retrySuppressionReason = strings.TrimSpace(reason)
+}
+
 func (d *StreamDiagnostics) resetAttemptLocked() {
 	d.attemptStartedAt = time.Now().UTC()
 	d.wroteRequestAt = time.Time{}
@@ -307,6 +363,8 @@ func (d *StreamDiagnostics) resetAttemptLocked() {
 	d.lastSSEEventIDHash = ""
 	d.lastSSESequence = 0
 	d.lastResponseStatus = ""
+	d.hostedItemObserved = false
+	d.retrySuppressionReason = ""
 	d.transportOutcome = TransportOutcomeStarted
 }
 
@@ -322,12 +380,31 @@ func (d *StreamDiagnostics) BeginHTTPAttempt() {
 
 // BeginStreamRecoveryAttempt 清空 attempt 级观测，同时保留累计恢复次数。
 func (d *StreamDiagnostics) BeginStreamRecoveryAttempt() {
+	d.BeginStreamRecoveryAttemptWithTrigger("")
+}
+
+// BeginStreamRecoveryAttemptWithTrigger 在重置前保存首次恢复的关键观测，
+// 供恢复成功后仍能在终态诊断中还原首次恢复的触发原因与旧 attempt 状态。
+// pre 字段采用 first-writer-wins：后续渠道/恢复不得覆盖首次恢复的事实。
+func (d *StreamDiagnostics) BeginStreamRecoveryAttemptWithTrigger(trigger string) {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.streamRecoveryAttempts++
+	if !d.preRecoveryCaptured {
+		d.recoveryTrigger = strings.TrimSpace(trigger)
+		d.preRecoveryRawBytes = d.rawByteCount
+		d.preRecoverySSEType = d.lastSSEEventType
+		d.preRecoveryHTTPStatus = d.httpStatus
+		d.preRecoveryHTTPAttempt = d.httpAttempt
+		d.preRecoveryCloseCause = d.closeCause
+		if d.preRecoveryCloseCause == "" {
+			d.preRecoveryCloseCause = StreamCloseCauseNotRecorded
+		}
+		d.preRecoveryCaptured = true
+	}
 	d.resetAttemptLocked()
 }
 
@@ -435,6 +512,15 @@ func (d *StreamDiagnostics) Snapshot() StreamDiagnosticsSnapshot {
 		LastSSESequence:        d.lastSSESequence,
 		LastResponseStatus:     d.lastResponseStatus,
 		StreamRecoveryAttempts: d.streamRecoveryAttempts,
+		RecoveryTrigger:        d.recoveryTrigger,
+		PreRecoveryByteCount:   d.preRecoveryRawBytes,
+		PreRecoverySSEType:     d.preRecoverySSEType,
+		PreRecoveryHTTPStatus:  d.preRecoveryHTTPStatus,
+		PreRecoveryHTTPAttempt: d.preRecoveryHTTPAttempt,
+		PreRecoveryCloseCause:  d.preRecoveryCloseCause,
+		HostedToolPresent:      d.hostedToolPresent,
+		HostedItemObserved:     d.hostedItemObserved,
+		RetrySuppressionReason: d.retrySuppressionReason,
 		TransportOutcome:       transport,
 	}
 }

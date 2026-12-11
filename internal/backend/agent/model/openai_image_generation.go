@@ -18,6 +18,48 @@ func shouldExposeOpenAIResponsesImageGeneration(req StreamRequest, tools []map[s
 	return openAITextLooksLikeImageGenerationRequest(openAILatestUserRequestText(req))
 }
 
+// openAIProviderHostedToolRiskInBody 按最终序列化请求体判定 OpenAI 工具风险。
+// tools 缺失/为 null 视为无工具；无法解析、元素非对象、type 非字符串，
+// 或 type 非空且不是 function，一律视为 provider 托管工具风险。
+func openAIProviderHostedToolRiskInBody(body map[string]any) bool {
+	if len(body) == 0 {
+		return false
+	}
+	value, ok := body["tools"]
+	if !ok || value == nil {
+		return false
+	}
+	items, ok := openAIAnyToolItems(value)
+	if !ok {
+		return true
+	}
+	for _, item := range items {
+		tool, ok := item.(map[string]any)
+		if !ok {
+			return true
+		}
+		if openAIProviderHostedToolTypeRisk(tool) {
+			return true
+		}
+	}
+	return false
+}
+
+// openAIProviderHostedToolTypeRisk 只按最终工具类型保守判定：未知/非字符串类型都视为风险，
+// 缺失或空类型沿用既有的 function 语义。
+func openAIProviderHostedToolTypeRisk(tool map[string]any) bool {
+	value, ok := tool["type"]
+	if !ok || value == nil {
+		return false
+	}
+	rawType, ok := value.(string)
+	if !ok {
+		return true
+	}
+	toolType := strings.TrimSpace(rawType)
+	return toolType != "" && toolType != "function"
+}
+
 func ensureOpenAIResponsesImageGenerationTool(tools []map[string]any) []map[string]any {
 	for _, tool := range tools {
 		if strings.TrimSpace(fmt.Sprint(tool["type"])) == "image_generation" {

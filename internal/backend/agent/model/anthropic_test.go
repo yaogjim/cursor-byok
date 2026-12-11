@@ -226,7 +226,7 @@ func TestAnthropicPreEventEOFRetriesAndPostEventDoesNot(t *testing.T) {
 			t.Fatalf("err=%v hits=%d, want nil/2", err, hits)
 		}
 	})
-	t.Run("does not retry after partial tool", func(t *testing.T) {
+	t.Run("retries once after partial tool without model event", func(t *testing.T) {
 		hits := 0
 		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			hits++
@@ -236,10 +236,53 @@ func TestAnthropicPreEventEOFRetriesAndPostEventDoesNot(t *testing.T) {
 		defer server.Close()
 		adapter := &AnthropicAdapter{client: server.Client(), retry: instantRetry()}
 		err := adapter.Stream(context.Background(), anthropicTestRequest(server.URL), func(ModelEvent) error { return nil })
-		if err == nil || hits != 1 {
-			t.Fatalf("err=%v hits=%d, want error/1", err, hits)
+		if err == nil || hits != 2 {
+			t.Fatalf("err=%v hits=%d, want error/2", err, hits)
 		}
 	})
+}
+
+func TestAnthropicPartialFrameRecoversOnceWithoutConcat(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		hits++
+		writer.Header().Set("Content-Type", "text/event-stream")
+		if hits == 1 {
+			// 14 字节的部分 SSE 字段行；没有 data 行，第二次必须使用全新 scanner。
+			_, _ = fmt.Fprint(writer, "event: message")
+			return
+		}
+		_, _ = fmt.Fprint(writer, "event: content_block_delta\n")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n")
+		_, _ = fmt.Fprint(writer, "event: message_stop\n")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer server.Close()
+
+	diagnostics := &StreamDiagnostics{}
+	req := anthropicTestRequest(server.URL)
+	req.StreamDiagnostics = diagnostics
+	adapter := &AnthropicAdapter{client: server.Client()}
+	events := make([]ModelEvent, 0, 4)
+	err := adapter.Stream(context.Background(), req, func(event ModelEvent) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream failed: %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("hits = %d, want 2", hits)
+	}
+	assertAnthropicEventKindCount(t, events, ModelEventKindTextDelta, 1)
+	assertAnthropicEventKindCount(t, events, ModelEventKindTurnFinished, 1)
+	snapshot := diagnostics.Snapshot()
+	if snapshot.StreamRecoveryAttempts != 1 || snapshot.RecoveryTrigger != RecoveryTriggerRawBytesEOF || snapshot.PreRecoveryByteCount != 14 {
+		t.Fatalf("diagnostics = %#v", snapshot)
+	}
+	if snapshot.HostedToolPresent || snapshot.HostedItemObserved {
+		t.Fatalf("function-only request should have no hosted tool/item: %#v", snapshot)
+	}
 }
 
 func TestAnthropicPreEventContextCanceledDoesNotRetry(t *testing.T) {

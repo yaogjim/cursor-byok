@@ -83,7 +83,7 @@ func providerObservabilityOutcome(auditEvent audit.Event) (string, string) {
 		return "completed", observability.OutcomeSucceeded
 	case retryDecisionRetry, retryDecisionStreamPreEventEOF:
 		return "retrying", observability.OutcomeDegraded
-	case retryDecisionExhausted, retryDecisionNoRetryStatus, retryDecisionNoRetryBuild, retryDecisionNoRetryWaitBudget, retryDecisionNoRetryStreamError, retryDecisionNoRetryStreamEvent, retryDecisionNoRetryStreamExhausted, retryDecisionNoRetryStreamRawBytes:
+	case retryDecisionExhausted, retryDecisionNoRetryStatus, retryDecisionNoRetryBuild, retryDecisionNoRetryWaitBudget, retryDecisionNoRetryStreamError, retryDecisionNoRetryStreamEvent, retryDecisionNoRetryStreamExhausted, retryDecisionNoRetryStreamRawBytes, retryDecisionNoRetryStreamHostedTool:
 		return "error", observability.OutcomeFailed
 	case retryDecisionNoRetryContext, retryDecisionNoRetryStreamContext:
 		return "canceled", observability.OutcomeCanceled

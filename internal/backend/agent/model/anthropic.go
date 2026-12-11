@@ -44,6 +44,43 @@ type anthropicTool struct {
 	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
+// anthropicProviderHostedToolRiskInBody 按最终序列化请求体判定 Anthropic 工具风险。
+// 客户端工具形态缺失/空 type、function 或 custom；其它 type 都是 provider server tool。
+// tools 无法解析或元素不是对象时保守视为风险。
+func anthropicProviderHostedToolRiskInBody(body map[string]any) bool {
+	if len(body) == 0 {
+		return false
+	}
+	value, ok := body["tools"]
+	if !ok || value == nil {
+		return false
+	}
+	items, ok := openAIAnyToolItems(value)
+	if !ok {
+		return true
+	}
+	for _, item := range items {
+		tool, ok := item.(map[string]any)
+		if !ok {
+			return true
+		}
+		value, ok := tool["type"]
+		if !ok || value == nil {
+			continue
+		}
+		rawType, ok := value.(string)
+		if !ok {
+			return true
+		}
+		switch strings.TrimSpace(rawType) {
+		case "", "function", "custom":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	anthropicThinkOpenTag            = "<think>"
 	anthropicThinkCloseTag           = "</think>"
@@ -215,6 +252,8 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 
 func (adapter *AnthropicAdapter) streamOnce(ctx context.Context, req StreamRequest, sink func(ModelEvent) error) error {
 	ctx = netproxy.WithRequestConfig(ctx, req.OutboundProxy)
+	// 每次 streamOnce 重建 body；先清掉上一个渠道/尝试的请求侧事实。
+	req.StreamDiagnostics.RecordProviderHostedToolPresence(false)
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if baseURL == "" {
 		return fmt.Errorf("anthropic base url is empty")
@@ -304,6 +343,7 @@ func (adapter *AnthropicAdapter) streamOnce(ctx context.Context, req StreamReque
 		// extra params 不得覆盖摘要的显式输出预算。
 		body["max_tokens"] = effectiveAnthropicOutputTokens(req)
 	}
+	req.StreamDiagnostics.RecordProviderHostedToolPresence(anthropicProviderHostedToolRiskInBody(body))
 	recordLLMRequestArtifact(req, "anthropic", modelID, "POST", requestURL, body)
 
 	payload, err := json.Marshal(body)
