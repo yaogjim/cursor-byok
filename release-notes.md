@@ -1,46 +1,34 @@
-# cursor-byok v2.2.0
+# cursor-byok v2.3.0
 
-本版本聚焦子会话与长会话运行的稳定性：给会话元数据同步加轻量快路径、补齐可观测诊断、收口 actor 取消与派发顺序、修正 DeepSeek Responses 的明文 reasoning 回放，并启用界面语言切换。不改变配置语义、授权、服务启停与既有模型字段。
+本版本聚焦流截断的两件事：把“HTTP 已经 200、但流在完成标记前结束”的终态文案改成不误导的说法，并为“一条模型事件都没有、但确实收到过原始字节”的截断补一次同渠道重发，用托管工具门禁挡住可能被重复执行的操作。另同步刷新 README 与界面截图。不改变配置语义、授权、服务启停与既有模型字段。
 
-## 会话存储与同步
+## 流截断与恢复
 
-- 新增 `syncConversationMetadata` 快路径：在单会话锁内按完整记录只写一次 `state`，不再先建会话再更新元数据；完整记录与非完整记录分别处理，单文件缺失、损坏、身份或版本不一致时拒绝写入，不产生半更新。
-- 旧 schema（`<v0.3.8`）会话在该路径中被明确拒绝，不自动迁移；这是已知取舍，不承诺自动修复。
-- transcript 原子写入改为返回实际写入字节数，短写按 `io.ErrShortWrite` 判失败，避免把残缺文件当成写入成功。
+- 终态文案修正：以前 `HTTP 200 + 少量字节 + EOF` 会显示 `stream_decode (no HTTP status)`，与附加信息里的 `http_status=200` 矛盾。现在只在“错误自身没有 HTTP 状态、终态统计是数字状态、分类是 `stream_decode`”时补全为 `stream_decode (HTTP 200; response stream incomplete)`；`closeStreamWithProviderError` 与 `failStream` 两处都取终态统计，其余分类（524、401、无响应、有/无状态的其它截断）文案与原有行为不变，也不输出响应正文。
+- 零输出安全重发：`runStreamWithZeroEventRecovery` 现在允许“零模型事件 + 可恢复截断 + 最后一次 HTTP 为 2xx + 未恢复过 + HTTP 预算未耗尽 + 无 provider 托管工具/未知 output item”时，用同一 `StreamRequest` 再发一次全新请求（新 scanner、同一输入快照、最多一次、不切渠道、不启用 continuation）。没有诊断快照、无法证明字节来自 2xx 响应时保守放弃恢复，不会凭字节数或错误类别放开判定。
+- 托管工具门禁：OpenAI Chat Completions、OpenAI Responses 与 Anthropic 三条链都按**最终序列化请求体**判定工具组成，`tools` 无法解析、元素非对象、`type` 非字符串，或 `type` 非空且不是 `function`，一律视为托管工具风险；响应流里出现未识别的 output item 时只置布尔事实。两者任一为真，L1（原始字节重发）与 L2（零事件重发）都不再发起第二次请求，并记录稳定抑制原因 `hosted_tool_present`。
+- 恢复上限：一次。恢复轮次内部不再扩大 HTTP 重试，嵌套轮次也不会叠加。
 
 ## 诊断与观测
 
-- 新增 `session_store_io`（锁等待、写入耗时与真实字节数）与 `actor_command_timing`，并给派发链路补 `stream_lookup` / `actor_wait` / `late_recovery` 阶段计时。
-- `provider_fallback_attempt` 新增 5 个历史 reasoning 统计字段（消息数、明文 reasoning 条数、总字节与最大字节），只记录计数与长度，不含正文。
-- MITM 后端转发失败新增 `transport_error_kind` 固定枚举（`request_canceled` / `connection_refused` / `connection_reset` / `upstream_timeout` / `response_header_timeout` / `other`），不落原始错误文本或 URL。
-
-## 取消与派发顺序
-
-- 新 run 派发前先取消同会话其他 actor，避免在 actor handler 内同步等待其他 actor 形成循环等待；只取消确有在途工作的 stream，占位/空闲 stream 跳过，避免两个新 run 互发取消。
-- 命令等待支持调用方 `ctx`：入队前取消不投递；取消类命令必须先入队再按 `ctx` 有界等待，避免调用方取消导致 cancel 丢失。
-- 测试钩子改为 Service 实例上的原子指针，生产路径保持 nil。
-
-## 模型适配
-
-- DeepSeek Responses 目标回放历史明文 `reasoning_text`，修复多轮工具历史续轮 400；去重 key 带上轮次标识（优先 tool call ID，否则消息序号），避免不同轮次相同明文被吞。
+- 终态流诊断新增 8 个字段：`recovery_trigger`（`raw_bytes_eof` / `zero_byte_eof` / `pre_event_eof`）、`pre_recovery_raw_byte_count`、`pre_recovery_last_sse_event_type`、`pre_recovery_http_status`、`pre_recovery_http_attempt`、`pre_recovery_close_cause`、`hosted_tool_present`、`hosted_item_observed`。只记录计数、枚举与布尔，不含正文、工具参数或 URL。
+- 恢复前观测采用 first-writer-wins：后续渠道或恢复不会覆盖首次恢复的事实，恢复成功后仍能还原首次触发原因与旧 attempt 状态。
+- debug recorder 白名单同步补齐上述键，并新增回归测试，避免新增诊断字段被静默丢弃。
 
 ## 界面
 
-- 设置页界面语言切换启用：`zh-CN` / `en-US` / `ja-JP` / `ru-RU` 四语即时切换，刷新与重启后保持；移除禁用态与「计划中」徽标，补齐属性与 `aria-label` 反应性，新增 `test:i18n-reactivity` 脚本。
+- 主窗口默认高度 650 → 700：980×650 时总览面板会出现竖向滚动条，新高度按 980×700 适配首屏总览，最小尺寸仍为 640。
 
 ## 文档
 
-- 新增长会话接力设计与 Mini Spec 草案（`docs/features/long-session-continuity/`），当前 `Design Readiness=not-ready`，仅设计，不授权实施。
-- 新增子会话稳定性设计、计划与证据（`docs/features/subagent-runtime-stability/`）、语言切换证据与 `docs/lessons.md`；`docs/process.md` 与 `task/todo.md` 同步。
+- `README.md` 与 `README_EN.md` 按当前功能重写：B·Paper 纸感界面、四个一级导航（总览 / 接入 / 模型 / 设置）、Cursor 与 Gateway 状态卡、带价值估算与 52 周活跃度的首页指标、订阅授权账号状态、模型配置与适配器测试、网关令牌、开机自启、多语言。
+- 20 张界面截图（`docs/images/screenshots/{zh,en}/`）按当前界面重新生成，文件名保持不变。
+- 新增 6 篇证据文档（续办现场、安全重试分析、文案修正、零输出恢复的实现/加固/复核），`docs/process.md`、`task/todo.md` 与功能 plan 同步，缺口台账扩展为 GAP-01～GAP-19。
 
 ## 明确限制
 
-- 后端稳定性各切片仍为 `verified-partial`：元数据快路径未在真实运行实例承载；真实 GUI fork 正反对照因隔离闸门未执行；尾延迟改善未证明；线上 60s/502 根因未闭合；压缩后的语义保真与真实最终任务未验收。缺口台账见 `task/todo.md`。
-- 界面语言切换为 `accepted`（用户原生确认）；en/ja/ru 部分既有条目译文为空时仍回退中文，属既有翻译覆盖问题。
-- 长会话接力仅有设计文档，未实现。
-
-## 验证边界
-
-- 本次提交未编译、未安装、未推送、未打 tag：未传 `--build`，仅执行 `git diff --check` 与暂存区复核。
-- 各切片此前的门禁结果（`go test` / `go vet` / 前端 `test:config-projection`、`test:i18n-reactivity`、`npm run build`）记录在 `docs/process.md`、`task/todo.md` 与对应证据文件中，本次未复跑。
-- 运行实例仍为 2.1.0 构建，不含本版本的快路径与诊断改动；安装与发布由用户另行决定。
+- 本次切片仍为 `verified-partial`：代码与自动化测试通过（本机复跑 `go build ./...`、`go vet` 与 model/forwarder/app 三个受影响包测试），但运行实例未重建，生产与 GUI 的真实文案、`hosted_*` 字段均未验证。
+- 不能声称“托管工具绝不会第二次执行”：零字节 + 托管工具被 L1 抑制后，错误仍会以可恢复截断进入 fallback 判定，`BlocksReplayOrSwitch` 尚未纳入托管事实，可能切换到其它渠道（GAP-18）。未识别 item 只覆盖已解析项，Anthropic `custom` 伪装不阻断，Codex managed 与畸形 `image_generation_call` 无专项测试，首次请求的副作用不可撤销（GAP-19）。
+- HTTP 200 之后上游是否已计费不可证明；本版本只保证同渠道最多一次重发，不推断远端原因。
+- 客户端断开后末尾只读工具无配对结果、checkpoint 快照跳过（GAP-16），以及续办末次调用 HTTP 200 后提前 EOF（GAP-17）仍待安装后以真实样本确认；线上 60 秒/502 的根因未闭合，仍按等待复现处理。
+- macOS / Windows / Linux 安装包由 tag 触发的远端 CI 构建，本机未执行 `--build`。

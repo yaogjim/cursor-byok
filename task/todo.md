@@ -33,6 +33,9 @@ DELIVERY_STATUS: verified-partial
 - 用户决策（2026-12-10）：同意“完整会话只写 state”的减负语义，但要求补“减负前后发给模型的完整消息列表逐条、逐序一致”的测试；已派 WS-A 只加测试实现（旧路径 oracle vs 新快路径，覆盖工具顺序/重复消息/清空字段，并含反空断言）。GUI fork 验收保留缺口，由用户自行在真实 Cursor 操作并后期反馈。线上 60s/502 暂停主动追查，改为等待复现后按日志处理，不再投入。模型输入等价测试已完成：旧路径oracle（HEAD复刻）与新快路径经真实`Compile`生成9条消息，逐条逐序DeepEqual一致、无字段归一化；B仅写state 1次、context/transcript原字节不变，A确有全量重写（证明oracle走旧行为）；含反空比较器。主控复跑新测试+既有快路径组PASS。测试文件SHA `cdb55a1b…1a3`，产品源码hash未变。证据 `evidence/metadata-write-path.md` §12。边界：合成夹具、仅Edit工具、不覆盖provider序列化；GUI验收缺口由用户自行补充。
 - 下一步（2026-12-10 修订）：见 [Bidi 减负设计 D1–D5](../docs/features/subagent-runtime-stability/design.md) 与 AC-1/2/3。首轮候选仅优化完整已有会话的同步元数据写；不改 checkpoint 协议、5 秒 timer 或 sequence。用户已确认D2规则并实施，仓内兼容核查与AC-1已完成；候选已接线、定向验证，切片为 `verified-partial`。设计门禁历史中的真实HTTP基线/客户端恢复取证缺口仍未关闭：下一步应补可解释的慢路径；恢复方面已完成GUI/fork与缺失Blob只读核查（[GUI证据](../docs/features/subagent-runtime-stability/evidence/gui-fork-observation.md)、[读取契约](../docs/features/subagent-runtime-stability/evidence/blob-read-contract.md)）。A未通过，但干净Host自足恢复不属于§19.3m同机合同，不凭CLI失败改协议。同机GUI验收已在隔离闸门阻断：后续必须先具备经验证的外部网络阻断和本地控制面接线，再运行完整本机库/缺引用的正反对照；不得将curl的sandbox验证外推到Electron，不为通过闸门启用真实账号。当前版本GUI fork仍无新运行样本。RunSSE.Send失败注入仍待补。不重复已过的定向测试。压缩语义保真、真实最终任务、真实流量迟到/重复结果与此前线上 60s/502 继续独立跟踪。未获明确授权前不重启、不发布、不提交。
 
+- 错误提示修正与安全重试分析（2026-12-10）：WS-A 已按 RED→GREEN 完成终态文案修正——`stream_decode (HTTP 200; response stream incomplete)`，`closeStreamWithProviderError`/`failStream` 两处取终态统计，5 例文案回归保证 524/401/无响应/有/无状态截断不变且不泄露正文；主控独立复跑定向组 PASS（0.551s），WS-A 报告包级 117.168s PASS。切片状态 `verified-partial`：代码与测试层通过，运行实例仍是旧二进制，生产与 GUI 文案未验证。WS-B 只读分析结论：推荐落点为适配器零事件恢复的一次性新请求，必须新增“无 provider 托管工具”门禁；HTTP 200 后计费不可证；`Design Readiness=not-ready`，需用户决定是否启用（选项 A/B/C）及恢复时限。未实现或启用重试，未构建/安装/发布、未重启、未提交、未调真实模型。证据 `evidence/stream-error-detail-fix.md`、`evidence/safe-stream-retry-analysis.md`。
+- 用户选择 A 的实现与加固（2026-12-10）：WS-A 在 `runStreamWithZeroEventRecovery` 实现“有字节 + 零模型事件 + 2xx + 无托管工具 + 预算”的一次性新请求；WS-B 复核发现 F1–F4/O1 绕过面，WS-A 按工单加固：三条适配器链按**最终序列化请求体**判定托管工具、L1 零字节重发同步门禁（`hosted_tool_present`）、响应未知 output item 置 `hosted_item_observed`、pre 字段 first-writer-wins。WS-B 定向复核逐项 fixed；主控复跑 model/forwarder 相关组 PASS（0.449s/16.168s），并自行补测 debug recorder 白名单（`turn_diagnostics.go` 现含 8 个新键，`TestDebugRecorderKeepsRecoveryAndHostedDiagnosticFields` PASS）。可声称仅限：三条适配器链 L1/L2 同渠道重发基于最终请求体与已解析 item 的门禁通过（离线合成，`verified-partial`）；不能声称托管工具绝不会第二次执行、fallback 不切渠道、生产已验证或整链 accepted。残余：零字节 hosted 被 L1 抑制后 fallback 仍可切渠道（既有路径，暴露面可能扩大，范围外不改）；F4 仅覆盖已解析 item；Anthropic `custom` 伪装不阻断；Codex managed 与畸形 `image_generation_call` 无专项测试；首次请求副作用不可撤销。未构建/安装/发布、未重启、未提交、未调真实模型。证据 `evidence/zero-output-recovery-implementation.md`、`*-hardening.md`、`*-review.md`。
+
 ### 未完成缺口台账（2026-12-10，待后期处理）
 
 > 构建/安装/发布由用户另行处理；GUI fork 验收由用户自行在真实 Cursor 完成后反馈。以下缺口不阻塞当前代码留在工作区，但在补齐前不得把对应能力写成 accepted。
@@ -54,6 +57,10 @@ DELIVERY_STATUS: verified-partial
 | GAP-13 | 收尾杂项：`~/.cursor/cli-config.json` 被 CLI 自行改写未恢复；若干合成 chat 目录未删 | permission/housekeeping | 不影响功能，属个人环境清理 | todo 早期记录 | 等用户决定是否恢复/删除 |
 | GAP-14 | 候选验收边界：合成夹具、工具仅 Edit、不覆盖 provider 序列化/缓存 | test | 等价结论限消息列表与 state | `evidence/metadata-write-path.md` §12.7 | 后续可扩工具类型与真实样本 |
 | GAP-15 | 跨机器/干净 Host 恢复不在产品合同 | 范围说明 | AC-3 路径 A 保持未通过，不算回归 | PRD §19.3m；`evidence/blob-read-contract.md` §6 | 仅在产品范围变更时另行设计 |
+| GAP-16 | 客户端断开后仍产生末尾只读工具调用，无配对结果；随后 12 个 checkpoint Blob 未确认，跳过本轮快照 | test/data | 末尾测量未完成取证；已保存历史可在同一会话续办，无需恢复历史文件 | `evidence/interrupted-resume-stream-decode.md` | 按需只补该测量；后续验证短暂重连、不可送达工具派发与迟到结果的边界，避免重派可能已执行的操作 |
+| GAP-17 | 续办末次调用 HTTP 200、14 字节后 EOF、无流结束标记；未自动恢复，详情误称无 HTTP 状态 | test/data | 这一轮停在最终答复前；最初断流方未知，不是 GAP-05 的 60s/502。文案误导已在代码层修正（`stream_decode (HTTP 200; response stream incomplete)`），待安装后真实样本确认 | `evidence/interrupted-resume-stream-decode.md`、`evidence/stream-error-detail-fix.md`、`evidence/safe-stream-retry-analysis.md` | 选项 A 已在代码层实现并加固：三条适配器链 L1/L2 同渠道重发按最终请求体与已解析 item 门禁（离线合成 `verified-partial`），预恢复诊断字段与白名单已接线；待安装后真实样本确认文案与 `hosted_*` 字段。残余见 GAP-18/19；不得按字节数/类别放开 raw-byte guard |
+| GAP-18 | 零字节 + 托管工具被 L1 抑制后，错误仍以零输出可恢复截断进入 fallback 判定，可能切换渠道并再次发送同一托管工具请求 | test/data | 既有 fallback 路径，本次加固可能扩大暴露面；不阻断 L1/L2 同渠道门禁结论，但阻断“托管工具绝不第二次执行”的宽结论 | `evidence/zero-output-recovery-review.md` §7.6 | 需用户另行授权修改 fallback 判定（把 hosted 事实纳入 `BlocksReplayOrSwitch`）；在授权前保持范围外，不宣称全链安全 |
+| GAP-19 | 恢复门禁残余：F4 仅覆盖已解析 output item；Anthropic `custom` 伪装不阻断；Codex managed 与畸形 `image_generation_call` 无专项测试；首次请求副作用不可撤销 | test/product-decision | 不影响常见路径，但真实 provider/GUI 未见样本 | `evidence/zero-output-recovery-review.md` §7.7 | 安装后在真实流量观察 `hosted_*` 字段；按需补 Codex/畸形 item 合成用例 |
 
 
 ### 界面语言切换启用（2026-12-09；accepted，用户原生确认）
@@ -121,6 +128,14 @@ DELIVERY_STATUS: verified-partial
 - [blocked] `ui-refresh-batch-4`（实施与自测 PASS，主控复核后两处小缺陷已修复、待主控验收，delivery_status=verified-partial）：用户确认建议稿并撤销 D2。已恢复总览卡内启停与既有 dirty 门槛，公开模型三列，模型列表行内四操作，卡片 inline 状态，编辑器标题栏开关、字段分组及固定底栏。先补密度断言实际 RED，再实现转绿；build、投影、反馈、请求列表、对比度、密度测试及 diff --check 通过。浅/深主题浏览器截图已查看，覆盖总览运行/未运行、公开模型三态、列表/卡片及编辑器 Tab/Esc/焦点归还；状态来自合成注入，不代表 Wails 真实链路。复核修复：inline 失败态仅在 `rawResponseText` 存在时显示「查看详情」，stale 状态点改用 warning 色（先补断言 RED 后 GREEN）。响应式核对：1024/760 宽度下公开模型三列与四按钮操作区均无横向溢出，名称截断不压没且保留 title，未做响应式改动。实测服务卡约140px、模型行54–55px、卡片171px，近似密度尺寸交主控视觉复核。详细证据唯一记录 `docs/features/ui-interaction-refresh/evidence/batch-4.md`，截图 `frontend/.ui-refresh-evidence/batch4-after/`；无后端/字段/校验/保存作用域变更。真实启停/保存、桌面 WebView 及 inline 失败/stale 渲染仍为 test/env gap；预览进程已停止，未重启用户应用，未 commit/push；未修改 execution.md。
 - 批次 4 用户真机反馈补充（2026-11-18，verified-partial）：按确认保留启动深绿/停止红字；编辑弹窗测速压为 30px 单行，摘要与需重测标记并存；Anthropic 禁用、移除计划中与占位说明；修正选择 guard 的 computed `.value` 读取。密度/投影/反馈测试、build 与 diff --check 通过；浅深截图已查看，合成 stale 及原始返回悬停已验证，支持项 Cursor 实际切换成功。详细证据见 `evidence/batch-4.md` §7（截图 batch5 目录）。24h 空而 7d 有数据尚无确认根因，本机索引目录缺失不能解释用户所见，保留 data/env gap，未改后端/真实数据。旧 DMG 不含本次补充，未重打包；待主控与桌面验收，不标 accepted。
 - 缺口：已有浏览器预览交互证据；Wails 桌面成功保存/导入及人工视觉确认仍缺，不能用预览探针代替。本批未 commit/push。
+
+### v2.3.0 发布（2026-12-10）
+
+- 版本：`build/config.yml` 的 `info.version` 2.2.0 → 2.3.0；`build/darwin`、`build/windows`、`build/linux` 资产同步为 2.3.0（回读无 2.2.0 残留）；`release-notes.md` 按本版本内容重写。
+- 随本次提交的内容：①流截断终态文案修正；②零输出安全重发（同渠道一次新请求，L1/L2 同门禁）；③托管工具按最终序列化请求体判定 + 响应未知 item 标记；④终态流诊断 8 个新键与 pre 字段 first-writer-wins；⑤主窗口默认高度 650 → 700；⑥README/README_EN 重写与 20 张截图刷新、6 篇新证据文档、GAP-16～GAP-19 台账；task/process 记录。
+- 验证：本次未传 `--build`，未在本机构建 DMG 或安装包；复跑 `go build ./...`、`go vet` 与 model/forwarder/app 三包测试通过，`git diff --check` 通过。前端本次无改动，未复跑前端门禁。
+- 发布：提交与 tag `v2.3.0` 已推送到 `origin/main`，三平台安装包与 Release 由 tag 触发的远端 CI 构建。
+- 未做：流截断与零输出恢复仍为 `verified-partial`（运行实例未承载、真实样本未验证）；托管工具经 fallback 二次执行（GAP-18）、未识别 item 覆盖范围（GAP-19）按台账保留，不因发布提升为已验证。
 
 ### v2.2.0 发布（2026-12-10）
 

@@ -41,6 +41,15 @@
 
 - 2026-12-10 缺口登记：GAP-01～GAP-15 已集中登记于 `task/todo.md`「未完成缺口台账（2026-12-10）」；构建/安装/发布由用户另行处理，GUI fork 验收由用户自行真机测试后反馈。整体仍 `verified-partial`，补齐前不得把对应能力写成 accepted。
 
+- 单会话续办取证（本机 2026-12-10，v2.2.0）：第一次客户端连接取消，随后出现末尾工具无配对结果与 checkpoint 降级；同一会话续办，未见历史丢弃；第二次为上游链路返回 HTTP 200 后提前 EOF，错误详情与附加状态不一致。详见 [现场证据](features/subagent-runtime-stability/evidence/interrupted-resume-stream-decode.md)，已登记 GAP-16/17，与待复现的 60 秒/502 分开；只读核查和文档登记，未改行为。
+
+### 流截断错误提示修正与安全重试分析（2026-12-10；verified-partial）
+
+- 用户要求“先修错误提示，再分析安全重试方案，由子 pane 执行”。WS-A 修复了真实故障（HTTP 200 + 14 字节 + EOF）下 `detail=stream_decode (no HTTP status)` 与 `additionalInfo.http_status=200` 矛盾的终态文案：仅在错误自身无 HTTP 状态、统计已知数字状态且分类为 `stream_decode` 时，改为 `stream_decode (HTTP 200; response stream incomplete)`；`closeStreamWithProviderError` 与 `failStream` 两处终态生成链均使用终态统计；5 个既有/新增文案用例（524/401/无响应/有状态截断/无状态截断）保证不退化且不泄露正文。改动仅 `service.go` 与两个测试文件。主控独立复跑定向组 PASS（0.551s）；WS-A 报告包级 117.168s PASS。运行实例仍是旧二进制，生产未生效；证据唯一位置 `evidence/stream-error-detail-fix.md`。
+- WS-B 只读分析结论（`evidence/safe-stream-retry-analysis.md`）：现场是 2xx 响应体在完成标记前结束，14 字节使低层 body 重试、适配器零事件恢复、渠道 fallback 三层同时被“已见原始字节”门禁挡住；可恢复落点是适配器 `runStreamWithZeroEventRecovery` 在零模型事件 + 有字节时再发一次全新请求（新 scanner、同一输入快照、最多一次、不切渠道、不 continuation），但必须新增“实际请求不含 provider 托管工具（如 Responses `image_generation`）”门禁，且 HTTP 200 后上游是否计费不可证明。Design Readiness=`not-ready`，需用户决定是否启用该自动重发及尾延迟上限。主控抽核了 L2 门禁、raw-byte guard、`image_generation` 注入条件与诊断对象每逻辑调用重建事实，判断成立。
+- 未改重试/fallback/continuation 行为；未调用真实模型、未构建/安装/重启、未提交；整体仍 `verified-partial`。
+- 2026-12-10 选项 A（用户确认）：WS-A 实现“HTTP 2xx + 有原始字节 + 零模型事件”时的一次性新请求恢复，并补恢复触发原因、预恢复字段与 forwarder 投影；WS-B 独立复核发现 extra params 最终请求体、Anthropic server tool、L1 零字节重发、响应侧未知 item、预字段覆盖等绕过面。加固后三条适配器链按最终序列化请求体判定托管工具，L1/L2 共用事实，响应未知 item 保守阻断，预字段 first-writer-wins；WS-B 逐项复核为 fixed，主控复跑相关测试并补测 debug recorder 白名单。可声称范围仅限三条链路 L1/L2 同渠道重发的离线合成门禁（`verified-partial`）；fallback 跨渠道、真实 provider/GUI 与首次请求副作用仍在，登记 GAP-18/19。未构建/安装/发布、未重启、未提交、未调真实模型。
+
 ### 界面语言切换启用（2026-12-09；accepted，用户原生确认）
 
 - 用户要求启用设置页「界面语言」；覆盖 UI 重设计 2026-11-19「语言选择器继续禁用」决策，沿用现有四语（zh-CN/en-US/ja-JP/ru-RU）即时切换与本机 localStorage 持久化，不增加功能或后端语义。
@@ -49,6 +58,14 @@
 - 用户原生验收（2026-12-09）：用户在运行实例设置页实际切换语言，确认语言切换正常；原生交互缺口关闭。自动化原生点击/aria-label/localStorage 证据未补，但浏览器四语验证与用户原生确认共同满足本次开关功能验收。
 - 状态：`accepted`——实现、接线、浏览器四语验证、构建安装、运行实例启动与用户原生确认均完成；`~/.cursor-local-assistant-v2/config.yaml` 与 Cursor `settings.json` 哈希与安装前一致；未读写真实会话、未提交。已知内容缺口（不阻塞开关功能）：en/ja/ru 部分既有条目译文为空回退中文，属既有翻译覆盖问题，未做大规模翻译。
 - 证据索引：`docs/features/ui-redesign/evidence/language-switch.md`（§7 为属性/aria-label 修复轮，§8 为构建安装记录）。
+
+### v2.3.0 发布（2026-12-10）
+
+- 版本来源：`build/config.yml` 的 `info.version` 由 2.2.0 升至 2.3.0；`build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`wails_tools.nsh`、`wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml` 同步为 2.3.0，`build/` 下无 2.2.0 残留。本机未安装 wails3，按既有生成格式手工同步同一字段。
+- 随本次提交的内容：①流截断终态文案修正（`stream_decode (HTTP 200; response stream incomplete)`，`closeStreamWithProviderError`/`failStream` 两处取终态统计）；②零输出安全重发（`runStreamWithZeroEventRecovery` 的“零模型事件 + 可恢复截断 + 2xx + 预算 + 无托管工具”同渠道一次新请求，L1/L2 共用门禁）；③托管工具判定按最终序列化请求体（OpenAI Chat/Responses、Anthropic 三链）与响应未知 item 的 `hosted_item_observed`；④终态流诊断 8 个新键与 first-writer-wins 的 pre 字段；⑤主窗口默认高度 650 → 700；⑥README/README_EN 按当前功能重写、20 张截图刷新、6 篇新证据文档、GAP-01～GAP-19 台账；`release-notes.md` 重写为 v2.3.0。
+- 验证：本次未传 `--build`，未编译安装包、未安装、未重启；复跑 `go build ./...`、`go vet`（model/forwarder/app）与 `go test ./internal/backend/agent/model/... ./internal/backend/forwarder/... ./internal/app/...` 均通过，`git diff --check` 与暂存区复核通过。前端本次无改动，未复跑前端门禁。
+- 本次推送并打 tag `v2.3.0`（用户显式传 `--release`，隐含 `--push`），三平台安装包与 Release 由 tag 触发的远端 CI 构建。
+- 已知缺口不因发布改变：流截断与零输出恢复均仍为 `verified-partial`，运行实例未承载、真实样本未验证；托管工具可能经 fallback 二次执行（GAP-18），未识别 item / Anthropic `custom` 伪装 / Codex managed / 畸形 `image_generation_call` 未覆盖（GAP-19）。详见 `task/todo.md`「未完成缺口台账（2026-12-10）」与 `release-notes.md`「明确限制」。
 
 ### v2.2.0 发布（2026-12-10）
 
@@ -129,7 +146,7 @@
 - `release-notes.md` 当时重写为 1.94.0 内容：使用分析请求列表、桌面壳四项设置、provider 配额错误分类、basic 模式运行时错误文本，并列出明确的验收缺口。
 - 当时未编译：未传 `--build`，未重新构建本机 DMG；三平台安装包由 tag 触发的 CI 构建。
 - 已知缺口不因发布改变：桌面四项功能与请求列表仍为真机/浏览器未验收，配额分类缺少真实 quota 样本，详见上文各任务小节。
-- 该小节保留为历史记录；当前发布版本为 v2.2.0。
+- 该小节保留为历史记录；当前发布版本为 v2.3.0。
 
 ### 使用分析请求列表（2026-11-17；wired-not-verified）
 
