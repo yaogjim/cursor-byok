@@ -135,6 +135,9 @@ func (r *FallbackAwareRouter) streamWithFallback(
 	ctx, live := newProviderLiveness(ctx, settings)
 	defer live.Stop()
 	req.liveness = live
+	// 历史 reasoning 长度只计算一次，随每个渠道尝试事件落盘，便于判断
+	// 失败历史是否落在 B-lite 明文 reasoning 回放的覆盖范围内。
+	historyReasoning := analyzeFallbackHistoryReasoning(req.Messages)
 	if !plan.FallbackEnabled && len(plan.Channels) > 1 {
 		truncated := *plan
 		truncated.Channels = plan.Channels[:1]
@@ -209,6 +212,7 @@ func (r *FallbackAwareRouter) streamWithFallback(
 				allocation:        perChannelAttempts,
 				retryDelay:        safety.LastRetryDelay,
 				safety:            safety,
+				historyReasoning:  historyReasoning,
 			})
 		}
 		// 只有后续仍存在兼容候选时，本次渠道才使用隔离后缀。
@@ -486,6 +490,7 @@ type fallbackAttemptRecord struct {
 	allocation        int
 	retryDelay        time.Duration
 	safety            FallbackSafetySnapshot
+	historyReasoning  fallbackHistoryReasoningStats
 }
 
 // recordFallbackAttempt 记录 fallback 链每个渠道尝试的可观测事件。
@@ -565,6 +570,11 @@ func recordFallbackAttempt(ctx context.Context, rec fallbackAttemptRecord) {
 		fields["channel_allocation_max_attempts"] = rec.allocation
 	}
 	fields["retry_delay_ms"] = rec.retryDelay.Milliseconds()
+	fields["history_messages"] = rec.historyReasoning.Messages
+	fields["history_assistant_messages"] = rec.historyReasoning.AssistantMessages
+	fields["history_plain_reasoning_messages"] = rec.historyReasoning.PlainReasoningMessages
+	fields["history_plain_reasoning_bytes"] = rec.historyReasoning.PlainReasoningBytes
+	fields["history_plain_reasoning_max_bytes"] = rec.historyReasoning.PlainReasoningMaxBytes
 	if rec.budget != nil {
 		maxAttempts, usedAttempts, remainingAttempts, maxWait, usedWait, remainingWait := rec.budget.Snapshot()
 		fields["chain_max_attempts"] = maxAttempts

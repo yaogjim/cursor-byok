@@ -7,6 +7,57 @@
 
 ## 一、待完成的内容
 
+### Subagent 运行稳定性构建、安装与真实入口验证（2026-12-09）
+
+- 构建：采用既有底层 `go build` 方式生成 `bin/local-build-20261209/cursor-byok`（2.1.0，arm64，65,369,874 bytes，SHA256 `d78c8a9cb31055136b6e35ebf1bc78f3df63d30d66284324fc072862a8a87a46`），未重新安装前端依赖。构建证据索引：`docs/features/subagent-runtime-stability/plan.md` §7。该 20:37 安装已于 21:23 被语言切换安装替换；新构建基于当前工作树，包含 B3 与 reasoning 诊断，验证状态不变。
+- 安装：用户确认“现在更新并重启”。完整备份 `/Applications/cursor-byok.app` 到 `/Applications/cursor-byok.app.bak-20261209-203714`，停止旧 PID 83616，替换二进制并 ad-hoc 重签（`codesign --verify --deep --strict` 通过），新 PID 79154 已启动并监听 `127.0.0.1:18080`/`18090`。签名后二进制 SHA256 `be87fb7b4229048b4c9676a7c74568a17f06cac4cb1723e67e34d7ce3c2d23bc`（与构建产物不同仅因重签改写签名）。配置文件与会话历史未改动，未提交。
+- 真实入口验证（2026-12-09 20:40）：Cursor Agent CLI → BYOK `127.0.0.1:18090`，模型 `deepseek-flash-kq [BYOK] XHigh`；隔离工作区仅含合成 `answer.txt`，父代理发起 Task/Subagent（`generalPurpose`，model `7f0ef29ceb6128b9`），子代理返回 `SUBAGENT_OK_42`，Task result `success`、`isBackground=false`；整体 result `success`、`is_error=false`，5.288s；输出中 `reasoning_text`、`invalid_request_error`、`400`、`429`、`backend_unavailable`、`timed_out` 计数均为 0。该次证明“DeepSeek Responses + thinking + Task 工具调用后继续生成”真实链路成功一次；未触发 429/fallback，未覆盖长会话、结果重复/丢失与 60s/502。整体状态 `verified-partial`。
+- 历史 reasoning 长度诊断：`provider_fallback_attempt` 新增 5 个安全字段（计数/字节长度，不含正文），统计口径与 B-lite 一致；定向/全包测试与 `go vet` 通过。证据索引：`docs/features/subagent-runtime-stability/plan.md` §7、`evidence/issue1.md`。诊断不回溯既有 9 次失败；19:07 生成的原安装构建不含该字段，2026-12-09 21:23 语言切换安装的构建已包含，可进行真实观测。
+- 近真实 router 验证（2026-12-09）：mock primary 429 → `providerFallback` → 官方 DeepSeek Responses（真实出口）完成 turn1 工具调用与 turn2 工具历史（reasoning_text + function_call/output）续轮，证实路由/序列化接线。证据唯一位置 `docs/features/subagent-runtime-stability/evidence/issue1.md` 末节；不代表 Cursor 客户端真实 429 链、真实 BYOK 运行实例或生产流量通过。
+
+### 真实 DeepSeek 长会话与自动压缩观测（2026-12-09）
+
+- 用户授权只读本机 Cursor 会话数据库与 BYOK 日志；仅使用元数据、事件计数、token/字节数与耗时，未读取或输出提示词、工具参数/结果正文、业务代码或用户正文；未修改真实会话/配置，未重启、未 commit。
+- 观测到两个真实 `generalPurpose` 子会话 `daca4cc7-...`、`fb7f6d9c-...`（Cursor `isSubagent=1`，模型 `7f0ef29ceb6128b9`，`deepseek-flash-kq`，`/v1/responses`），各发生 2 次自动压缩（`trigger=auto`、`current_turn_compaction`、270k 窗口/27k reserve、约 243k–247k 触发）。4 次摘要调用均为真实 DeepSeek Responses，输入 9,541–14,220 / 输出 1,370–1,818 tokens，7.1–8.7 s，`completed`、0 error；压缩后 `prompt_tokens_total` 从约 243k 降至 23,036/26,546 与 23,581/23,672，会话继续。
+- 两会话合计 602 次真实 DeepSeek 调用、0 error（4 次摘要 completed，598 次 tool_calls）；p95 约 12.7/13.1 s，最大 46.2 s（无错误）。工具结果：daca 303/303 配对，fb 326 调用/325 结果（采样时 1 个在途 Shell），无重复 ID。
+- 降级：窗口内 790 条 `bidi_stage_timing` 全部 >5 s（p50 6.2 s、p99 12.6 s、最大 14.2 s，>30/60 s 为 0）；`actor_command_timing` 最大 10.1 s；`session_store_io` 3.67 MB/4.3 s；06:30 两会话各 1 次 `checkpoint_blob_timeout`（missing 1、ack unmatched）。未见 502/60 s、`backend_unavailable`、`timed_out`、`pending exec not found`；06:09 启动阶段 6 次 525/404 属控制面。
+- 结论：真实 DeepSeek 长会话与自动压缩已发生且模型继续，但压缩后的语义目标保真、真实最终任务、恢复/fork、并发、Bidi 延迟与 checkpoint 影响、生产流量与线上 60s/502 根因未验收；整体仍 `verified-partial`。证据唯一位置：`docs/features/subagent-runtime-stability/evidence/long-session.md` §9；跟踪矩阵与任务状态见同计划 §6/§7 与 `task/todo.md`。
+
+### Bidi 延迟与 checkpoint 超时定向诊断（本机 2026-12-09）
+
+- 用户要求由子 pane 执行；WS-A 完成慢日志口径/actor-sequence 等待归因，WS-B 完成 3 次 checkpoint timeout 时间线及隔离回归。日志窗口为 UTC 2026-12-10 06:09–07:30，不与本机日期混用。
+- 结论与缺口、固定提取命令、测试命令和输出只保留在 `docs/features/subagent-runtime-stability/evidence/bidi-latency.md`、`evidence/checkpoint-timeout.md`；跟踪状态见功能 plan §6/§7 与 `task/todo.md`。主控检查新增测试断言，并要求纠正跨管线时间差、压缩因果与 ACK 到达/处理口径。
+- 当前可解释部分 5–14s 延迟的 actor/sequence 级联及 checkpoint 超时降级边界；不能证明真实客户端快照无缺口、全量结果无丢失或线上 60s/502 根因。产品代码未修改，未重启、未改配置、未新增模型调用、未提交；整体仍 `verified-partial`。
+
+- 2026-12-10 评审后方案已修订，验收拆为减写正确性、真实 HTTP 尾延迟对照和客户端/本地恢复双路径；细则与独立设计模拟见 [Bidi 减负设计](features/subagent-runtime-stability/design.md)。随后用户授权子pane实施，已完成仓内兼容核查、元数据快路径接线与AC-1；主控发现并返工新增错误的隐私泄露风险，修正后通过。候选checkpoint时序7/7与go vet通过。AC-2基线smoke未复现，停止正式对照；AC-3真实Cursor双路径仍缺证据。详细命令/结果唯一位置为 `features/subagent-runtime-stability/evidence/metadata-write-path.md` §10–11、`evidence/bidi-tail-acceptance.md` §5.1。未安装/重启/改配置/提交，切片verified-partial，不能宣称真实卡顿已修。
+
+- 2026-12-10 真实恢复续验：WS-B完成隔离真实Cursor CLI + 候选Host/mock。路径B故障注入后的本地历史恢复通过；路径A到干净Host恢复失败（客户端请求缺预取Blob正文），负对照通过。主控抽核候选源码hash、原始请求布尔观测与timeout/skip事件；详细证据唯一位置 `features/subagent-runtime-stability/evidence/real-cursor-recovery.md`，状态见Plan §6/§7及Todo。未改产品行为、未安装重启、未访问真实模型，临时进程已停止；AC-3仍verified-partial，不代表GUI/fork或卡顿改善通过。
+
+- 2026-12-10 GUI/fork 与缺失 Blob 只读核查：WS-A 核实预取优先、本机校验回退、引用缺失时不启动模型；定向测试通过。WS-B 对照历史运行样本与 GUI 静态构造，未新增 GUI 运行样本。A 未通过是干净 Host 自足性缺口，不证伪 §19.3m 同机回退；未改产品代码或协议。证据见 `features/subagent-runtime-stability/evidence/blob-read-contract.md`、`gui-fork-observation.md`，状态仍 `verified-partial`。
+
+- 2026-12-10 同机GUI fork正反对照在Phase 0阻断，两项均未执行。sandbox-exec未守住Electron外联边界，实际访问真实控制面和扩展市场，本地mock未接线，不能宣称真实模型0次。临时进程已停止；主控核对9334/18390端口释放、原有Cursor/BYOK存活，执行方配置hash复核不变。详细事实只见 `features/subagent-runtime-stability/evidence/same-host-gui-fork.md`；env/auth缺口、整体verified-partial；暂停GUI重试，不擅改系统网络或启用真实账号。后续根因分析确认：外联经系统代理127.0.0.1:7890（被`localhost:*`放行），`CURSOR_API_ENDPOINT`不覆盖工作台端点，认证错误是端点未改写下游；可复用路径为`--test-backend-url`+`disableHttp2`+具体端口fail-closed，但尚未运行验证，VM/防火墙类改动需用户授权（分析证据 `features/subagent-runtime-stability/evidence/gui-isolation-network-root-cause.md`、`gui-endpoint-auth-root-cause.md`）。教训：隔离HOME/user-data不等于网络隔离；curl的sandbox验证不能替代Electron完整进程树的fail-closed网络隔离验证，首次观测外联即停止交互。
+
+- 2026-12-10 模型输入等价回归：用户要求证明减负不降低模型理解质量。WS-A 新增测试，用改前 HEAD 实现作旧路径 oracle，与新快路径分别经真实 `Compile` 生成模型消息，逐条逐序一致（9 条，无归一化），B 仅写 state 且 context/transcript 原字节不变；含反空比较器。主控复跑通过；证据 `features/subagent-runtime-stability/evidence/metadata-write-path.md` §12。未改产品代码、未提交；整体仍 `verified-partial`。
+
+- 2026-12-10 缺口登记：GAP-01～GAP-15 已集中登记于 `task/todo.md`「未完成缺口台账（2026-12-10）」；构建/安装/发布由用户另行处理，GUI fork 验收由用户自行真机测试后反馈。整体仍 `verified-partial`，补齐前不得把对应能力写成 accepted。
+
+### 界面语言切换启用（2026-12-09；accepted，用户原生确认）
+
+- 用户要求启用设置页「界面语言」；覆盖 UI 重设计 2026-11-19「语言选择器继续禁用」决策，沿用现有四语（zh-CN/en-US/ja-JP/ru-RU）即时切换与本机 localStorage 持久化，不增加功能或后端语义。
+- 本地验证：选择器启用；四语切换后可见正文、组件属性与 aria-label 即时更新；刷新保持；`document.lang`、localStorage、`locale:changed` 正确；无 locale 相关控制台错误（浏览器预览存在无 Wails 后端的环境噪声）。`test:config-projection`、`test:i18n-reactivity`、`npm run build` 通过。
+- 构建与安装（2026-12-09 21:22–21:23）：前端门禁通过并生成 dist（含新文案与 en 译文，构建 3.19s）；按 subagent plan §7 参数构建 `bin/local-build-20261209-lang/cursor-byok`（arm64 thin，65,369,874 bytes，构建 SHA256 `28a14ccec6ba939c3665c59645c7cf8b0269d46d52372d51eb753754cde601f8`，go1.26.1，`-tags=production`/`-trimpath`，版本 2.1.0）。完整备份到 `/Applications/cursor-byok.app.bak-20261209-212252-lang`（备份二进制 SHA256 `be87fb7b...`）；停止旧 PID 79154，替换并 ad-hoc 重签（`codesign --verify --deep --strict` 通过），新 PID 1365 于 21:23:06 启动，监听 `127.0.0.1:18080`/`18090`；安装后二进制 SHA256 `dc76d691acbac7985535cba29d0ce55249fcd1bba9931650093b6af29c6ae1d4`。config 与 Cursor settings 哈希未变；未读写真实会话、未提交。
+- 用户原生验收（2026-12-09）：用户在运行实例设置页实际切换语言，确认语言切换正常；原生交互缺口关闭。自动化原生点击/aria-label/localStorage 证据未补，但浏览器四语验证与用户原生确认共同满足本次开关功能验收。
+- 状态：`accepted`——实现、接线、浏览器四语验证、构建安装、运行实例启动与用户原生确认均完成；`~/.cursor-local-assistant-v2/config.yaml` 与 Cursor `settings.json` 哈希与安装前一致；未读写真实会话、未提交。已知内容缺口（不阻塞开关功能）：en/ja/ru 部分既有条目译文为空回退中文，属既有翻译覆盖问题，未做大规模翻译。
+- 证据索引：`docs/features/ui-redesign/evidence/language-switch.md`（§7 为属性/aria-label 修复轮，§8 为构建安装记录）。
+
+### v2.2.0 发布（2026-12-10）
+
+- 版本来源：`build/config.yml` 的 `info.version` 由 2.1.0 升至 2.2.0；`build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`wails_tools.nsh`、`wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml` 同步为 2.2.0，`build/` 下无 2.1.0 残留。本机未安装 wails3，按既有生成格式手工同步同一字段。
+- 随本次提交的内容：①会话元数据同步快路径（`syncConversationMetadata` 单锁只写 state，异常记录拒绝写入）、transcript 短写检测；②诊断扩展（`session_store_io`、`actor_command_timing`、派发阶段计时、`provider_fallback_attempt` 历史 reasoning 长度字段、MITM `transport_error_kind` 枚举）；③派发与取消顺序（run 前跨 actor 取消、只取消有在途工作的 stream、取消命令先入队再按 ctx 有界等待、测试钩子改为实例原子指针）；④DeepSeek Responses 明文 `reasoning_text` 回放与轮次去重 key；⑤界面语言切换启用与 `test:i18n-reactivity`；⑥长会话接力设计草案（`Design Readiness=not-ready`，不授权实施）、子会话稳定性设计/计划/证据、`docs/lessons.md` 与语言切换证据；`release-notes.md` 重写为 v2.2.0。
+- 验证：本次未传 `--build`，未编译、未安装；仅执行 `git diff --check` 与暂存区复核。各切片此前的 `go test` / `go vet` / 前端 `test:config-projection`、`test:i18n-reactivity`、`npm run build` 结果记录在本文档、`task/todo.md` 与对应证据文件中，本次未复跑。
+- 本次未推送、未打 tag：未传 `--push` / `--release`。运行实例仍为 2.1.0 构建，不含本版本快路径与诊断改动。
+- 已知缺口不因发布改变：子会话稳定性仍为 `verified-partial`，真实 GUI fork、尾延迟改善、线上 60s/502 根因、压缩后语义保真均未验收；旧 schema（`<v0.3.8`）会话在快路径被拒绝且不自动迁移。详见 `task/todo.md`「未完成缺口台账（2026-12-10）」。
+
 ### v2.1.0 发布（2026-12-03）
 
 - 版本来源：`build/config.yml` 的 `info.version` 由 2.0.0 升至 2.1.0；`build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`wails_tools.nsh`、`wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml` 同步为 2.1.0，`build/` 下无 2.0.0 残留。本机未安装 wails3，按既有生成格式手工同步同一字段；CI 的 `wails3 task common:update:build-assets` 一致性校验仍是发布门禁。
@@ -78,7 +129,7 @@
 - `release-notes.md` 当时重写为 1.94.0 内容：使用分析请求列表、桌面壳四项设置、provider 配额错误分类、basic 模式运行时错误文本，并列出明确的验收缺口。
 - 当时未编译：未传 `--build`，未重新构建本机 DMG；三平台安装包由 tag 触发的 CI 构建。
 - 已知缺口不因发布改变：桌面四项功能与请求列表仍为真机/浏览器未验收，配额分类缺少真实 quota 样本，详见上文各任务小节。
-- 该小节保留为历史记录；当前发布版本为 v2.1.0。
+- 该小节保留为历史记录；当前发布版本为 v2.2.0。
 
 ### 使用分析请求列表（2026-11-17；wired-not-verified）
 
@@ -1597,6 +1648,11 @@ Release：<https://github.com/yaogjim/cursor-byok/releases/tag/v0.0.49.2>
 
 
 ### 2. 按时间索引
+
+- **2026-12-09**：真实 DeepSeek 长会话与自动压缩只读观测。用户授权访问本机 Cursor DB 与 BYOK 日志；仅使用元数据，未读取/输出正文。两个真实 `generalPurpose` 子会话（`daca4cc7-...`、`fb7f6d9c-...`，`deepseek-flash-kq`、`/v1/responses`）各发生 2 次自动压缩（`trigger=auto`、`current_turn_compaction`，约 243k–247k/270k 触发）；4 次真实 DeepSeek 摘要调用全部 `completed`（7.1–8.7s，0 error），压缩后 `prompt_tokens_total` 降至约 23–27k 并继续。两会话合计 602 次真实调用、0 error；daca 303/303 工具结果配对，fb 326/325（采样时 1 个在途 Shell）。风险：790 条 `bidi_stage_timing` 全部 >5s（p50 6.2s、p99 12.6s、最大 14.2s）、`session_store_io` 3.67MB/4.3s、06:30 两会话各 1 次 `checkpoint_blob_timeout`。整体仍 `verified-partial`；语义目标保真、真实最终任务、恢复/fork、Bidi/checkpoint 影响与线上 60s/502 未验收。证据：`docs/features/subagent-runtime-stability/evidence/long-session.md` §9。
+- **2026-12-09**：界面语言切换启用（`ui-language-switch-20261209`，`accepted`，用户原生确认）。设置页语言选择器启用，四语（zh-CN/en-US/ja-JP/ru-RU）即时切换并本机 localStorage 持久化；修复属性/aria-label 的动态 locale 依赖与对象身份问题后，可见正文、组件属性、aria-label 均随切换即时更新，刷新保持。`test:config-projection`、`test:i18n-reactivity`、`npm run build` 通过；已构建并安装（备份 `/Applications/cursor-byok.app.bak-20261209-212252-lang`，旧 PID 79154 → 新 PID 1365，监听 18080/18090，安装后二进制 SHA256 `dc76d691...`）。用户在运行实例设置页实际切换语言并确认正常，原生交互缺口关闭；自动化原生点击/aria-label/localStorage 证据未补。config/Cursor settings 哈希未变；未读写真实会话、未提交。已知内容缺口（不阻塞开关功能）：en/ja/ru 部分既有条目译文为空回退中文。证据索引：`docs/features/ui-redesign/evidence/language-switch.md`（§7 修复轮、§8 构建安装记录）。
+
+- **2026-12-09**：Subagent 运行稳定性两条工作流完成“诊断→机制复现→定向修复→本地回归”，整体仍 `verified-partial`。问题一确认实际 400 来源为 xhigh 渠道；A3 单候选切 Chat 被 fallback 协议端点一致性校验阻止，配置已备份、尝试、热加载拒绝后立即回滚，运行实例未重启。转 B-lite：仅对 DeepSeek 官方 Responses 目标回放非空明文 `reasoning_text`，空串探针被 400 拒绝、非空合成文本通过；已补适配器与真实 fallback 路由集成测试，已知无法覆盖“历史只有 OpenAI encrypted reasoning”的同类 400。补充：近真实 router harness 已证实 mock 429 → 官方 DeepSeek Responses 的工具历史续轮，证据唯一位置 `evidence/issue1.md` 末节，不证明 Cursor 真实入口 429 链或生产实例。问题二 B1 诊断真实落盘、B2 三条机制复现、B3 取消前移 + ctx 感知等待 + 占位流跳过 + 实例化测试钩子已实现；`go test ./internal/backend/forwarder`、`go test -race ./internal/backend/forwarder`、`go test ./internal/backend/agent/model`、`go test ./internal/mitm`、`go vet` 由执行端与主控分别复跑通过。线上 60s/502 根因仍未闭合，所有证据均为本地 mock/隔离测试，未安装、未重启 BYOK、未读写真实会话、未提交。证据：`docs/features/subagent-runtime-stability/evidence/issue1.md`、`issue2.md`；计划与状态见 `docs/features/subagent-runtime-stability/plan.md`、`task/todo.md`。
 
 - **2026-10-21**：加固自动更新的网络鲁棒性。用户反馈另一台 macOS 点更新偶发 `更新失败 / unexpected EOF`、多点几次才成功；本机 `netproxy` 日志确认走系统代理（`http://127.0.0.1:7890`），该错误只在响应体未读满即被断开时出现，而原实现单次请求、无重试、无续传，任何一次瞬时截断都会整体失败。改为：manifest 最多 3 次指数退避重试（仅网络错误/5xx/429，语义错误不重试）；更新包最多 4 次尝试，传输中断保留残片并用 `Range` 续传、服务器忽略 Range 时回退整包重下，大小或 SHA-256 不一致则从零重下（哈希改为下载后从文件重算）；错误文案改为中文并区分截断/代理/校验/超时；错误事件新增 `phase`，前端错误弹窗按阶段提供「重试下载/重试安装/重新检查」。`go test ./internal/updater` 全部通过（新增 5 个用例），临时 `httptest` 探针真实复现截断并在第二次请求续传成功，`go build ./...` 与 `npm run build` 通过。未在报错实机跑真实更新，留待实机复核。详见 `task/todo.md` 的「自动更新偶发 unexpected EOF 的重试与续传加固」。
 

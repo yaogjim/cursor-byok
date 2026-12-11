@@ -1389,6 +1389,7 @@ const editorSource = readFileSync(path.join(frontendSrc, "components/ModelEditor
 const modelConfigSource = readFileSync(path.join(frontendSrc, "views/ModelConfig.vue"), "utf8");
 const configTransferSource = readFileSync(path.join(frontendSrc, "composables/useConfigTransfer.js"), "utf8");
 const settingsRescheduleSource = readFileSync(path.join(frontendSrc, "views/SettingsView.vue"), "utf8");
+const localeSelectSource = readFileSync(path.join(frontendSrc, "components/LocaleSelect.vue"), "utf8");
 const selectSource = readFileSync(path.join(frontendSrc, "components/ui/Select.vue"), "utf8");
 
 assert(extractSourceFunction(appStateSource, "normalizeConfig").includes("palette: normalizePalette(appearance.palette)"), "缓存配置归一化保留配色");
@@ -2323,6 +2324,18 @@ assert(
 assert(settingsSource.includes('role="group"'), "settings segmented control uses group semantics");
 assert(!settingsSource.includes('role="tablist"'), "settings must not expose incomplete tabs");
 assert(settingsSource.includes("LocaleSelect"), "language remains immediate LocaleSelect");
+assert(
+  localeSelectSource.includes('@update:model-value="setLocale"')
+    && localeSelectSource.includes("setLocale")
+    && !/disabled/.test(localeSelectSource)
+    && !localeSelectSource.includes("计划中"),
+  "LocaleSelect must be enabled and apply setLocale on change",
+);
+assert(
+  settingsSource.includes("切换后立即生效，无需重启")
+    && !settingsSource.includes("多语言界面将在后续版本提供"),
+  "Settings language row must state immediate effect without restart",
+);
 assert(appStateSource.includes('value: "system"'), "theme options include system");
 assert(appStateSource.includes("prefers-color-scheme"), "system theme resolves through matchMedia");
 assert(appStateSource.includes("effectiveAppearanceTheme"), "frontend tracks resolved theme separately from persisted enum");
@@ -2512,6 +2525,7 @@ const requiredLocaleSources = new Set([
   "数据与恢复",
   "设置分组",
   "登录时启动",
+  "切换后立即生效，无需重启",
   "跟随系统",
   "删除模型配置",
   "确定删除「{0}」吗？删除后需要保存本页才会写入配置。",

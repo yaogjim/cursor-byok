@@ -131,11 +131,19 @@ func commandKindForIntent(intent InboundIntent) (streamCommandKind, error) {
 }
 
 func (service *Service) dispatchInboundIntent(intent InboundIntent) error {
+	return service.dispatchInboundIntentWithTrace(nil, intent)
+}
+
+func (service *Service) dispatchInboundIntentWithTrace(trace *bidiRequestTrace, intent InboundIntent) error {
 	if service == nil {
 		return fmt.Errorf("forwarder service is nil")
 	}
+	trace.setStage("stream_lookup")
+	lookupStarted := time.Now()
 	stream, err := service.streamForIntent(intent)
+	trace.observe("stream_lookup", lookupStarted, err, nil)
 	if (err != nil || stream == nil) && strings.TrimSpace(intent.Kind) == "exec_result" {
+		trace.setStage("late_recovery")
 		if handled, recoveryErr := service.recoverLateSubagentResult(intent); handled || recoveryErr != nil {
 			return recoveryErr
 		}
@@ -150,11 +158,26 @@ func (service *Service) dispatchInboundIntent(intent InboundIntent) error {
 	if err != nil {
 		return err
 	}
-	err = service.postStreamCommandWait(stream, streamCommand{
+	// run 的跨 actor 取消必须在投递本 run 命令之前完成：
+	// 避免新 run 的 actor 在 handler 内同步等待其他 actor 处理取消，形成 actor→actor 循环等待。
+	// 仅 run 且非 prewarm 需要取消同会话旧请求；取消仍走 handleCancelIntent 并同步等待落盘。
+	if commandKind == streamCommandRun && !intent.Prewarm {
+		service.cancelOtherConversationActors(
+			trace.requestContext(),
+			intent.ConversationID,
+			intent.RequestID,
+			"[canceled] Superseded by newer request",
+		)
+	}
+	trace.setStage("actor_wait")
+	waitStarted := time.Now()
+	err = service.postStreamCommandWaitContext(trace.requestContext(), stream, streamCommand{
 		Kind:   commandKind,
 		Intent: intent,
 	})
+	trace.observe("actor_wait", waitStarted, err, map[string]any{"command_kind": string(commandKind)})
 	if errors.Is(err, errProviderLoopInterrupted) && commandKind == streamCommandExecResult {
+		trace.setStage("late_recovery")
 		if handled, recoveryErr := service.recoverLateSubagentResult(intent); handled || recoveryErr != nil {
 			return recoveryErr
 		}
@@ -249,8 +272,32 @@ func (service *Service) ensureStreamActor(stream *ActiveStream) (chan streamComm
 }
 
 func (service *Service) postStreamCommandWait(stream *ActiveStream, command streamCommand) error {
+	return service.postStreamCommandWaitInternal(context.Background(), stream, command, true)
+}
+
+// postStreamCommandWaitContext 与 postStreamCommandWait 语义一致，但额外监听调用方 ctx。
+// 入队前取消时不投递命令；入队成功后取消只影响调用方返回，已入队命令仍按 FIFO 执行。
+func (service *Service) postStreamCommandWaitContext(ctx context.Context, stream *ActiveStream, command streamCommand) error {
+	return service.postStreamCommandWaitInternal(ctx, stream, command, true)
+}
+
+// postStreamCommandWaitContextEnqueue 用于取消/清理命令：无论 ctx 是否已取消，
+// 都先把命令放入 mailbox，再按 ctx 有界等待结果，避免调用方取消导致 cancel 丢失。
+func (service *Service) postStreamCommandWaitContextEnqueue(ctx context.Context, stream *ActiveStream, command streamCommand) error {
+	return service.postStreamCommandWaitInternal(ctx, stream, command, false)
+}
+
+func (service *Service) postStreamCommandWaitInternal(ctx context.Context, stream *ActiveStream, command streamCommand, cancelBeforeEnqueue bool) error {
 	if stream == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cancelBeforeEnqueue {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	mailbox, done, err := service.ensureStreamActor(stream)
 	if err != nil {
@@ -261,15 +308,35 @@ func (service *Service) postStreamCommandWait(stream *ActiveStream, command stre
 		command: command,
 		result:  result,
 	}
-	select {
-	case <-done:
-		return errProviderLoopInterrupted
-	case mailbox <- envelope:
+	if cancelBeforeEnqueue {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-done:
+			return errProviderLoopInterrupted
+		case <-ctx.Done():
+			return ctx.Err()
+		case mailbox <- envelope:
+		}
+	} else {
+		select {
+		case <-done:
+			return errProviderLoopInterrupted
+		case mailbox <- envelope:
+		}
 	}
-	return waitPostedStreamCommand(done, result)
+	return waitPostedStreamCommandContext(ctx, done, result)
 }
 
 func waitPostedStreamCommand(done <-chan struct{}, result <-chan error) error {
+	return waitPostedStreamCommandContext(context.Background(), done, result)
+}
+
+func waitPostedStreamCommandContext(ctx context.Context, done <-chan struct{}, result <-chan error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case <-done:
 		select {
@@ -280,6 +347,8 @@ func waitPostedStreamCommand(done <-chan struct{}, result <-chan error) error {
 		}
 	case err := <-result:
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -300,6 +369,8 @@ func (service *Service) postStreamCommandAsync(stream *ActiveStream, command str
 	}
 }
 
+// streamActorCommandTestHook 仅由测试通过 Service 实例注入，用于在命令出队后、
+// 执行前建立确定性同步点。生产 Service 保持 nil，不改变命令处理语义；调用不计入命令耗时。
 func (service *Service) runStreamActor(stream *ActiveStream, mailbox <-chan streamCommandEnvelope, done chan struct{}) {
 	defer close(done)
 	for {
@@ -307,7 +378,12 @@ func (service *Service) runStreamActor(stream *ActiveStream, mailbox <-chan stre
 		if !ok {
 			return
 		}
+		if hook := service.actorCommandTestHook.Load(); hook != nil {
+			(*hook)(stream, envelope.command)
+		}
+		commandStarted := time.Now()
 		err := service.handleStreamCommand(stream, envelope.command)
+		service.observeActorCommandTiming(stream, envelope.command, time.Since(commandStarted), err)
 		if envelope.result != nil {
 			envelope.result <- err
 		} else if err != nil {
@@ -1799,7 +1875,7 @@ func (service *Service) scheduleOrphanCancelActor(requestID string, reason strin
 	return true
 }
 
-func (service *Service) cancelOtherConversationActors(conversationID string, keepRequestID string, reason string) {
+func (service *Service) cancelOtherConversationActors(ctx context.Context, conversationID string, keepRequestID string, reason string) {
 	if service == nil || service.broker == nil || strings.TrimSpace(conversationID) == "" {
 		return
 	}
@@ -1808,17 +1884,45 @@ func (service *Service) cancelOtherConversationActors(conversationID string, kee
 		if !ok || stream == nil {
 			continue
 		}
-		if err := service.postStreamCommandWait(stream, streamCommand{
+		// 只取消真正有在途工作的 stream；仅占位、尚未开始 run 的 stream 跳过，
+		// 由各自的 run 正常入队，避免并发的两个新 run 互发取消。
+		if !streamHasInFlightWork(stream) {
+			continue
+		}
+		// 取消命令必须先入队（调用方取消也不丢失），入队后再按请求 ctx 有界等待。
+		if err := service.postStreamCommandWaitContextEnqueue(ctx, stream, streamCommand{
 			Kind: streamCommandCancel,
 			Intent: InboundIntent{
 				Kind:         "cancel",
 				RequestID:    requestID,
 				CancelReason: reason,
 			},
-		}); err != nil && !errors.Is(err, errProviderLoopInterrupted) {
+		}); err != nil && !errors.Is(err, errProviderLoopInterrupted) &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			log.Printf("forwarder cancel superseded stream failed request_id=%s err=%v", strings.TrimSpace(requestID), err)
 		}
 	}
+}
+
+func streamHasInFlightWork(stream *ActiveStream) bool {
+	if stream == nil {
+		return false
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if isTerminalStreamStatus(stream.Status) {
+		return false
+	}
+	if stream.ProviderActive {
+		return true
+	}
+	if stream.Phase != "" && stream.Phase != TurnPhaseIdle {
+		return true
+	}
+	if stream.PendingProviderAction != providerActionNone {
+		return true
+	}
+	return len(stream.PendingExecs) > 0 || len(stream.PendingInteractions) > 0
 }
 
 func (service *Service) setTurnPhase(stream *ActiveStream, phase TurnPhase) {

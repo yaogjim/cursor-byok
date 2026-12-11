@@ -1,37 +1,46 @@
-# cursor-byok v2.1.0
+# cursor-byok v2.2.0
 
-本版本是界面大版本:按 B·Paper 方案重做外壳与四个主页面,新增"配色"维度(四套配色 × 亮/暗),并收口总览、模型、接入、设置四页的布局细节。除配色默认值与窗口默认尺寸外,不改配置语义、授权、服务启停与模型字段。
+本版本聚焦子会话与长会话运行的稳定性：给会话元数据同步加轻量快路径、补齐可观测诊断、收口 actor 取消与派发顺序、修正 DeepSeek Responses 的明文 reasoning 回放，并启用界面语言切换。不改变配置语义、授权、服务启停与既有模型字段。
 
-## 配色与外观
+## 会话存储与同步
 
-- 新增四套配色:宣纸·朱砂(`xuanshi`)、暖白·墨绿(`nuanbai`)、冷白·松针(`lengbai`)、中性·靛蓝(`zhongxing`),与外观(跟随系统 / 亮色 / 暗色)组合成 8 种呈现;默认配色改为暖白·墨绿。
-- 设置页配色选择端到端接通:选择写入 `appearance.palette`,归一化与持久化沿用外观链路,重启后恢复;原生窗口底色随配色取值,切换后窗口边缘不露白。
-- 全局样式改为两层令牌(新语义令牌 + `--color-*` 兼容映射),组件改读令牌即换色;图表五条序列改读语义令牌,亮暗与配色切换后重绘。
+- 新增 `syncConversationMetadata` 快路径：在单会话锁内按完整记录只写一次 `state`，不再先建会话再更新元数据；完整记录与非完整记录分别处理，单文件缺失、损坏、身份或版本不一致时拒绝写入，不产生半更新。
+- 旧 schema（`<v0.3.8`）会话在该路径中被明确拒绝，不自动迁移；这是已知取舍，不承诺自动修复。
+- transcript 原子写入改为返回实际写入字节数，短写按 `io.ErrShortWrite` 判失败，避免把残缺文件当成写入成功。
 
-## 四页重排
+## 诊断与观测
 
-- 外壳:顶栏、导航、页面边距与字体层级按定稿调整。
-- 总览:移除右侧栏(删除 `OverviewAside.vue`),三项 KPI 并入 Hero 中列、价值估算归右列;活跃度热力图迁移到独立组件 `ActivityHeatmap.vue`,保留加载、空态、错误与重试;分析区为总览 / 趋势 / 请求三个 Tab,只渲染当前 Tab 内容,切回时保留筛选与分页状态。
-- 模型:按来源(`codex` / `grok` / `static`)归组展示,并保留失效态。
-- 接入:保存栏与模型、设置统一为同一套样式。
-- 窗口默认尺寸改为 980×650(最小尺寸保持 980×640);小窗口下服务卡、视图切换与订阅账号区可完整浏览,接入页可滚动到底。
+- 新增 `session_store_io`（锁等待、写入耗时与真实字节数）与 `actor_command_timing`，并给派发链路补 `stream_lookup` / `actor_wait` / `late_recovery` 阶段计时。
+- `provider_fallback_attempt` 新增 5 个历史 reasoning 统计字段（消息数、明文 reasoning 条数、总字节与最大字节），只记录计数与长度，不含正文。
+- MITM 后端转发失败新增 `transport_error_kind` 固定枚举（`request_canceled` / `connection_refused` / `connection_reset` / `upstream_timeout` / `response_header_timeout` / `other`），不落原始错误文本或 URL。
 
-## 多语言
+## 取消与派发顺序
 
-- 本轮新增界面文案补齐英 / 日 / 俄译文;静态抽取目录同步更新。
+- 新 run 派发前先取消同会话其他 actor，避免在 actor handler 内同步等待其他 actor 形成循环等待；只取消确有在途工作的 stream，占位/空闲 stream 跳过，避免两个新 run 互发取消。
+- 命令等待支持调用方 `ctx`：入队前取消不投递；取消类命令必须先入队再按 `ctx` 有界等待，避免调用方取消导致 cancel 丢失。
+- 测试钩子改为 Service 实例上的原子指针，生产路径保持 nil。
 
-## 同时包含的修复
+## 模型适配
 
-- v1.95.0：压缩摘要识别网关 `length` 结束并按输出触顶重试。
-- v1.96.0：fork 导入缺失 Blob 时回退本机内容库；父会话检查点内容发布前留存，导入时预取优先、本机回退。
+- DeepSeek Responses 目标回放历史明文 `reasoning_text`，修复多轮工具历史续轮 400；去重 key 带上轮次标识（优先 tool call ID，否则消息序号），避免不同轮次相同明文被吞。
+
+## 界面
+
+- 设置页界面语言切换启用：`zh-CN` / `en-US` / `ja-JP` / `ru-RU` 四语即时切换，刷新与重启后保持；移除禁用态与「计划中」徽标，补齐属性与 `aria-label` 反应性，新增 `test:i18n-reactivity` 脚本。
+
+## 文档
+
+- 新增长会话接力设计与 Mini Spec 草案（`docs/features/long-session-continuity/`），当前 `Design Readiness=not-ready`，仅设计，不授权实施。
+- 新增子会话稳定性设计、计划与证据（`docs/features/subagent-runtime-stability/`）、语言切换证据与 `docs/lessons.md`；`docs/process.md` 与 `task/todo.md` 同步。
 
 ## 明确限制
 
-- UI 重设计各阶段交付状态为 `verified-partial`:完整桌面视觉验收(真实数据、生产保存、原生截图)未在本版本完成,浏览器与隔离 WebView 证据不作为桌面验收结论。
-- 不为 Claude 提供"本周用量"(后端只有 codex / grok 解析器);订阅→模型自动同步不在本版本范围。
-- 广告位、请求列表业务、模型编辑器字段与校验逻辑未改动。
+- 后端稳定性各切片仍为 `verified-partial`：元数据快路径未在真实运行实例承载；真实 GUI fork 正反对照因隔离闸门未执行；尾延迟改善未证明；线上 60s/502 根因未闭合；压缩后的语义保真与真实最终任务未验收。缺口台账见 `task/todo.md`。
+- 界面语言切换为 `accepted`（用户原生确认）；en/ja/ru 部分既有条目译文为空时仍回退中文，属既有翻译覆盖问题。
+- 长会话接力仅有设计文档，未实现。
 
 ## 验证边界
 
-- 验证证据见 `docs/features/ui-redesign/evidence/`(P9–P12)与 `docs/process.md`:前端门禁、根目录 Go 构建与三个受影响包测试、`git diff --check` 通过;浏览器布局矩阵与隔离 Wails 桌面(默认窗口、Tab、底栏、内部滚动)通过。
-- 本次发布前已在合并提交 `b4fd24c` 上复跑上述门禁;未在本机编译安装包,各平台安装包由远端 CI 构建并随 Release 发布。
+- 本次提交未编译、未安装、未推送、未打 tag：未传 `--build`，仅执行 `git diff --check` 与暂存区复核。
+- 各切片此前的门禁结果（`go test` / `go vet` / 前端 `test:config-projection`、`test:i18n-reactivity`、`npm run build`）记录在 `docs/process.md`、`task/todo.md` 与对应证据文件中，本次未复跑。
+- 运行实例仍为 2.1.0 构建，不含本版本的快路径与诊断改动；安装与发布由用户另行决定。

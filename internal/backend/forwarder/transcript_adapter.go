@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -412,13 +413,15 @@ func countTranscriptTurnEnded(data []byte) int {
 	return count
 }
 
-func writeCursorTranscriptAtomic(path string, data []byte) error {
+// writeCursorTranscriptAtomic 原子写入 transcript，并返回实际写入的字节数。
+// 短写（n < len(data) 且无错误）按 io.ErrShortWrite 处理，避免把残缺文件当成成功。
+func writeCursorTranscriptAtomic(path string, data []byte) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create transcript directory: %w", err)
+		return 0, fmt.Errorf("create transcript directory: %w", err)
 	}
 	file, tempPath, err := openUniqueArtifactTempFile(path)
 	if err != nil {
-		return fmt.Errorf("open transcript temp file: %w", err)
+		return 0, fmt.Errorf("open transcript temp file: %w", err)
 	}
 	renamed := false
 	defer func() {
@@ -426,16 +429,20 @@ func writeCursorTranscriptAtomic(path string, data []byte) error {
 			_ = os.Remove(tempPath)
 		}
 	}()
-	if _, err := file.Write(data); err != nil {
+	written, writeErr := file.Write(data)
+	if writeErr == nil && written != len(data) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr != nil {
 		_ = file.Close()
-		return fmt.Errorf("write transcript temp file: %w", err)
+		return int64(written), fmt.Errorf("write transcript temp file: %w", writeErr)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("close transcript temp file: %w", err)
+		return int64(written), fmt.Errorf("close transcript temp file: %w", err)
 	}
 	if err := renameArtifactTempFile(tempPath, path); err != nil {
-		return fmt.Errorf("rename transcript temp file: %w", err)
+		return int64(written), fmt.Errorf("rename transcript temp file: %w", err)
 	}
 	renamed = true
-	return syncDirectory(filepath.Dir(path))
+	return int64(written), syncDirectory(filepath.Dir(path))
 }

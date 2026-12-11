@@ -194,7 +194,7 @@ onMounted(async () => {
         <section class="settings-group">
           <h2 class="settings-group-title"><span class="type-num">01</span><span class="type-section">外观与语言</span></h2>
           <div class="settings-row">
-            <div class="settings-label"><b>界面语言</b><p>多语言界面将在后续版本提供</p></div>
+            <div class="settings-label"><b>界面语言</b><p>切换后立即生效，无需重启</p></div>
             <div class="settings-control"><LocaleSelect /></div>
           </div>
           <div class="settings-row">

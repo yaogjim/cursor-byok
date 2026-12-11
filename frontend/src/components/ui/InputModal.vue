@@ -58,7 +58,7 @@ function onEnter(event) {
               </p>
               <input
                 :value="modelValue"
-                :placeholder="placeholder"
+                :placeholder="String(placeholder)"
                 type="text"
                 class="mb-5 h-9 w-full rounded-[6px] border border-[var(--color-border-strong)] bg-[var(--color-surface)] px-3 text-sm text-[var(--color-text)] outline-none placeholder:text-[var(--color-text-muted)] focus:border-[var(--color-primary)]"
                 @input="onInput"
