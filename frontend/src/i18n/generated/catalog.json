@@ -1616,11 +1616,6 @@
       "placeholders": 0,
       "refs": [
         {
-          "file": "src/components/LocaleSelect.vue",
-          "line": 32,
-          "column": 41
-        },
-        {
           "file": "src/views/ModelConfig.vue",
           "line": 538,
           "column": 49
@@ -5945,18 +5940,6 @@
           "file": "src/components/RequestListPanel.vue",
           "line": 18,
           "column": 26
-        }
-      ]
-    },
-    "84caad6b78bef424": {
-      "source": "多语言界面将在后续版本提供",
-      "kind": "text",
-      "placeholders": 0,
-      "refs": [
-        {
-          "file": "src/views/SettingsView.vue",
-          "line": 197,
-          "column": 55
         }
       ]
     },
@@ -10700,6 +10683,18 @@
           "file": "src/components/home/OverviewMetrics.vue",
           "line": 179,
           "column": 5
+        }
+      ]
+    },
+    "f7ff85f50dd126b0": {
+      "source": "切换后立即生效，无需重启",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/views/SettingsView.vue",
+          "line": 197,
+          "column": 55
         }
       ]
     },

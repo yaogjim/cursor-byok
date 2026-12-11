@@ -174,7 +174,8 @@ export function useLocale() {
 }
 
 export function localized(id, fallback) {
-  const cacheKey = `${id}:${fallback}`;
+  // 读取当前语言以建立响应式依赖；缓存按语言隔离，保证切换后属性绑定获得新值。
+  const cacheKey = `${currentLocale.value}:${id}:${fallback}`;
   if (!localizedCache.has(cacheKey)) {
     localizedCache.set(cacheKey, new LocalizedText(id, fallback));
   }
@@ -182,6 +183,8 @@ export function localized(id, fallback) {
 }
 
 export function localizedTemplate(id, fallback, args = []) {
+  // 模板插值同样需要跟踪语言变化，否则仅属性/组件 prop 绑定不会随切换更新。
+  void currentLocale.value;
   return new LocalizedText(id, fallback, args);
 }
 

@@ -8,6 +8,7 @@
     "build:dev": "node ./scripts/run-vite-build.mjs --scan --minify false --mode development",
     "build": "node ./scripts/run-vite-build.mjs --scan --mode production",
     "test:config-projection": "node ./scripts/test-config-projection.mjs",
+    "test:i18n-reactivity": "node ./scripts/test-i18n-reactivity.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

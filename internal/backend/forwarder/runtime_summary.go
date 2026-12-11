@@ -108,20 +108,10 @@ func (service *Service) syncConversationRecord(conversationID string, conversati
 	if service == nil || service.store == nil || conversation == nil {
 		return nil
 	}
-	mode, err := parseModeAlias(conversation.Mode)
-	if err != nil {
+	if _, err := parseModeAlias(conversation.Mode); err != nil {
 		return err
 	}
-	if _, err := service.store.CreateConversation(
-		conversationID,
-		mode,
-		conversation.ParentConversationID,
-		conversation.ParentToolCallID,
-		conversation.RootConversationID,
-	); err != nil {
-		return err
-	}
-	_, err = service.store.UpdateConversationMeta(conversationID, func(item *ConversationFile) error {
+	_, err := service.store.syncConversationMetadata(conversationID, func(item *ConversationFile) error {
 		if item == nil {
 			return nil
 		}

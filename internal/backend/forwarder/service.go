@@ -11,6 +11,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -272,6 +273,22 @@ type Service struct {
 	subagentRuns             *SubagentRunStore
 	streamContinuationSource streamContinuationSettingsSource
 	testStreamContinuation   *StreamContinuationSettings
+	// actorCommandTestHook 仅由测试注入，用于在 actor 命令执行前建立同步点；
+	// 使用原子指针保证测试设置/清理与 actor 读取在 -race 下安全。
+	actorCommandTestHook atomic.Pointer[actorCommandTestHookFunc]
+}
+
+type actorCommandTestHookFunc func(*ActiveStream, streamCommand)
+
+func (service *Service) setActorCommandTestHook(hook actorCommandTestHookFunc) {
+	if service == nil {
+		return
+	}
+	if hook == nil {
+		service.actorCommandTestHook.Store(nil)
+		return
+	}
+	service.actorCommandTestHook.Store(&hook)
 }
 
 type agentModelMemory interface {
@@ -319,6 +336,9 @@ func NewServiceWithCredentials(historyRoot string, resolver modeladapter.Channel
 		interactionBridge:  interactionbridge.NewBridge(),
 		appendSeq:          newAppendSequenceTracker(),
 		subagentRuns:       NewSubagentRunStore(historyRoot),
+	}
+	if store != nil {
+		store.observe = service.observeSessionStoreIO
 	}
 	if candidate, ok := resolver.(streamContinuationSettingsSource); ok {
 		service.streamContinuationSource = candidate
@@ -389,7 +409,7 @@ func newServiceWithDependencies(store *ConversationFileStore, projector *History
 		historyRoot = store.HistoryDir()
 	}
 	debug := newDebugRecorder(historyRoot, broker, nil)
-	return &Service{
+	service := &Service{
 		store:              store,
 		contentBlobs:       NewContentBlobStore(historyRoot),
 		rules:              NewUserRuleStore(appdata.RulesRootPath()),
@@ -407,6 +427,10 @@ func newServiceWithDependencies(store *ConversationFileStore, projector *History
 		appendSeq:          newAppendSequenceTracker(),
 		subagentRuns:       NewSubagentRunStore(historyRoot),
 	}
+	if store != nil {
+		store.observe = service.observeSessionStoreIO
+	}
+	return service
 }
 
 // BidiAppend 处理 legacy Bidi 上行，把用户输入和外部结果归一化后写入 history。
@@ -420,7 +444,12 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 	}
 	appendSeqno := req.Msg.GetAppendSeqno()
 	dataHex := req.Msg.GetData()
+	trace := service.beginBidiRequestTrace(ctx, requestID, appendSeqno)
+	defer trace.finish()
+	trace.setStage("sequence_wait")
+	sequenceStarted := time.Now()
 	appendTicket, staleAppend, err := service.appendSeq.Acquire(ctx, requestID, appendSeqno)
+	trace.observe("sequence_wait", sequenceStarted, err, nil)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeCanceled, err)
 	}
@@ -430,6 +459,7 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
 	}
 	defer appendTicket.Release()
+	trace.setStage("decode")
 	payload, payloadSource, err := protocol.ReadAppendPayload(req.Msg)
 	if err != nil {
 		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, dataHex, "decode_error", map[string]any{
@@ -463,7 +493,13 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		"client_kind": strings.TrimSpace(clientKind),
 	}))
 	service.debug.LogBidiDecoded(ctx, requestID, intent.ConversationID, appendSeqno, clientKind, message, intent, nil)
-	if err := service.dispatchInboundIntent(intent); err != nil {
+	trace.setConversation(intent.ConversationID)
+	trace.setStage("dispatch")
+	if err := service.dispatchInboundIntentWithTrace(trace, intent); err != nil {
+		// 请求 ctx 在 actor 等待期间取消时立即返回；已入队命令仍由 actor 按 FIFO 执行并释放自身状态。
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, connect.NewError(connect.CodeCanceled, err)
+		}
 		if shouldAcknowledgeInterruptedInboundIntent(intent, err) {
 			service.debug.LogRuntime(ctx, requestID, intent.ConversationID, "dispatch_interrupted_ignored", map[string]any{
 				"kind":  strings.TrimSpace(intent.Kind),
@@ -793,13 +829,6 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 // handleRunIntent 处理 run/prewarm 类 intent，负责建会话、写 turn 和拉起 provider。
 func (service *Service) handleRunIntent(intent InboundIntent) error {
 	intent.UserMessage = normalizeUserMessageForStorage(intent.UserMessage)
-	if !intent.Prewarm {
-		service.cancelOtherConversationActors(
-			intent.ConversationID,
-			intent.RequestID,
-			"[canceled] Superseded by newer request",
-		)
-	}
 	conversation, effectiveMode, turnSeq, initialEntries, err := service.bootstrapRuntimeConversation(intent)
 	if err != nil {
 		return err
@@ -1105,6 +1134,7 @@ func (service *Service) handleExecResult(intent InboundIntent) error {
 	}
 	if isSubagentExecClientMessage(intent.ExecClientMessage) && isTerminalIntentStream(stream) {
 		if handled, err := service.recoverLateSubagentResult(intent); handled || err != nil {
+			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), pendingExecDisposition(handled))
 			return err
 		}
 		return nil
@@ -1123,17 +1153,22 @@ func (service *Service) handleExecResult(intent InboundIntent) error {
 	}
 	if !found {
 		if handled, err := service.recoverLateSubagentResult(intent); handled || err != nil {
+			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), pendingExecDisposition(handled))
 			return err
 		}
 		if service.observeMissingBackgroundShellExecClientMessage(stream, intent.ExecClientMessage) {
+			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), "ignored_background_shell")
 			return nil
 		}
 		if service.observeMissingShellExecClientMessage(stream, intent.ExecClientMessage) {
+			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), "ignored_shell")
 			return nil
 		}
 		if shouldIgnoreMissingExecResult(intent.ExecClientMessage, stream) {
+			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), "ignored_recently_completed")
 			return nil
 		}
+		service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), "missing")
 		return fmt.Errorf("pending exec not found")
 	}
 	service.observeBackgroundShellExecClientMessage(stream, pending, intent.ExecClientMessage)
@@ -1257,8 +1292,10 @@ func (service *Service) handleExecControl(intent InboundIntent) error {
 	pending, found := selectPendingExecByControl(intent.ExecClientControlMessage, stream)
 	if !found {
 		if shouldIgnoreMissingExecControl(intent.ExecClientControlMessage, stream) {
+			service.observePendingExecObservation(stream, "control", execClientControlKind(intent.ExecClientControlMessage), "ignored_stale_control")
 			return nil
 		}
+		service.observePendingExecObservation(stream, "control", execClientControlKind(intent.ExecClientControlMessage), "missing_control")
 		return fmt.Errorf("pending exec not found for control message")
 	}
 	pending = service.applyExecControlProgress(stream, pending, intent.ExecClientControlMessage)

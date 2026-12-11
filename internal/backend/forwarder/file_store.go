@@ -35,6 +35,10 @@ var (
 	conversationProcessLocksMu       sync.Mutex
 	conversationProcessLocks         = make(map[string]*conversationProcessLock)
 	errConversationNotFound          = errors.New("conversation not found")
+	errConversationRecordIncomplete  = errors.New("conversation record incomplete")
+	errConversationRecordCorrupt     = errors.New("conversation record corrupt")
+	errConversationRecordIdentity    = errors.New("conversation record identity mismatch")
+	errConversationRecordVersion     = errors.New("conversation record version mismatch")
 )
 
 type conversationProcessLock struct {
@@ -44,6 +48,45 @@ type conversationProcessLock struct {
 
 type ConversationFileStore struct {
 	root string
+	// observe 由 Service 注入，用于记录慢存储操作的安全元数据。
+	// 在持有会话锁/stream 锁的路径上也可能被调用，回调必须无锁且不阻塞。
+	observe func(sessionStoreIOEvent)
+}
+
+func (store *ConversationFileStore) observeStoreIO(event sessionStoreIOEvent) {
+	if store == nil || store.observe == nil {
+		return
+	}
+	store.observe(event)
+}
+
+// lockConversation 获取会话锁，并把等待时间作为独立阶段上报。
+func (store *ConversationFileStore) lockConversation(conversationID string) (func(), error) {
+	started := time.Now()
+	release, err := acquireConversationLock(store.lockPath(conversationID))
+	store.observeStoreIO(sessionStoreIOEvent{
+		ConversationID: conversationID,
+		Category:       "conversation_lock",
+		Stage:          "lock_wait",
+		Duration:       time.Since(started),
+		Err:            err,
+	})
+	return release, err
+}
+
+// writeJSONObserved 记录一次 JSON 写入的真实字节数与耗时。
+func (store *ConversationFileStore) writeJSONObserved(path string, payload any, conversationID string, category string) error {
+	started := time.Now()
+	written, err := writeJSONFileAtomicCount(path, payload)
+	store.observeStoreIO(sessionStoreIOEvent{
+		ConversationID: conversationID,
+		Category:       category,
+		Stage:          "write",
+		Duration:       time.Since(started),
+		WrittenBytes:   written,
+		Err:            err,
+	})
+	return err
 }
 
 type conversationContextFile struct {
@@ -164,7 +207,7 @@ func (store *ConversationFileStore) appendEntriesWithUpdate(conversationID strin
 			return nil, nil, fmt.Errorf("stat conversation directory: %w", statErr)
 		}
 	}
-	release, err := acquireConversationLock(store.lockPath(normalizedConversationID))
+	release, err := store.lockConversation(normalizedConversationID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -217,7 +260,7 @@ func (store *ConversationFileStore) SaveConversationWithEntries(conversationID s
 	if err := os.MkdirAll(store.conversationDir(normalizedConversationID), 0o755); err != nil {
 		return nil, fmt.Errorf("create conversation directory: %w", err)
 	}
-	release, err := acquireConversationLock(store.lockPath(normalizedConversationID))
+	release, err := store.lockConversation(normalizedConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +307,7 @@ func (store *ConversationFileStore) UpdateConversationMeta(conversationID string
 	if err := os.MkdirAll(store.conversationDir(normalizedConversationID), 0o755); err != nil {
 		return nil, fmt.Errorf("create conversation directory: %w", err)
 	}
-	release, err := acquireConversationLock(store.lockPath(normalizedConversationID))
+	release, err := store.lockConversation(normalizedConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -296,6 +339,114 @@ func (store *ConversationFileStore) UpdateConversationMeta(conversationID string
 	return cloneConversationFile(conversation), nil
 }
 
+// syncConversationMetadata 在单会话锁内按 D2 合同同步元数据：
+// 完整记录只写一次 state，不改 context/transcript；两份均缺失时沿用原初始化语义；
+// 单文件缺失、损坏、身份或版本不一致时拒绝且不写任何文件。
+func (store *ConversationFileStore) syncConversationMetadata(conversationID string, update func(*ConversationFile) error) (*ConversationFile, error) {
+	if store == nil {
+		return nil, fmt.Errorf("conversation file store is nil")
+	}
+	normalizedConversationID, err := validateConversationID(conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(store.conversationDir(normalizedConversationID), 0o755); err != nil {
+		return nil, fmt.Errorf("create conversation directory: %w", err)
+	}
+	release, err := store.lockConversation(normalizedConversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	stateBody, stateErr := os.ReadFile(store.statePath(normalizedConversationID))
+	stateMissing := errors.Is(stateErr, os.ErrNotExist)
+	if stateErr != nil && !stateMissing {
+		return nil, conversationRecordMetadataError(errConversationRecordCorrupt, "state_read")
+	}
+	contextBody, contextErr := os.ReadFile(store.contextPath(normalizedConversationID))
+	contextMissing := errors.Is(contextErr, os.ErrNotExist)
+	if contextErr != nil && !contextMissing {
+		return nil, conversationRecordMetadataError(errConversationRecordCorrupt, "context_read")
+	}
+	switch {
+	case stateMissing && contextMissing:
+		return store.initializeConversationMetadataLocked(normalizedConversationID, update)
+	case stateMissing:
+		return nil, conversationRecordMetadataError(errConversationRecordIncomplete, "state_missing")
+	case contextMissing:
+		return nil, conversationRecordMetadataError(errConversationRecordIncomplete, "context_missing")
+	}
+
+	var state ConversationFile
+	if err := json.Unmarshal(stateBody, &state); err != nil {
+		return nil, conversationRecordMetadataError(errConversationRecordCorrupt, "state_decode")
+	}
+	var context conversationContextFile
+	if err := json.Unmarshal(contextBody, &context); err != nil {
+		return nil, conversationRecordMetadataError(errConversationRecordCorrupt, "context_decode")
+	}
+	if state.SchemaVersion != conversationSchemaVersion {
+		return nil, conversationRecordMetadataError(errConversationRecordIdentity, "state_schema")
+	}
+	if context.SchemaVersion != conversationSchemaVersion {
+		return nil, conversationRecordMetadataError(errConversationRecordIdentity, "context_schema")
+	}
+	if strings.TrimSpace(state.ConversationID) != normalizedConversationID {
+		return nil, conversationRecordMetadataError(errConversationRecordIdentity, "state_identity")
+	}
+	if strings.TrimSpace(context.ConversationID) != normalizedConversationID {
+		return nil, conversationRecordMetadataError(errConversationRecordIdentity, "context_identity")
+	}
+	maxSeq := contextVersionForEntries(context.Items)
+	if state.ContextVersion != maxSeq || context.Version != maxSeq {
+		return nil, conversationRecordMetadataError(errConversationRecordVersion, "version")
+	}
+
+	conversation := state
+	conversation.Entries = append([]HistoryEntry(nil), context.Items...)
+	if update != nil {
+		if err := update(&conversation); err != nil {
+			return nil, err
+		}
+	}
+	deriveConversationLoopState(&conversation)
+	if err := store.writeConversationMetaLocked(normalizedConversationID, &conversation); err != nil {
+		return nil, err
+	}
+	return cloneConversationFile(&conversation), nil
+}
+
+// conversationRecordMetadataError 只暴露固定错误类别与阶段，避免把文件路径、
+// 原始错误字符串、文件内容或错误会话 ID 送入日志或对外错误。
+func conversationRecordMetadataError(kind error, stage string) error {
+	return fmt.Errorf("%w: stage=%s", kind, stage)
+}
+
+// initializeConversationMetadataLocked 保留两份文件均缺失时的原初始化语义；
+// 调用方已持有会话锁，初始化与选择之间不会释放锁。
+func (store *ConversationFileStore) initializeConversationMetadataLocked(conversationID string, update func(*ConversationFile) error) (*ConversationFile, error) {
+	conversation := &ConversationFile{
+		SchemaVersion:      conversationSchemaVersion,
+		ConversationID:     conversationID,
+		RootConversationID: conversationID,
+		NextTurnSeq:        1,
+		NextEntrySeq:       1,
+		Entries:            make([]HistoryEntry, 0, 16),
+		CreatedAt:          time.Now().UTC(),
+	}
+	if update != nil {
+		if err := update(conversation); err != nil {
+			return nil, err
+		}
+	}
+	deriveConversationLoopState(conversation)
+	if err := store.writeConversationLocked(conversationID, conversation); err != nil {
+		return nil, err
+	}
+	return cloneConversationFile(conversation), nil
+}
+
 // ReplaceEntries 原子替换 context.json，并同步 state.json 中的 sequence/version 状态。
 func (store *ConversationFileStore) ReplaceEntries(conversationID string, entries []HistoryEntry, update func(*ConversationFile) error) (*ConversationFile, error) {
 	if store == nil {
@@ -308,7 +459,7 @@ func (store *ConversationFileStore) ReplaceEntries(conversationID string, entrie
 	if err := os.MkdirAll(store.conversationDir(normalizedConversationID), 0o755); err != nil {
 		return nil, fmt.Errorf("create conversation directory: %w", err)
 	}
-	release, err := acquireConversationLock(store.lockPath(normalizedConversationID))
+	release, err := store.lockConversation(normalizedConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +554,7 @@ func (store *ConversationFileStore) mutateConversation(conversationID string, cr
 	if err := os.MkdirAll(store.conversationDir(normalizedConversationID), 0o755); err != nil {
 		return nil, fmt.Errorf("create conversation directory: %w", err)
 	}
-	release, err := acquireConversationLock(store.lockPath(normalizedConversationID))
+	release, err := store.lockConversation(normalizedConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +664,7 @@ func (store *ConversationFileStore) writeConversationMetaLocked(conversationID s
 	metadata.SchemaVersion = conversationSchemaVersion
 	metadata.ContextVersion = contextVersionForEntries(conversation.Entries)
 	metadata.Entries = nil
-	return writeJSONFileAtomic(store.statePath(conversationID), metadata)
+	return store.writeJSONObserved(store.statePath(conversationID), metadata, conversationID, "conversation_state")
 }
 
 func (store *ConversationFileStore) writeContextLocked(conversationID string, conversation *ConversationFile) error {
@@ -524,7 +675,7 @@ func (store *ConversationFileStore) writeContextLocked(conversationID string, co
 		UpdatedAt:      time.Now().UTC(),
 		Items:          append([]HistoryEntry(nil), conversation.Entries...),
 	}
-	return writeJSONFileAtomic(store.contextPath(conversationID), context)
+	return store.writeJSONObserved(store.contextPath(conversationID), context, conversationID, "conversation_context")
 }
 
 func (store *ConversationFileStore) syncCursorTranscriptBestEffort(conversationID string, conversation *ConversationFile) {
@@ -556,7 +707,17 @@ func (store *ConversationFileStore) syncCursorTranscript(conversationID string, 
 		return nil
 	}
 	data = preserveCursorAppendedTurnEnded(path, data)
-	return writeCursorTranscriptAtomic(path, data)
+	started := time.Now()
+	written, err := writeCursorTranscriptAtomic(path, data)
+	store.observeStoreIO(sessionStoreIOEvent{
+		ConversationID: conversationID,
+		Category:       "transcript",
+		Stage:          "write",
+		Duration:       time.Since(started),
+		WrittenBytes:   written,
+		Err:            err,
+	})
+	return err
 }
 
 func contextVersionForEntries(entries []HistoryEntry) int64 {
@@ -856,12 +1017,19 @@ func validateConversationID(conversationID string) (string, error) {
 }
 
 func writeJSONFileAtomic(path string, payload any) error {
+	_, err := writeJSONFileAtomicCount(path, payload)
+	return err
+}
+
+// writeJSONFileAtomicCount 与 writeJSONFileAtomic 行为一致，并返回实际写入的字节数，
+// 供存储诊断记录真实写入量。
+func writeJSONFileAtomicCount(path string, payload any) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
+		return 0, fmt.Errorf("create parent directory: %w", err)
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal json: %w", err)
+		return 0, fmt.Errorf("marshal json: %w", err)
 	}
 	var pretty bytes.Buffer
 	if err := json.Indent(&pretty, data, "", "  "); err == nil {
@@ -869,7 +1037,7 @@ func writeJSONFileAtomic(path string, payload any) error {
 	}
 	file, tempPath, err := openUniqueArtifactTempFile(path)
 	if err != nil {
-		return fmt.Errorf("open temp file: %w", err)
+		return 0, fmt.Errorf("open temp file: %w", err)
 	}
 	renamed := false
 	defer func() {
@@ -877,18 +1045,19 @@ func writeJSONFileAtomic(path string, payload any) error {
 			_ = os.Remove(tempPath)
 		}
 	}()
-	if _, err := file.Write(append(data, '\n')); err != nil {
+	written, err := file.Write(append(data, '\n'))
+	if err != nil {
 		file.Close()
-		return fmt.Errorf("write temp file: %w", err)
+		return int64(written), fmt.Errorf("write temp file: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
+		return int64(written), fmt.Errorf("close temp file: %w", err)
 	}
 	if err := renameArtifactTempFile(tempPath, path); err != nil {
-		return fmt.Errorf("rename temp file: %w", err)
+		return int64(written), fmt.Errorf("rename temp file: %w", err)
 	}
 	renamed = true
-	return syncDirectory(filepath.Dir(path))
+	return int64(written), syncDirectory(filepath.Dir(path))
 }
 
 func fileExists(path string) (bool, error) {

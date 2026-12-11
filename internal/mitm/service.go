@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"cursor/internal/certs"
@@ -596,8 +597,9 @@ func (s *ProxyServer) forwardToServer(incoming *http.Request, state *connectStat
 			DurationMS:          time.Since(startedAt).Milliseconds(),
 			RequestBytes:        requestBytes,
 			Fields: backendForwardFields(targetHost, incoming.Method, requestPath, actionBackendForward, state, map[string]any{
-				"method":      incoming.Method,
-				"target_host": hostOnly(targetHost),
+				"method":               incoming.Method,
+				"target_host":          hostOnly(targetHost),
+				"transport_error_kind": classifyBackendTransportError(err),
 			}),
 		})
 		return nil, fmt.Errorf("forward to backend server: %w", err)
@@ -643,6 +645,33 @@ func forwardSemanticOutcome(statusCode int) string {
 		return observability.OutcomeFailed
 	}
 	return observability.OutcomeSucceeded
+}
+
+// classifyBackendTransportError 把本地到后端的传输错误归入固定枚举，
+// 不持久化原始错误文本或 URL（可能包含查询参数）。
+func classifyBackendTransportError(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "request_canceled"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return "connection_reset"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		if strings.Contains(strings.ToLower(err.Error()), "timeout awaiting response headers") {
+			return "response_header_timeout"
+		}
+		return "upstream_timeout"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "upstream_timeout"
+	}
+	return "other"
 }
 
 func (s *ProxyServer) recordCapture(ctx context.Context, event observability.Event) {

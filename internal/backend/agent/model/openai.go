@@ -967,7 +967,7 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 	overrideBody := cloneRequestBodyOverride(req.RequestBodyOverride)
 	var body any = overrideBody
 	if len(overrideBody) == 0 {
-		instructions, input, err := normalizeOpenAIResponsesInput(req.Messages)
+		instructions, input, err := normalizeOpenAIResponsesInputForTarget(req.Messages, shouldReplayDeepSeekPlainReasoning(baseURL, req))
 		if err != nil {
 			finishedAt = time.Now().UTC()
 			recordLLMSummaryArtifact(req, buildLLMSummaryPayload(req, "openai", modelID, startedAt, time.Time{}, finishedAt, "", 0, 0, 0, 0, err))
@@ -2178,6 +2178,13 @@ func setRequestKnob(req StreamRequest, key string, value any) {
 }
 
 func normalizeOpenAIResponsesInput(messages []Message) (string, []map[string]any, error) {
+	return normalizeOpenAIResponsesInputForTarget(messages, false)
+}
+
+// normalizeOpenAIResponsesInputForTarget 序列化 Responses 输入。
+// plainReasoning=true 时，assistant 的非空明文 reasoning 以 DeepSeek reasoning_text 回放；
+// false 时保持 OpenAI encrypted reasoning 的既有行为。
+func normalizeOpenAIResponsesInputForTarget(messages []Message, plainReasoning bool) (string, []map[string]any, error) {
 	if len(messages) == 0 {
 		return "", nil, nil
 	}
@@ -2186,7 +2193,7 @@ func normalizeOpenAIResponsesInput(messages []Message) (string, []map[string]any
 	responsesCallIDs := make(map[string]string)
 	emittedCallIDs := make(map[string]struct{})
 	activeAssistantReasoningKey := ""
-	for _, message := range messages {
+	for messageIndex, message := range messages {
 		role := strings.TrimSpace(message.Role)
 		if role == "system" {
 			if text := openAIResponsesMessageText(message); strings.TrimSpace(text) != "" {
@@ -2236,10 +2243,10 @@ func normalizeOpenAIResponsesInput(messages []Message) (string, []map[string]any
 		if role != "assistant" {
 			activeAssistantReasoningKey = ""
 		}
-		if shouldIncludeOpenAIResponsesReasoningItem(message) {
-			reasoningKey := openAIResponsesReasoningReplayKey(message)
+		if shouldIncludeOpenAIResponsesReasoningItem(message, plainReasoning) {
+			reasoningKey := openAIResponsesReasoningReplayKey(message, plainReasoning, messageIndex)
 			if reasoningKey != activeAssistantReasoningKey {
-				items = append(items, openAIResponsesReasoningItem(message))
+				items = append(items, openAIResponsesReasoningItem(message, plainReasoning))
 				activeAssistantReasoningKey = reasoningKey
 			}
 		}
@@ -2287,7 +2294,20 @@ func normalizeOpenAIResponsesInput(messages []Message) (string, []map[string]any
 	return strings.Join(instructionParts, "\n\n"), items, nil
 }
 
-func openAIResponsesReasoningReplayKey(message Message) string {
+func openAIResponsesReasoningReplayKey(message Message, plainReasoning bool, messageIndex int) string {
+	if plainReasoning {
+		// 去重 key 必须带上轮次标识：不同 assistant 轮次可能产生完全相同的明文
+		// reasoning，只按文本去重会吞掉后续轮次的 reasoning item。优先使用
+		// tool call ID；没有 tool call 时退回消息在输入中的稳定序号。
+		owner := ""
+		if len(message.ToolCalls) > 0 {
+			owner = strings.TrimSpace(message.ToolCalls[0].ID)
+		}
+		if owner == "" {
+			owner = "message:" + strconv.Itoa(messageIndex)
+		}
+		return strings.Join([]string{"deepseek", message.ReasoningContent, owner}, "\x00")
+	}
 	return strings.Join([]string{
 		strings.TrimSpace(message.ReasoningSignature),
 		strings.TrimSpace(message.OpenAIResponsesReasoningID),
@@ -2296,7 +2316,19 @@ func openAIResponsesReasoningReplayKey(message Message) string {
 	}, "\x00")
 }
 
-func openAIResponsesReasoningItem(message Message) map[string]any {
+func openAIResponsesReasoningItem(message Message, plainReasoning bool) map[string]any {
+	if plainReasoning {
+		return map[string]any{
+			"type": "reasoning",
+			"content": []map[string]any{{
+				"type": "reasoning_text",
+				// provider 可能要求 reasoning_text 与原始明文逐字一致，
+				// 判空已在 shouldIncludeOpenAIResponsesReasoningItem 用 TrimSpace 完成。
+				"text": message.ReasoningContent,
+			}},
+			"summary": []any{},
+		}
+	}
 	reasoningItem := map[string]any{
 		"type":              "reasoning",
 		"encrypted_content": strings.TrimSpace(message.ReasoningSignature),
@@ -2312,11 +2344,32 @@ func openAIResponsesReasoningItem(message Message) map[string]any {
 	return reasoningItem
 }
 
-func shouldIncludeOpenAIResponsesReasoningItem(message Message) bool {
-	if strings.TrimSpace(message.Role) != "assistant" || strings.TrimSpace(message.ReasoningSignature) == "" {
+func shouldIncludeOpenAIResponsesReasoningItem(message Message, plainReasoning bool) bool {
+	if strings.TrimSpace(message.Role) != "assistant" {
+		return false
+	}
+	if plainReasoning {
+		// DeepSeek 只接受非空 reasoning_text（空串探针返回 400），
+		// 没有明文 reasoning 的工具历史保持原样，不合成空 item。
+		return strings.TrimSpace(message.ReasoningContent) != ""
+	}
+	if strings.TrimSpace(message.ReasoningSignature) == "" {
 		return false
 	}
 	return strings.TrimSpace(message.ReasoningSignatureSource) == ReasoningSignatureSourceOpenAIResponses
+}
+
+// shouldReplayDeepSeekPlainReasoning 仅对 DeepSeek 官方 Responses 目标、
+// 且 thinking 开启时启用明文 reasoning 回放，避免影响 OpenAI encrypted reasoning。
+func shouldReplayDeepSeekPlainReasoning(baseURL string, req StreamRequest) bool {
+	if strings.TrimSpace(req.ReasoningEffort) == "" {
+		return false
+	}
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), "api.deepseek.com")
 }
 
 func openAIResponsesToolMessageCallID(message Message, responsesCallIDs map[string]string) string {

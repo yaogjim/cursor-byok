@@ -51,7 +51,7 @@ function onMaskClick() {
             ref="panelRef"
             role="dialog"
             aria-modal="true"
-            :aria-label="title"
+            :aria-label="String(title)"
             tabindex="-1"
             class="relative z-10 w-full max-w-[360px] overflow-hidden rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)] shadow-[var(--shadow-popover)]"
             @click.stop
