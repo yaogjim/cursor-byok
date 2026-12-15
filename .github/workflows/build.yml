@@ -192,6 +192,15 @@ jobs:
           wails3 task release:build:linux:amd64
           wails3 task release:build:linux:installers
 
+      - name: 运行前端测试并核对扫描产物
+        run: |
+          set -euo pipefail
+          yarn --cwd frontend test
+          if [[ -n "$(git status --porcelain -- frontend/src/i18n/generated frontend/src/i18n/locales)" ]]; then
+            echo "::error::前端构建扫描结果与仓库中的多语言目录不一致，请运行 npm run build 并提交扫描结果"
+            exit 1
+          fi
+
       - name: 上传 Linux 产物
         uses: actions/upload-artifact@v4
         with:

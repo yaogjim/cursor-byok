@@ -1,34 +1,62 @@
-# cursor-byok v2.3.0
+# cursor-byok v2.4.0
 
-本版本聚焦流截断的两件事：把“HTTP 已经 200、但流在完成标记前结束”的终态文案改成不误导的说法，并为“一条模型事件都没有、但确实收到过原始字节”的截断补一次同渠道重发，用托管工具门禁挡住可能被重复执行的操作。另同步刷新 README 与界面截图。不改变配置语义、授权、服务启停与既有模型字段。
+本版本是一次全项目审查后的缺陷修复批：修正旧数据迁移的误删风险、首包重复写入、Responses 截断的终态与用量、续写指令进入历史、前端保存与趋势竞态、请求日志尾部漏读与多语言空值。不改变配置语义、授权、服务启停与既有模型字段。
 
-## 流截断与恢复
+## 旧数据迁移（`internal/appdata`）
 
-- 终态文案修正：以前 `HTTP 200 + 少量字节 + EOF` 会显示 `stream_decode (no HTTP status)`，与附加信息里的 `http_status=200` 矛盾。现在只在“错误自身没有 HTTP 状态、终态统计是数字状态、分类是 `stream_decode`”时补全为 `stream_decode (HTTP 200; response stream incomplete)`；`closeStreamWithProviderError` 与 `failStream` 两处都取终态统计，其余分类（524、401、无响应、有/无状态的其它截断）文案与原有行为不变，也不输出响应正文。
-- 零输出安全重发：`runStreamWithZeroEventRecovery` 现在允许“零模型事件 + 可恢复截断 + 最后一次 HTTP 为 2xx + 未恢复过 + HTTP 预算未耗尽 + 无 provider 托管工具/未知 output item”时，用同一 `StreamRequest` 再发一次全新请求（新 scanner、同一输入快照、最多一次、不切渠道、不启用 continuation）。没有诊断快照、无法证明字节来自 2xx 响应时保守放弃恢复，不会凭字节数或错误类别放开判定。
-- 托管工具门禁：OpenAI Chat Completions、OpenAI Responses 与 Anthropic 三条链都按**最终序列化请求体**判定工具组成，`tools` 无法解析、元素非对象、`type` 非字符串，或 `type` 非空且不是 `function`，一律视为托管工具风险；响应流里出现未识别的 output item 时只置布尔事实。两者任一为真，L1（原始字节重发）与 L2（零事件重发）都不再发起第二次请求，并记录稳定抑制原因 `hosted_tool_present`。
-- 恢复上限：一次。恢复轮次内部不再扩大 HTTP 重试，嵌套轮次也不会叠加。
+- 迁移前先按内容确认目标已写入，再删除旧位置的源文件；以前用旧实现执行时，不认识的旧文件会在迁移中消失。
+- 冲突、符号链接、超大文件与并发出现的目标不再被静默覆盖或丢弃，改为保留现场并打印单行诊断（只含路径、大小与原因，不含文件内容）。
+- 写入失败可重试，同内容重复迁移收敛为一次收尾。
 
-## 诊断与观测
+## 流式首包与重复写入（`internal/backend/forwarder`）
 
-- 终态流诊断新增 8 个字段：`recovery_trigger`（`raw_bytes_eof` / `zero_byte_eof` / `pre_event_eof`）、`pre_recovery_raw_byte_count`、`pre_recovery_last_sse_event_type`、`pre_recovery_http_status`、`pre_recovery_http_attempt`、`pre_recovery_close_cause`、`hosted_tool_present`、`hosted_item_observed`。只记录计数、枚举与布尔，不含正文、工具参数或 URL。
-- 恢复前观测采用 first-writer-wins：后续渠道或恢复不会覆盖首次恢复的事实，恢复成功后仍能还原首次触发原因与旧 attempt 状态。
-- debug recorder 白名单同步补齐上述键，并新增回归测试，避免新增诊断字段被静默丢弃。
+- 首包序号不再在重启后复用：幂等账本以服务实例内的当前代次为限，同代次、同身份、整包相同按重传处理。
+- 已入队命令取消后不再二次派发：取消路径保证单一恢复执行权，避免同一首包被写入两次。
+- 覆盖重复、`1→2→原1→3`、取消与精确落盘轮次用例。该账本不跨进程，进程重启后的重新生成场景未纳入。
 
-## 界面
+## Responses 终态与用量（`internal/gateway`、模型适配器）
 
-- 主窗口默认高度 650 → 700：980×650 时总览面板会出现竖向滚动条，新高度按 980×700 适配首屏总览，最小尺寸仍为 640。
+- 长度截断不再被报成 `completed`：由 provider 明确终态推导 `status=incomplete` 与 `incomplete_details.reason`；原因无法确定时保持未完成但不捏造原因。
+- 包装的原生 `incomplete` 不再被降级为失败或丢失用量：终态事件携带的 usage 原样保留并回传到网关。
+- `output` 恒为数组（空输出编码为 `[]`），取消与失败终态不再遗留 `in_progress` 项。
 
-## 文档
+## 续写指令与投影
 
-- `README.md` 与 `README_EN.md` 按当前功能重写：B·Paper 纸感界面、四个一级导航（总览 / 接入 / 模型 / 设置）、Cursor 与 Gateway 状态卡、带价值估算与 52 周活跃度的首页指标、订阅授权账号状态、模型配置与适配器测试、网关令牌、开机自启、多语言。
-- 20 张界面截图（`docs/images/screenshots/{zh,en}/`）按当前界面重新生成，文件名保持不变。
-- 新增 6 篇证据文档（续办现场、安全重试分析、文案修正、零输出恢复的实现/加固/复核），`docs/process.md`、`task/todo.md` 与功能 plan 同步，缺口台账扩展为 GAP-01～GAP-19。
+- 旧版本曾把续写操作指令持久化为 `prompt_context`，这些历史残留现在按结构化 `source` 从回放、归档与压缩投影中排除；不按正文文字匹配，也不牵连其他 `prompt_context`。
+- 每个续写请求只有一条尾部指令，后续普通请求恢复工具定义，稳定消息前缀不变。
+
+## 前端并发与日志扫描
+
+- 设置保存期间的输入不再被回读值覆盖：保存后按分区保留草稿，服务端生成的渠道 ID 按位置认领，避免把他人 ID 错配给插入到中间的渠道。
+- 首页趋势与活跃度请求增加代次校验：先发后到的旧报表不再覆盖后发结果，也不再静默标记为最新。
+- 「近 30 天摘要」与热力图加载链收归 `appState`，单一加载器、可重试。
+- 请求日志查询改为从分片尾部逐块倒序读取（64 KiB 块）：200,001 条追加时不再漏掉最后一条及其筛选项；超过 1 MiB 的单行按坏行跳过而不是让整次查询报错。上限仍为 200,000 条。
+
+## 多语言与界面契约
+
+- 补齐英语 6 条、日语与俄语各 287 条空值：四语各 809 键，空值与占位符不匹配为 0。未做日语、俄语母语复核。
+- 主窗口契约锁定为默认 980×700、最小 980×640，对应 UI 密度测试改为带负例的断言。
+
+## 前端测试与构建门禁
+
+- 新增统一入口 `yarn --cwd frontend test`：按名字运行 9 个脚本，任一失败返回非零并列出脚本名，后续成功不掩盖先前失败。
+- Linux 发布构建在上传资产前运行该入口，并核对 `frontend/src/i18n/generated` 与 `locales` 的扫描结果与仓库一致；发布依赖、权限与触发条件不变。
+
+## 本机构建
+
+- macOS arm64：`task build:darwin:arm64` 成功，产出 `bin/macos-arm64.dmg`（25 MB，SHA256 `1297b48ca6453f51fc3a0dc7a82badce8b7f9df151c7e8e01fd4293e2d35a9a3`）；挂载回读 `CFBundleShortVersionString` / `CFBundleVersion` 均为 2.4.0，`codesign --verify --deep --strict` 通过。
+- 前端构建随 `task build:darwin:arm64` 执行（146 modules，`STATIC_I18N_SCAN` 生效），构建前后扫描产物哈希一致。
+
+## 验证
+
+- `go test -count=1 -p 1 ./...` 38 个包 `ok`、无 `FAIL`；`go vet ./...` 退出 0。
+- 五个受影响包按 `-race -p 1` 逐包串行复跑（appdata、bridge、gateway、requestlog、forwarder）全部退出 0，`DATA RACE` 为 0。
+- 三个独立模块 `cursor-tab-server`、`tools/cursor-cli-model-pool`、`tools/log-analyzer` 退出 0。
+- 前端 `yarn --cwd frontend test` 9 个脚本全部通过；`npm run build` 退出 0；`git diff --check` 无输出。
 
 ## 明确限制
 
-- 本次切片仍为 `verified-partial`：代码与自动化测试通过（本机复跑 `go build ./...`、`go vet` 与 model/forwarder/app 三个受影响包测试），但运行实例未重建，生产与 GUI 的真实文案、`hosted_*` 字段均未验证。
-- 不能声称“托管工具绝不会第二次执行”：零字节 + 托管工具被 L1 抑制后，错误仍会以可恢复截断进入 fallback 判定，`BlocksReplayOrSwitch` 尚未纳入托管事实，可能切换到其它渠道（GAP-18）。未识别 item 只覆盖已解析项，Anthropic `custom` 伪装不阻断，Codex managed 与畸形 `image_generation_call` 无专项测试，首次请求的副作用不可撤销（GAP-19）。
-- HTTP 200 之后上游是否已计费不可证明；本版本只保证同渠道最多一次重发，不推断远端原因。
-- 客户端断开后末尾只读工具无配对结果、checkpoint 快照跳过（GAP-16），以及续办末次调用 HTTP 200 后提前 EOF（GAP-17）仍待安装后以真实样本确认；线上 60 秒/502 的根因未闭合，仍按等待复现处理。
-- macOS / Windows / Linux 安装包由 tag 触发的远端 CI 构建，本机未执行 `--build`。
+- 已安装桌面应用的真实链路未验收；Windows 与 Linux 目标平台未编译，本机只验证 macOS arm64。
+- 日俄译文未做母语复核。
+- 首包幂等账本不跨进程；迁移在最终校验与删除之间仍无法原子排除外部进程改写。
+- 未打 tag、未发布，也未推送提交。

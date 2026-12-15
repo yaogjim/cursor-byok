@@ -7,6 +7,30 @@
 
 ## 一、待完成的内容
 
+### 全项目审查缺陷修复验证（R01–R10）
+
+工作区基于 `194a446`；修复现随 v2.4.0 提交（见下方「v2.4.0 提交与 macOS 构建」）。以下结果均来自临时用户目录、公开入口的本地模拟或浏览器中的内存接口。独立评审覆盖 R01–R04；发现的取消后重复落盘、代次结算、原生截断用量和续写状态复用问题已修正并复测。
+
+| 工单与改动位置 | 修前可观察失败 | 修后证据与边界 |
+| --- | --- | --- |
+| R01 `internal/appdata` | 用旧 `migrate.go` 执行公开入口回归，未知文件消失，冲突、链接和并发目标反例失败 | `go test -count=3 ./internal/appdata` 退出 0；迁移、同内容收尾、冲突保留、失败重试、链接和未知数据保留均有字节断言。Windows 仅做交叉编译检查；最终校验与删除之间仍无法原子排除外部进程改写。 |
+| R02 `internal/backend/forwarder` 首包序号 | 相同首包重启序号；取消已入队命令的 HTTP 等待后立即重送，原实现再次派发并写入 | `go test -race -count=5 -timeout=5m -run 'BidiRunRedelivery\|AppendSequence\|SequenceDuplicate\|BidiAppendCancel\|Rewind' ./internal/backend/forwarder` 退出 0；覆盖重复、`1→2→原1→3`、取消、单一恢复执行权和精确落盘轮次。本账本不跨进程；同代次、同身份、整包相同按重传处理，未在已安装客户端验证明确重新生成场景。 |
+| R03 `internal/gateway`、模型适配器 | 长度截断被报为 `completed`，包装的原生 `incomplete` 被报为 `failed` 或丢失已解析用量 | Gateway 全包及 `go test -count=1 -run 'OpenAI\|Anthropic' ./internal/backend/agent/model` 退出 0；本地模拟上游经真实适配器和转发包装层，只发送一次 `response.incomplete`，保留部分正文与已知用量。取消、普通失败、完整工具和 Chat Completions 兼容。 |
+| R04 `internal/backend/forwarder` 续写及投影 | 普通/原生回放带旧操作提示；同一调用标识的重新编译或复用流用例失败 | `go test -race -count=2 -run 'Continuation\|PromptReplay\|PromptContext\|Prefix' ./internal/backend/forwarder` 退出 0；真实编译器验证每个续写请求恰一条尾部指令，后续普通请求恢复工具，稳定消息前缀不变。未测真实供应商缓存命中率。 |
+| R05 `frontend/src/state/appState.js` | 保存期间输入 `light` 被回读的 `dark` 覆盖 | `test-config-save-race.mjs`、`test-config-projection.mjs` 退出 0；四分区、跨分区、失败、重复点按、生成模型标识均有断言。浏览器实际编辑设置并保存，回读后保留新输入和未保存状态。 |
+| R06 `internal/requestlog` | 200,001 条正序追加时漏掉最后一条及唯一筛选项 | 全包和竞态检测通过；首页包含最后记录，筛选项包含对应供应商和模型，上限仍为 200,000，跨块、跨日、坏行及并发追加测试通过。同机该样本中位数：列表 693.7→658.0 ms，筛选项 581.5→620.1 ms，分配变化约 0.07 MB/次。超过单行大小限制的行跳过，原实现会报查询错误。 |
+| R07 `frontend/src/state/appState.js`、`frontend/src/views/Home.vue` | 先发后到的报表覆盖后发结果，且未标记过期 | `test-home-metrics-race.mjs`、`test-request-list.mjs` 退出 0；浏览器依次点击 24 小时和 30 天，迟到的 24 小时返回后仍显示 30 天，无错误提示。 |
+| R08 `frontend/src/i18n` | 英语 6 条、日语和俄语各 287 条空值 | `npm run build`、目录校验和响应式用例退出 0；四语各 809 键，空值及占位符不匹配为 0，8 个内存错误样本均被拒绝。浏览器实际切换四语，保存文案和已有草稿保持正确；未做母语复核。 |
+| R09 `internal/bridge/request_list_test.go` | 合成默认索引记录进入本应为空的测试 | `go test -count=3 -run TestListRequest ./internal/bridge` 退出 0；默认索引有数据和无数据两种条件下，注入的空索引均保持空列表和有效分页。 |
+| R10 `frontend/scripts/test-ui-density.mjs` | 旧断言期待默认高度 650 | 完整脚本退出 0；默认 `980×700`、最小 `980×640`，错误高度和只提供最小尺寸均被拒绝，原窄窗口布局断言保留。 |
+
+- 统一入口：`yarn test` 按名字运行 9 个脚本；注入失败的临时脚本返回非零且列出脚本名，后续成功不会掩盖失败。Linux 构建在发布资产上传前运行该入口和扫描目录一致性检查；发布依赖、权限、触发条件不变，未触发远端构建。
+- 本地矩阵：根模块 `go test -count=1 ./...`、`go vet ./...`、三个独立模块、前端构建和 `git diff --check` 通过。后续最终工作区按 `-race -p 1` 逐包串行复跑 `internal/appdata`、`internal/bridge`、`internal/gateway`、`internal/requestlog`、`internal/backend/forwarder`，五个包均退出 0、无 `DATA RACE`；此前并行复测桥接测试因磁盘空间不足（链接器 `errno=28`）未启动，串行复测已消除该环境阻塞。`go vet ./...`、三个独立模块与 `git diff --check` 亦通过（磁盘余量约 1.4–1.5 GiB）。最终候选仍待已安装桌面应用、其他目标平台及远端工作流验收；没有读写真用户数据、安装应用或发布。
+
+- 交付补验：在最终工作区隔离 `HOME`、`USERPROFILE`，用 `go test -count=1 -run 'Legacy|ListRequestsWithoutIndex|GatewayResponses|BidiRunRedelivery|Continuation' ./internal/appdata ./internal/bridge ./internal/gateway ./internal/backend/forwarder` 复测，四个包均退出 0。此结果不替代整组竞态检测和目标平台验收。
+
+- 最终验收矩阵（2026-12-14 独立复跑，与实现者环境分离）：基线仍为 `194a446`，工作区 32 个已跟踪文件修改 + 12 个新增文件未提交，Go 1.26.1 darwin/arm64、Node 25.6.1、Yarn 1.22.22。Go 命令在 `mktemp -d` 隔离 `HOME`/`USERPROFILE` 下执行并沿用原 `GOPATH`/`GOCACHE`/`GOMODCACHE`，前端命令使用真实 HOME。逐项结果：`go test -count=1 -p 1 ./...` 退出 0（38 个包 `ok`、无 `FAIL`）；`go vet ./...` 退出 0；`go test -race -count=1 -timeout=15m -p 1` 逐包串行：`internal/appdata` 1.938s、`internal/bridge` 1.625s、`internal/gateway` 9.948s、`internal/requestlog` 41.622s、`internal/backend/forwarder` 438.041s，五个包均退出 0、`DATA RACE` 计数 0，全程未出现 `errno=28`/`ENOSPC`；三个独立模块 `cursor-tab-server`（1 包）、`tools/cursor-cli-model-pool`（10 包/72 用例）、`tools/log-analyzer`（12 包/86 用例）退出 0，无 skip；前端 `yarn test` 退出 0 且 9 个 `test-*.mjs` 单独运行亦各自退出 0，`npm run build` 退出 0（146 modules，dist 12 MB，仅有 chunk 体积等非致命告警）；`git diff --check` 无输出。复跑全程未修改仓库文件、未提交、未安装依赖、未触发远端构建，`git status --short` 前后一致（44 条）。磁盘全程约 0.5–1.4 GiB：一次 `go vet` 误在隔离 HOME 内解析缓存路径触发重复下载（已停止并回收），修正后按原缓存路径重跑通过，属环境操作失误而非代码问题。剩余未验收项与上一条相同：已安装桌面应用、Windows/Linux 与远端工作流、日俄母语复核。
+
 ### Subagent 运行稳定性构建、安装与真实入口验证（2026-12-09）
 
 - 构建：采用既有底层 `go build` 方式生成 `bin/local-build-20261209/cursor-byok`（2.1.0，arm64，65,369,874 bytes，SHA256 `d78c8a9cb31055136b6e35ebf1bc78f3df63d30d66284324fc072862a8a87a46`），未重新安装前端依赖。构建证据索引：`docs/features/subagent-runtime-stability/plan.md` §7。该 20:37 安装已于 21:23 被语言切换安装替换；新构建基于当前工作树，包含 B3 与 reasoning 诊断，验证状态不变。
@@ -58,6 +82,15 @@
 - 用户原生验收（2026-12-09）：用户在运行实例设置页实际切换语言，确认语言切换正常；原生交互缺口关闭。自动化原生点击/aria-label/localStorage 证据未补，但浏览器四语验证与用户原生确认共同满足本次开关功能验收。
 - 状态：`accepted`——实现、接线、浏览器四语验证、构建安装、运行实例启动与用户原生确认均完成；`~/.cursor-local-assistant-v2/config.yaml` 与 Cursor `settings.json` 哈希与安装前一致；未读写真实会话、未提交。已知内容缺口（不阻塞开关功能）：en/ja/ru 部分既有条目译文为空回退中文，属既有翻译覆盖问题，未做大规模翻译。
 - 证据索引：`docs/features/ui-redesign/evidence/language-switch.md`（§7 为属性/aria-label 修复轮，§8 为构建安装记录）。
+
+### v2.4.0 提交与 macOS 构建（2026-12-14）
+
+- 版本来源：`build/config.yml` 的 `info.version` 由 2.3.0 升至 2.4.0；`build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`build/windows/nsis/wails_tools.nsh`、`build/windows/wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml` 同步为 2.4.0，`build/` 下无 2.3.0 残留。本机 `~/go/bin` 下有 wails3 v3.0.0-alpha.74，但未加入 PATH，按 v2.3.0 记录沿用同一手工同步方式改字段，回读 `go run ./scripts/release version -config ./build/config.yml` 输出 2.4.0。
+- 随本次提交的内容：R01–R10 全项目审查缺陷修复（旧数据迁移只清理内容核实后的源文件、首包幂等的代次边界、Responses `incomplete` 终态与用量、旧续写指令按 `source` 排除出投影、前端保存与趋势竞态、请求日志尾部倒序分块扫描、多语言空值补齐、统一前端测试入口与 Linux 构建扫描一致性门禁），本次提交共 52 个文件（40 个已跟踪文件修改 + 12 个新增文件，含 7 个 `build/` 版本镜像与两份记录文档）；`release-notes.md` 重写为 v2.4.0。
+- 验证：`go test -count=1 -p 1 ./...` 38 包 `ok`、无 `FAIL`；`go vet ./...` 退出 0；五个受影响包 `-race -p 1` 逐包串行复跑全部退出 0、`DATA RACE` 为 0；三个独立模块退出 0；前端 `yarn --cwd frontend test` 9 个脚本全部通过；`git diff --check` 无输出。其中 `go test` 全量与 `-race` 矩阵来自 2026-12-14 独立环境复跑记录；本次 `--build` 另外实际执行了 `go vet ./...`、`yarn --cwd frontend test`、`git diff --check` 与 macOS arm64 完整构建。
+- 构建（传 `--build`，目标 macOS）：`task build:darwin:arm64` 成功，前端 146 modules 构建 3.19s，`go build -tags production -trimpath` 以 `buildinfo.Version=2.4.0` 链接，产出 `bin/macos-arm64.dmg`（25 MB，SHA256 `1297b48ca6453f51fc3a0dc7a82badce8b7f9df151c7e8e01fd4293e2d35a9a3`）。挂载回读 `CFBundleShortVersionString`/`CFBundleVersion` 均为 2.4.0，二进制 65,636,336 bytes arm64，`codesign --verify --deep --strict` 通过。构建前后 `frontend/src/i18n/generated/catalog.json` 与三个 locale 文件哈希一致，未产生需提交的扫描差异。未安装、未重启运行实例。
+- 本次未推送、未打 tag、未发布：用户只传了 `minor --build macos`，未传 `--push` / `--release`；三平台安装包与 Release 未由远端 CI 生成。
+- 已知缺口不因本次提交改变：已安装桌面应用真实链路、Windows/Linux 目标平台、远端发布工作流与日俄母语复核均未验收；首包幂等账本不跨进程；迁移最终校验与删除之间仍无法原子排除外部进程改写。详见 `release-notes.md`「明确限制」。
 
 ### v2.3.0 发布（2026-12-10）
 
@@ -146,7 +179,7 @@
 - `release-notes.md` 当时重写为 1.94.0 内容：使用分析请求列表、桌面壳四项设置、provider 配额错误分类、basic 模式运行时错误文本，并列出明确的验收缺口。
 - 当时未编译：未传 `--build`，未重新构建本机 DMG；三平台安装包由 tag 触发的 CI 构建。
 - 已知缺口不因发布改变：桌面四项功能与请求列表仍为真机/浏览器未验收，配额分类缺少真实 quota 样本，详见上文各任务小节。
-- 该小节保留为历史记录；当前发布版本为 v2.3.0。
+- 该小节保留为历史记录；当前已发布版本仍为 v2.3.0，仓库版本已升至 v2.4.0 但尚未打 tag、未发布。
 
 ### 使用分析请求列表（2026-11-17；wired-not-verified）
 

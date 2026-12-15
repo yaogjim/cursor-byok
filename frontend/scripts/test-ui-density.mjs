@@ -377,8 +377,15 @@ const p10Css = read("style/global.css");
 const p10Runner = readFileSync(new URL("../../internal/app/runner.go", import.meta.url), "utf8");
 const p10Subscription = read("components/SubscriptionAuthPanel.vue");
 
-assert(/Width:\s+980,/.test(p10Runner) && /Height:\s+650,/.test(p10Runner), "P10 默认窗口 980×650");
-assert(/MinWidth:\s+980,/.test(p10Runner) && /MinHeight:\s+640,/.test(p10Runner), "P10 最小窗口 980×640");
+// 窗口尺寸断言抽成函数：定稿为默认 980×700、最小 980×640；
+// 负例在内存中伪造错误高度，验证断言确实锁定 700，而不是宽松匹配。
+function assertWindowSize(source) {
+  assert(/^\s*Width:\s+980,/m.test(source) && /^\s*Height:\s+700,/m.test(source), "P10 默认窗口 980×700");
+  assert(/^\s*MinWidth:\s+980,/m.test(source) && /^\s*MinHeight:\s+640,/m.test(source), "P10 最小窗口 980×640");
+}
+assertWindowSize(p10Runner);
+assert.throws(() => assertWindowSize(p10Runner.replace(/^\s*Height:\s+700,/m, "Height: 650,")), /P10 默认窗口 980×700/, "P10 高度不符时必须失败");
+assert.throws(() => assertWindowSize("MinWidth: 980,\nMinHeight: 640,"), /P10 默认窗口 980×700/, "P10 最小尺寸不能代替默认尺寸");
 
 assert(p10Home.includes('const homeView = ref("overview")'), "Home 默认总览 Tab");
 assert(p10Home.includes('role="tablist"') === false, "tablist 由共同头部组件渲染");
@@ -433,8 +440,12 @@ console.log("P10 compact tabs and groups structure tests passed");
 // P12：热力图移入总览，保持状态、可访问标记与唯一加载链。
 const heatmap = read("components/home/ActivityHeatmap.vue");
 assert(/v-if="view === 'overview'"[\s\S]*?<ActivityHeatmap[\s\S]*?<\/template>/.test(overviewMetrics), "热力图在总览分支内");
-for (const binding of ["activityDaily", "activityLoading", "activityError"]) {
-  assert(overviewMetrics.includes(binding) && home.includes(binding), `总览接线 ${binding}`);
+for (const [binding, attribute, stateField] of [
+  ["activityDaily", "activity-daily", "homeActivityDaily"],
+  ["activityLoading", "activity-loading", "homeActivityLoading"],
+  ["activityError", "activity-error", "homeActivityError"],
+]) {
+  assert(overviewMetrics.includes(binding) && home.includes(`:${attribute}="appState.${stateField}"`), `总览接线 ${binding}`);
   assert(!p10Analytics.includes(binding), `分析面板移除 ${binding}`);
 }
 assert(home.includes('@retry-activity="loadActivityDaily"'), "热力图重试回到唯一加载器");
@@ -508,11 +519,12 @@ for (const [re,label] of heatBlocks) assert(re.test(heatmap), `P12 热力图：$
 assert(/\.heat-month \{[^}]*white-space: nowrap[^}]*font-size: 10px/.test(css) && !/\.heat-month[^}]*transform:/.test(css), "P12 热力图月份标签 10px 单行不旋转");
 assert(/\.heat-month-track\s*\{[^}]*position:\s*relative/.test(css) && /class="heat-legend mt-2 flex items-center justify-end/.test(heatmap), "热力图轨道相对定位、图例右对齐到网格列");
 
-const homeLoads=(home.match(/getHomeMetricsReport\("30d"\)/g)||[]).length;
-assert(homeLoads===1 && /const recentSummary = ref\(\{\}\)/.test(home), "近 30 天摘要只有一处加载函数");
-assert(/onMounted\(\(\) => \{[\s\S]{0,400}?loadRecentSummary\(\)/.test(home), "挂载时加载近 30 天摘要");
+const homeStateSource = read("state/appState.js");
+const homeLoads = (homeStateSource.match(/getHomeMetricsReport\("30d"\)/g) || []).length;
+assert(homeLoads === 1 && /return syncHomeRecentSummary\(\)/.test(home), "近 30 天摘要只有一处加载函数");
+assert(/onMounted\(\(\) => \{[\s\S]{0,400}?syncHomeRecentSummary\(\)/.test(home), "挂载时加载近 30 天摘要");
 assert((home.match(/await loadRecentSummary\(\)/g)||[]).length>=2, "刷新与重置后同步重载摘要");
-assert(/:recent-summary="recentSummary"/.test(home) && /recentSummary: \{ type: Object/.test(overviewMetrics), "摘要经 OverviewMetrics 传入");
+assert(/:recent-summary="appState\.homeRecentSummary"/.test(home) && /recentSummary: \{ type: Object/.test(overviewMetrics), "摘要经 OverviewMetrics 传入");
 assert(overviewMetrics.includes("近 30 天") && overviewMetrics.includes("title=\"非实际账单\""), "摘要标题与账单说明");
 const recentBlock=overviewMetrics.slice(overviewMetrics.indexOf("home-hero-recent"));
 assert(/providerCallsTotal/.test(overviewMetrics) && /cacheHitRate/.test(overviewMetrics) && /recentSummaryRows\.cost/.test(recentBlock), "摘要覆盖请求/命中率/估算价值");

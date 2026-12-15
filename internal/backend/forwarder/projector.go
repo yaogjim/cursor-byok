@@ -341,7 +341,7 @@ func compactedPromptProjectionEntries(entries []HistoryEntry) []HistoryEntry {
 }
 
 func compactedNativeCheckpointEntries(entries []HistoryEntry) []HistoryEntry {
-	return projectCompactedPromptEntries(entries, false)
+	return excludeLegacyStreamContinuationPromptEntries(projectCompactedPromptEntries(entries, false))
 }
 
 func projectCompactedPromptEntries(entries []HistoryEntry, rewritePreservedToolResults bool) []HistoryEntry {
@@ -599,11 +599,12 @@ func isContinuousTailToolEntryKind(kind string) bool {
 }
 
 func replayablePromptProjectionEntries(entries []HistoryEntry) []HistoryEntry {
-	return sanitizeCanceledReplayEntries(compactedPromptProjectionEntries(entries))
+	// 旧版本持久化的续写操作指令按 source 排除；它只属于当时的单次 provider 请求。
+	return sanitizeCanceledReplayEntries(excludeLegacyStreamContinuationPromptEntries(compactedPromptProjectionEntries(entries)))
 }
 
 func checkpointProjectionEntries(entries []HistoryEntry) []HistoryEntry {
-	return sanitizeCanceledReplayEntries(entries)
+	return sanitizeCanceledReplayEntries(excludeLegacyStreamContinuationPromptEntries(entries))
 }
 
 const (
@@ -3449,6 +3450,11 @@ func nativeCoreMessagesFromCanonicalPrefix(entries []HistoryEntry, start, end in
 			continue
 		}
 		if !isOrdinaryPromptReplayEntryKind(entries[index].Kind) {
+			continue
+		}
+		// 旧续写指令不进入归档正文；它仍计入 total，与压缩源的普通条目计数保持一致。
+		if isStreamContinuationPromptContextEntry(entries[index]) {
+			excludedCount++
 			continue
 		}
 		// 固定输入只由 ROOT 承载；归档子序列仅排除这些条目，其他条目不得过滤。

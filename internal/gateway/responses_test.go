@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	runtimecore "cursor/internal/backend/agent/core"
 	modeladapter "cursor/internal/backend/agent/model"
 	"cursor/internal/backend/forwarder"
+	legacyruntime "cursor/internal/runtime"
 )
 
 func TestParseResponsesRequestMapsTypedInputAndTools(t *testing.T) {
@@ -345,4 +348,620 @@ supports_websockets = false
 
 	var decoded map[string]any
 	_ = json.Unmarshal([]byte(`{"ok":true}`), &decoded)
+}
+
+// gatewayOpaqueProviderError 隐藏底层错误文本，只暴露 Unwrap，
+// 用于证明 Gateway 通过 errors.As 而不是错误字符串识别 provider 终态。
+type gatewayOpaqueProviderError struct {
+	cause error
+}
+
+func (err gatewayOpaqueProviderError) Error() string { return "provider failure" }
+
+func (err gatewayOpaqueProviderError) Unwrap() error { return err.cause }
+
+type gatewayStaticChannelResolver struct {
+	channel *legacyruntime.ResolvedChannel
+}
+
+func (resolver gatewayStaticChannelResolver) SelectChannelForModel(context.Context, string) (*legacyruntime.ResolvedChannel, error) {
+	return resolver.channel, nil
+}
+
+func decodeGatewaySSE(t *testing.T, stream string) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	scanner := bufio.NewScanner(strings.NewReader(stream))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			t.Fatalf("decode SSE event %q: %v\nstream=%s", line, err, stream)
+		}
+		events = append(events, event)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func isGatewayTerminalEventType(eventType string) bool {
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func gatewayTerminalEvents(events []map[string]any) []map[string]any {
+	var terminals []map[string]any
+	for _, event := range events {
+		eventType, _ := event["type"].(string)
+		if isGatewayTerminalEventType(eventType) {
+			terminals = append(terminals, event)
+		}
+	}
+	return terminals
+}
+
+func gatewayEventsOfType(events []map[string]any, eventType string) []map[string]any {
+	var matches []map[string]any
+	for _, event := range events {
+		if event["type"] == eventType {
+			matches = append(matches, event)
+		}
+	}
+	return matches
+}
+
+func gatewayResponseObject(t *testing.T, terminal map[string]any) map[string]any {
+	t.Helper()
+	response, ok := terminal["response"].(map[string]any)
+	if !ok {
+		t.Fatalf("terminal %v has no response object", terminal)
+	}
+	return response
+}
+
+func assertGatewaySingleTerminal(t *testing.T, events []map[string]any, wantType string) map[string]any {
+	t.Helper()
+	terminals := gatewayTerminalEvents(events)
+	if len(terminals) != 1 {
+		t.Fatalf("terminal event count = %d, want 1: %#v", len(terminals), terminals)
+	}
+	if got := terminals[0]["type"]; got != wantType {
+		t.Fatalf("terminal event = %v, want %s", got, wantType)
+	}
+	return terminals[0]
+}
+
+func TestGatewayResponsesIncompleteOnLengthFinishReason(t *testing.T) {
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+		if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: "partial"}); err != nil {
+			return err
+		}
+		return sink(modeladapter.ModelEvent{
+			Kind:            modeladapter.ModelEventKindTurnFinished,
+			FinishReason:    "length",
+			UsagePresent:    true,
+			InputTokens:     8,
+			OutputTokens:    3,
+			CacheReadTokens: 2,
+		})
+	}}
+	response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	if body["status"] != "incomplete" {
+		t.Fatalf("response.status = %v, want incomplete", body["status"])
+	}
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected success/failure terminal in stream: %s", response.Body.String())
+	}
+	deltas := gatewayEventsOfType(events, "response.output_text.delta")
+	if len(deltas) != 1 || deltas[0]["delta"] != "partial" {
+		t.Fatalf("text deltas = %#v", deltas)
+	}
+	doneItems := gatewayEventsOfType(events, "response.output_item.done")
+	if len(doneItems) != 1 {
+		t.Fatalf("output_item.done count = %d, want 1", len(doneItems))
+	}
+	if item := doneItems[0]["item"].(map[string]any); item["type"] != "message" || item["status"] != "incomplete" {
+		t.Fatalf("partial text item = %#v, want incomplete message", item)
+	}
+	output, ok := body["output"].([]any)
+	if !ok || len(output) != 1 {
+		t.Fatalf("output = %#v, want one partial text item", body["output"])
+	}
+	item := output[0].(map[string]any)
+	if item["type"] != "message" || item["status"] != "incomplete" {
+		t.Fatalf("output[0] = %#v, want incomplete message", item)
+	}
+	content := item["content"].([]any)[0].(map[string]any)
+	if content["text"] != "partial" {
+		t.Fatalf("output[0].content.text = %v, want partial", content["text"])
+	}
+	usage, ok := body["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage missing: %#v", body["usage"])
+	}
+	if usage["input_tokens"] != float64(8) || usage["output_tokens"] != float64(3) || usage["total_tokens"] != float64(11) {
+		t.Fatalf("usage = %#v, want input=8 output=3 total=11", usage)
+	}
+	cached := usage["input_tokens_details"].(map[string]any)["cached_tokens"]
+	if cached != float64(2) {
+		t.Fatalf("cached_tokens = %v, want 2", cached)
+	}
+}
+
+func TestGatewayResponsesIncompleteFinishReasonMapping(t *testing.T) {
+	cases := []struct {
+		finishReason string
+		wantType     string
+		wantReason   string
+	}{
+		{"length", "response.incomplete", "max_output_tokens"},
+		{"max_tokens", "response.incomplete", "max_output_tokens"},
+		{"max_output_tokens", "response.incomplete", "max_output_tokens"},
+		{"content_filter", "response.incomplete", "content_filter"},
+		{"refusal", "response.completed", ""},
+		{"incomplete", "response.incomplete", ""},
+		{"stop", "response.completed", ""},
+		{"completed", "response.completed", ""},
+		{"end_turn", "response.completed", ""},
+		{"tool_calls", "response.completed", ""},
+		{"tool_use", "response.completed", ""},
+		{"", "response.completed", ""},
+	}
+	for _, test := range cases {
+		t.Run(test.finishReason, func(t *testing.T) {
+			cfg, _ := gatewayTestConfig(t, "secret-token")
+			fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+				if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: "partial"}); err != nil {
+					return err
+				}
+				return sink(modeladapter.ModelEvent{
+					Kind:            modeladapter.ModelEventKindTurnFinished,
+					FinishReason:    test.finishReason,
+					UsagePresent:    true,
+					InputTokens:     4,
+					OutputTokens:    2,
+					CacheReadTokens: 1,
+				})
+			}}
+			response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+			events := decodeGatewaySSE(t, response.Body.String())
+			terminal := assertGatewaySingleTerminal(t, events, test.wantType)
+			body := gatewayResponseObject(t, terminal)
+			details, hasDetails := body["incomplete_details"].(map[string]any)
+			if test.wantReason == "" {
+				if hasDetails {
+					t.Fatalf("incomplete_details = %#v, want absent for unknown/inapplicable reason", details)
+				}
+			} else if !hasDetails || details["reason"] != test.wantReason {
+				t.Fatalf("incomplete_details = %#v, want reason %s", body["incomplete_details"], test.wantReason)
+			}
+			if test.wantType == "response.incomplete" {
+				if body["status"] != "incomplete" {
+					t.Fatalf("status = %v, want incomplete", body["status"])
+				}
+				if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+					t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+				}
+			}
+			usage, ok := body["usage"].(map[string]any)
+			if !ok || usage["input_tokens"] != float64(4) || usage["output_tokens"] != float64(2) || usage["total_tokens"] != float64(6) {
+				t.Fatalf("usage = %#v, want input=4 output=2 total=6", body["usage"])
+			}
+		})
+	}
+}
+
+func TestGatewayResponsesIncompleteWithEmptyText(t *testing.T) {
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+		return sink(modeladapter.ModelEvent{
+			Kind:         modeladapter.ModelEventKindTurnFinished,
+			FinishReason: "max_output_tokens",
+			UsagePresent: true,
+			InputTokens:  5,
+			OutputTokens: 0,
+		})
+	}}
+	response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	output, ok := body["output"].([]any)
+	if !ok || len(output) != 0 {
+		t.Fatalf("output = %#v, want empty", body["output"])
+	}
+	if len(gatewayEventsOfType(events, "response.output_item.done")) != 0 || len(gatewayEventsOfType(events, "response.content_part.done")) != 0 {
+		t.Fatalf("unexpected text item events for empty text: %s", response.Body.String())
+	}
+	usage := body["usage"].(map[string]any)
+	if usage["total_tokens"] != float64(5) {
+		t.Fatalf("usage = %#v, want total 5", usage)
+	}
+}
+
+func TestGatewayResponsesProviderTerminalIncompleteWrapped(t *testing.T) {
+	cases := []struct {
+		name       string
+		message    string
+		wantReason string
+	}{
+		{"max output tokens", "max_output_tokens", "max_output_tokens"},
+		{"content filter", "content_filter", "content_filter"},
+		{"prose content filter", "upstream reported content_filter", "content_filter"},
+		{"unknown reason", "", ""},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, _ := gatewayTestConfig(t, "secret-token")
+			terminalErr := &modeladapter.ProviderTerminalStatusError{Provider: "openai responses", Status: "incomplete", Message: test.message}
+			fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+				if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: "partial"}); err != nil {
+					return err
+				}
+				return gatewayOpaqueProviderError{cause: fmt.Errorf("adapter terminal: %w", terminalErr)}
+			}}
+			response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			events := decodeGatewaySSE(t, response.Body.String())
+			terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+			body := gatewayResponseObject(t, terminal)
+			if body["status"] != "incomplete" {
+				t.Fatalf("status = %v, want incomplete", body["status"])
+			}
+			details, hasDetails := body["incomplete_details"].(map[string]any)
+			if test.wantReason == "" {
+				if hasDetails {
+					t.Fatalf("incomplete_details = %#v, want absent when reason unknown", details)
+				}
+			} else if !hasDetails || details["reason"] != test.wantReason {
+				t.Fatalf("incomplete_details = %#v, want reason %s", body["incomplete_details"], test.wantReason)
+			}
+			if len(gatewayEventsOfType(events, "response.failed")) != 0 || len(gatewayEventsOfType(events, "response.completed")) != 0 {
+				t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+			}
+			output := body["output"].([]any)
+			if len(output) != 1 || output[0].(map[string]any)["status"] != "incomplete" {
+				t.Fatalf("partial output = %#v, want incomplete message", output)
+			}
+			usage, ok := body["usage"].(map[string]any)
+			if !ok || usage["total_tokens"] != float64(0) {
+				t.Fatalf("usage = %#v, want present and consistent zeros", body["usage"])
+			}
+		})
+	}
+}
+
+func TestGatewayResponsesProviderTerminalIncompleteCarriesUsage(t *testing.T) {
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+		if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: "partial"}); err != nil {
+			return err
+		}
+		return gatewayOpaqueProviderError{cause: &modeladapter.ProviderTerminalStatusError{
+			Provider: "openai responses", Status: "incomplete", Message: "max_output_tokens",
+			UsagePresent: true, InputTokens: 7, OutputTokens: 4, CacheReadTokens: 2,
+		}}
+	}}
+	response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	usage, ok := body["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage missing: %#v", body["usage"])
+	}
+	if usage["input_tokens"] != float64(7) || usage["output_tokens"] != float64(4) || usage["total_tokens"] != float64(11) {
+		t.Fatalf("usage = %#v, want input=7 output=4 total=11", usage)
+	}
+	cached := usage["input_tokens_details"].(map[string]any)["cached_tokens"]
+	if cached != float64(2) {
+		t.Fatalf("cached_tokens = %v, want 2", cached)
+	}
+}
+
+func TestGatewayResponsesTerminalPrecedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		emitReason string
+		err        error
+		wantType   string
+		wantCode   string
+	}{
+		{
+			name:       "cancel after partial text",
+			emitReason: "",
+			err:        fmt.Errorf("forwarder cancel: %w", context.Canceled),
+			wantType:   "response.failed",
+			wantCode:   "cancelled",
+		},
+		{
+			name:       "failure wins over length finish reason",
+			emitReason: "length",
+			err:        errors.New("fixture provider failed after finish"),
+			wantType:   "response.failed",
+			wantCode:   "provider_error",
+		},
+		{
+			name:       "provider terminal failed stays failed",
+			emitReason: "length",
+			err:        gatewayOpaqueProviderError{cause: &modeladapter.ProviderTerminalStatusError{Provider: "openai responses", Status: "failed"}},
+			wantType:   "response.failed",
+			wantCode:   "provider_error",
+		},
+		{
+			name:       "transport truncation stays failed",
+			emitReason: "",
+			err:        fmt.Errorf("transport: %w", &modeladapter.StreamTruncatedError{Provider: "openai"}),
+			wantType:   "response.failed",
+			wantCode:   "provider_error",
+		},
+		{
+			name:       "provider terminal cancelled stays cancelled",
+			emitReason: "",
+			err:        gatewayOpaqueProviderError{cause: &modeladapter.ProviderTerminalStatusError{Provider: "openai responses", Status: "cancelled"}},
+			wantType:   "response.failed",
+			wantCode:   "cancelled",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, _ := gatewayTestConfig(t, "secret-token")
+			fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+				if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: "partial"}); err != nil {
+					return err
+				}
+				if test.emitReason != "" {
+					if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTurnFinished, FinishReason: test.emitReason}); err != nil {
+						return err
+					}
+				}
+				return test.err
+			}}
+			response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+			events := decodeGatewaySSE(t, response.Body.String())
+			terminal := assertGatewaySingleTerminal(t, events, test.wantType)
+			body := gatewayResponseObject(t, terminal)
+			errBody, ok := body["error"].(map[string]any)
+			if !ok || errBody["code"] != test.wantCode {
+				t.Fatalf("response.error = %#v, want code %s", body["error"], test.wantCode)
+			}
+			if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.incomplete")) != 0 {
+				t.Fatalf("unexpected success/incomplete terminal: %s", response.Body.String())
+			}
+		})
+	}
+}
+
+func TestGatewayResponsesIncompleteKeepsCompletedToolItems(t *testing.T) {
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+		events := []modeladapter.ModelEvent{
+			{Kind: modeladapter.ModelEventKindTextDelta, Text: "before"},
+			{Kind: modeladapter.ModelEventKindToolLikeCompleted, ToolInvocation: &runtimecore.ToolInvocation{
+				CallID: "internal", ProviderCallID: "call_complete", ProviderItemID: "fc_complete",
+				ToolName: "read_file", ArgsJSON: []byte(`{"path":"a"}`), ProviderStatus: "completed",
+			}},
+			{Kind: modeladapter.ModelEventKindPartialToolCall, ArgsTextDelta: `{"path":`},
+			{Kind: modeladapter.ModelEventKindTurnFinished, FinishReason: "max_tokens", UsagePresent: true, InputTokens: 6, OutputTokens: 2},
+		}
+		for _, event := range events {
+			if err := sink(event); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello","tools":[{"type":"function","name":"read_file"}]}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	output := body["output"].([]any)
+	if len(output) != 2 {
+		t.Fatalf("output count = %d, want 2 (partial message + completed tool): %#v", len(output), output)
+	}
+	message := output[0].(map[string]any)
+	if message["type"] != "message" || message["status"] != "incomplete" {
+		t.Fatalf("output[0] = %#v, want incomplete message", message)
+	}
+	if text := message["content"].([]any)[0].(map[string]any)["text"]; text != "before" {
+		t.Fatalf("partial text = %v, want before", text)
+	}
+	tool := output[1].(map[string]any)
+	if tool["type"] != "function_call" || tool["status"] != "completed" || tool["call_id"] != "call_complete" {
+		t.Fatalf("output[1] = %#v, want unchanged completed function_call", tool)
+	}
+	if tool["arguments"] != `{"path":"a"}` {
+		t.Fatalf("tool arguments = %v, want original complete args", tool["arguments"])
+	}
+	for _, item := range output {
+		entry := item.(map[string]any)
+		if entry["type"] == "function_call" && entry["call_id"] != "call_complete" {
+			t.Fatalf("partial tool args were promoted to a callable item: %#v", entry)
+		}
+	}
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteThroughWrapping(t *testing.T) {
+	var sawRequest atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		sawRequest.Store(true)
+		if request.URL.Path != "/v1/responses" {
+			t.Errorf("upstream path = %s, want /v1/responses", request.URL.Path)
+		}
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-real\",\"model\":\"provider-model\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":4}}}\n\n")
+		_, _ = fmt.Fprint(writer, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	providerGateway := forwarder.NewProviderGateway(gatewayStaticChannelResolver{channel: &legacyruntime.ResolvedChannel{
+		ID:             "real-openai",
+		Provider:       "openai",
+		BaseURL:        upstream.URL,
+		APIKey:         "test-key",
+		Model:          "provider-model",
+		OpenAIEndpoint: "/v1/responses",
+	}})
+	response := doGatewayRequest(t, New(providerGateway, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	if !sawRequest.Load() {
+		t.Fatalf("local mock upstream was not called; body=%s", response.Body.String())
+	}
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	if body["status"] != "incomplete" {
+		t.Fatalf("status = %v, want incomplete", body["status"])
+	}
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.failed")) != 0 || len(gatewayEventsOfType(events, "response.completed")) != 0 {
+		t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+	}
+	deltas := gatewayEventsOfType(events, "response.output_text.delta")
+	if len(deltas) != 1 || deltas[0]["delta"] != "partial" {
+		t.Fatalf("text deltas = %#v, want partial", deltas)
+	}
+	output := body["output"].([]any)
+	if len(output) != 1 || output[0].(map[string]any)["status"] != "incomplete" {
+		t.Fatalf("partial output = %#v, want incomplete message", output)
+	}
+	usage, ok := body["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage missing: %#v", body["usage"])
+	}
+	if usage["input_tokens"] != float64(7) || usage["output_tokens"] != float64(4) || usage["total_tokens"] != float64(11) {
+		t.Fatalf("usage = %#v, want input=7 output=4 total=11", usage)
+	}
+	cached := usage["input_tokens_details"].(map[string]any)["cached_tokens"]
+	if cached != float64(2) {
+		t.Fatalf("cached_tokens = %v, want 2", cached)
+	}
+}
+
+func TestGatewayResponsesRealAnthropicAdapterMaxTokensThroughWrapping(t *testing.T) {
+	var sawRequest atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		sawRequest.Store(true)
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(writer, "event: content_block_delta\n")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n")
+		_, _ = fmt.Fprint(writer, "event: message_delta\n")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4}}\n\n")
+		_, _ = fmt.Fprint(writer, "event: message_stop\n")
+		_, _ = fmt.Fprint(writer, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	providerGateway := forwarder.NewProviderGateway(gatewayStaticChannelResolver{channel: &legacyruntime.ResolvedChannel{
+		ID:        "real-anthropic",
+		Provider:  "anthropic",
+		BaseURL:   upstream.URL,
+		APIKey:    "test-key",
+		Model:     "provider-model",
+		MaxTokens: 128,
+	}})
+	response := doGatewayRequest(t, New(providerGateway, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	if !sawRequest.Load() {
+		t.Fatalf("local mock upstream was not called; body=%s", response.Body.String())
+	}
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+	}
+	deltas := gatewayEventsOfType(events, "response.output_text.delta")
+	if len(deltas) != 1 || deltas[0]["delta"] != "partial" {
+		t.Fatalf("text deltas = %#v, want partial", deltas)
+	}
+	output := body["output"].([]any)
+	if len(output) != 1 || output[0].(map[string]any)["status"] != "incomplete" {
+		t.Fatalf("partial output = %#v, want incomplete message", output)
+	}
+	usage, ok := body["usage"].(map[string]any)
+	if !ok || usage["output_tokens"] != float64(4) || usage["total_tokens"] != float64(4) {
+		t.Fatalf("usage = %#v, want output=4 total=4", body["usage"])
+	}
+}
+
+func TestGatewayResponsesFailureFinalizesPartialTextItem(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "failure", err: errors.New("fixture provider failed")},
+		{name: "cancel", err: fmt.Errorf("wrapped cancel: %w", context.Canceled)},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, _ := gatewayTestConfig(t, "secret-token")
+			fake := &fakeStreamer{start: func(_ context.Context, _ forwarder.ProviderRequest, sink func(modeladapter.ModelEvent) error) error {
+				if err := sink(modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: "partial"}); err != nil {
+					return err
+				}
+				return test.err
+			}}
+			response := doGatewayRequest(t, New(fake, staticConfig{cfg: cfg}).Handler(), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+			events := decodeGatewaySSE(t, response.Body.String())
+			terminal := assertGatewaySingleTerminal(t, events, "response.failed")
+			body := gatewayResponseObject(t, terminal)
+			output, ok := body["output"].([]any)
+			if !ok || len(output) != 1 {
+				t.Fatalf("failed output = %#v, want one finalized partial item", body["output"])
+			}
+			item, ok := output[0].(map[string]any)
+			if !ok || item["status"] == "in_progress" {
+				t.Fatalf("failed output item left in_progress: %#v", output[0])
+			}
+			if item["status"] != "incomplete" {
+				t.Fatalf("failed output item status = %v, want incomplete", item["status"])
+			}
+			content, ok := item["content"].([]any)
+			if !ok || len(content) != 1 || content[0].(map[string]any)["text"] != "partial" {
+				t.Fatalf("failed output item content = %#v, want partial text", item["content"])
+			}
+		})
+	}
 }

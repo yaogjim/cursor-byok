@@ -994,27 +994,84 @@ export function discardConfigSectionDraft(scope) {
   applyConfigSectionSnapshot(scope, saved);
 }
 
-function applyConfigToState(config, { modelAdaptersOnly = false, savedScope = "" } = {}) {
+function mergeServerModelAdapterIDs(preservedSnapshot, serverAdapters) {
+  let draft;
+  try {
+    draft = JSON.parse(preservedSnapshot);
+  } catch (_error) {
+    return preservedSnapshot;
+  }
+  if (!Array.isArray(draft)) {
+    return preservedSnapshot;
+  }
+  // 保存期间用户可能新增/改动了渠道；服务端生成的渠道 ID 是权威字段。
+  // 先让草稿里已有的 ID 认领服务端位置，再按位置补齐仍为空的新渠道，
+  // 避免把别人的 ID 错配给插入到中间的草稿项。
+  const server = asArray(serverAdapters);
+  const merged = draft.map((item) => (item && typeof item === "object" ? { ...item } : {}));
+  const claimed = new Set();
+  for (const item of merged) {
+    const id = asString(item.id);
+    if (!id) {
+      continue;
+    }
+    const index = server.findIndex((entry) => asString(entry?.id) === id);
+    if (index >= 0) {
+      claimed.add(index);
+    }
+  }
+  for (const [index, item] of merged.entries()) {
+    if (asString(item.id) || index >= server.length || claimed.has(index)) {
+      continue;
+    }
+    const id = asString(server[index]?.id);
+    if (!id) {
+      continue;
+    }
+    item.id = id;
+    claimed.add(index);
+  }
+  return JSON.stringify(merged);
+}
+
+function applyConfigToState(config, { modelAdaptersOnly = false, savedScope = "", preserveSavedScopeDraft = false } = {}) {
   const normalized = normalizeConfig(config);
   rememberSavedOutboundProxy(normalized.outboundProxy);
   if (modelAdaptersOnly) {
-    const preserveModelsDraft = savedScope !== "all" && savedScope !== "models" && isConfigSectionDirty("models");
-    const preservedModels = preserveModelsDraft ? snapshotConfigSection("models") : "";
+    const modelsSaved = savedScope === "all" || savedScope === "models";
+    const preserveModelsDraft = (!modelsSaved && isConfigSectionDirty("models"))
+      || (modelsSaved && preserveSavedScopeDraft);
+    let preservedModels = preserveModelsDraft ? snapshotConfigSection("models") : "";
     appState.modelAdapters = normalized.modelAdapters;
+    const serverModelsSnapshot = snapshotConfigSection("models");
     if (preservedModels) {
+      if (modelsSaved) {
+        preservedModels = mergeServerModelAdapterIDs(preservedModels, normalized.modelAdapters);
+      }
+      savedConfigSectionSnapshots.models = serverModelsSnapshot;
       applyConfigSectionSnapshot("models", preservedModels);
     } else {
-      captureConfigSectionSnapshot("models");
+      savedConfigSectionSnapshots.models = serverModelsSnapshot;
     }
     return normalized;
   }
   const preserved = {};
-  if (savedScope !== "all") {
-    for (const scope of CONFIG_SECTION_SCOPES) {
-      if (scope !== savedScope && isConfigSectionDirty(scope)) {
+  for (const scope of CONFIG_SECTION_SCOPES) {
+    if (scope === savedScope) {
+      if (preserveSavedScopeDraft) {
         preserved[scope] = snapshotConfigSection(scope);
       }
+      continue;
     }
+    if (savedScope === "all") {
+      continue;
+    }
+    if (isConfigSectionDirty(scope)) {
+      preserved[scope] = snapshotConfigSection(scope);
+    }
+  }
+  if (preserved.models && savedScope === "models") {
+    preserved.models = mergeServerModelAdapterIDs(preserved.models, normalized.modelAdapters);
   }
   appState.modelAdapters = normalized.modelAdapters;
   appState.observabilityMode = normalized.observability.mode;
@@ -1038,8 +1095,17 @@ function applyConfigToState(config, { modelAdaptersOnly = false, savedScope = ""
   appState.gatewayTokenConfigured = normalized.gateway.tokenConfigured;
   appState.gatewayPublicModels = normalized.gateway.publicModels.map((item) => ({ ...item }));
   appState.outboundProxy = normalizeOutboundProxy(normalized.outboundProxy);
+  // 先按回读值记录各分区基线，再恢复仍在编辑中的草稿；
+  // 这样草稿与服务端已保存值的差异会继续体现为脏态。
+  const serverSnapshots = {};
   for (const scope of CONFIG_SECTION_SCOPES) {
     if (preserved[scope]) {
+      serverSnapshots[scope] = snapshotConfigSection(scope);
+    }
+  }
+  for (const scope of CONFIG_SECTION_SCOPES) {
+    if (preserved[scope]) {
+      savedConfigSectionSnapshots[scope] = serverSnapshots[scope];
       applyConfigSectionSnapshot(scope, preserved[scope]);
       continue;
     }
@@ -1071,6 +1137,9 @@ async function persistConfigPayload(config, { modelAdaptersOnly = false, savedSc
     ...normalized,
     modelAdapters: prepared.payloadAdapters,
   });
+  // 保存期间用户仍可能继续编辑；先记录本次实际提交的分区草稿，回读后再判断是否被改过。
+  const appliedScope = modelAdaptersOnly ? "models" : savedScope;
+  const draftBeforeSave = appliedScope === "all" ? "" : snapshotConfigSection(appliedScope);
 
   appState.configSaving = true;
   try {
@@ -1080,9 +1149,12 @@ async function persistConfigPayload(config, { modelAdaptersOnly = false, savedSc
       await saveUserConfig(payload);
     }
     const persisted = await loadPersistedUserConfig();
+    const preserveSavedScopeDraft = appliedScope !== "all"
+      && snapshotConfigSection(appliedScope) !== draftBeforeSave;
     applyConfigToState(persisted, {
       modelAdaptersOnly,
-      savedScope: modelAdaptersOnly ? "models" : savedScope,
+      savedScope: appliedScope,
+      preserveSavedScopeDraft,
     });
     return {
       ok: true,
@@ -1145,11 +1217,13 @@ async function persistScopedConfig(scope) {
   if (!runner) {
     return { ok: false, error: "未知配置范围" };
   }
+  const draftBeforeSave = snapshotConfigSection(scope);
   appState.configSaving = true;
   try {
     await runner(payload);
     const persisted = await loadPersistedUserConfig();
-    applyConfigToState(persisted, { savedScope: scope });
+    const preserveSavedScopeDraft = snapshotConfigSection(scope) !== draftBeforeSave;
+    applyConfigToState(persisted, { savedScope: scope, preserveSavedScopeDraft });
     return { ok: true, error: "" };
   } catch (error) {
     return { ok: false, error: toUserError(error) };
@@ -1466,6 +1540,11 @@ export const appState = reactive({
   homeMetricsReport: createEmptyHomeMetricsReport(DEFAULT_HOME_METRICS_RANGE),
   homeMetricsReportLoading: false,
   homeMetricsReportError: "",
+  homeActivityDaily: [],
+  homeActivityLoading: false,
+  homeActivityError: "",
+  homeRecentSummary: {},
+  homeRecentSummaryLoading: false,
   requestListRange: "today",
   requestListProvider: "",
   requestListModel: "",
@@ -2295,48 +2374,148 @@ export async function syncServiceState() {
   return state;
 }
 
+// 首页统计的多条查询各自持有序号：切换范围、刷新、重置会并发发起请求，
+// 任何过期响应（成功/失败/finally）都不得写入共享状态或产生提示。
+let homeMetricsSummarySeq = 0;
+let homeMetricsReportSeq = 0;
+let homeActivitySeq = 0;
+let homeRecentSummarySeq = 0;
+
 export async function syncHomeMetrics() {
+  homeMetricsSummarySeq += 1;
+  const seq = homeMetricsSummarySeq;
   const startedAt = Date.now();
   appState.homeMetricsLoading = true;
   try {
     const summary = await getHomeMetricsSummary();
+    if (seq !== homeMetricsSummarySeq) {
+      return {
+        ok: true,
+        error: "",
+        stale: true,
+      };
+    }
     applyHomeMetrics(summary);
     return {
       ok: true,
       error: "",
     };
   } catch (error) {
+    if (seq !== homeMetricsSummarySeq) {
+      return {
+        ok: false,
+        error: "",
+        stale: true,
+      };
+    }
     appState.homeMetricsError = toUserError(error);
     return {
       ok: false,
       error: appState.homeMetricsError,
     };
   } finally {
-    const elapsed = Date.now() - startedAt;
-    if (elapsed < HOME_METRICS_MIN_LOADING_MS) {
-      await delay(HOME_METRICS_MIN_LOADING_MS - elapsed);
+    if (seq === homeMetricsSummarySeq) {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < HOME_METRICS_MIN_LOADING_MS) {
+        await delay(HOME_METRICS_MIN_LOADING_MS - elapsed);
+      }
+      // 等待最小 loading 期间可能有新请求启动；新请求拥有 loading 关闭权。
+      if (seq === homeMetricsSummarySeq) {
+        appState.homeMetricsLoading = false;
+      }
     }
-    appState.homeMetricsLoading = false;
   }
 }
 
 export async function syncHomeMetricsReport(range = appState.homeMetricsRange) {
+  homeMetricsReportSeq += 1;
+  const seq = homeMetricsReportSeq;
   appState.homeMetricsReportLoading = true;
   appState.homeMetricsReportError = "";
   try {
     const report = normalizeHomeMetricsReport(await getHomeMetricsReport(range));
+    if (seq !== homeMetricsReportSeq) {
+      return {
+        ok: true,
+        error: "",
+        stale: true,
+        report: appState.homeMetricsReport,
+      };
+    }
     appState.homeMetricsRange = report.range;
     appState.homeMetricsReport = report;
     applyHomeMetrics(report.summary);
     return { ok: true, error: "", report };
   } catch (error) {
+    if (seq !== homeMetricsReportSeq) {
+      return {
+        ok: false,
+        error: "",
+        stale: true,
+        report: appState.homeMetricsReport,
+      };
+    }
     appState.homeMetricsReportError = toUserError(error);
     appState.homeMetricsReport = createEmptyHomeMetricsReport(
       asString(range) || appState.homeMetricsRange || "all",
     );
     return { ok: false, error: appState.homeMetricsReportError, report: appState.homeMetricsReport };
   } finally {
-    appState.homeMetricsReportLoading = false;
+    if (seq === homeMetricsReportSeq) {
+      appState.homeMetricsReportLoading = false;
+    }
+  }
+}
+
+// 首页活动网格（全部时间）独立于主报表与近期摘要，避免任何一条查询取消其它查询。
+export async function syncHomeActivity() {
+  homeActivitySeq += 1;
+  const seq = homeActivitySeq;
+  appState.homeActivityLoading = true;
+  appState.homeActivityError = "";
+  try {
+    const report = normalizeHomeMetricsReport(await getHomeMetricsReport("all"));
+    if (seq !== homeActivitySeq) {
+      return { ok: true, error: "", stale: true };
+    }
+    appState.homeActivityDaily = report.daily;
+    return { ok: true, error: "", daily: report.daily };
+  } catch (error) {
+    if (seq !== homeActivitySeq) {
+      return { ok: false, error: "", stale: true };
+    }
+    appState.homeActivityDaily = [];
+    appState.homeActivityError = toUserError(error);
+    return { ok: false, error: appState.homeActivityError };
+  } finally {
+    if (seq === homeActivitySeq) {
+      appState.homeActivityLoading = false;
+    }
+  }
+}
+
+// 首页近 30 天摘要（右栏成本）使用独立序号与状态。
+export async function syncHomeRecentSummary() {
+  homeRecentSummarySeq += 1;
+  const seq = homeRecentSummarySeq;
+  appState.homeRecentSummaryLoading = true;
+  try {
+    const report = normalizeHomeMetricsReport(await getHomeMetricsReport("30d"));
+    if (seq !== homeRecentSummarySeq) {
+      return { ok: true, error: "", stale: true };
+    }
+    appState.homeRecentSummary = normalizeHomeMetrics(report.summary);
+    return { ok: true, error: "", summary: appState.homeRecentSummary };
+  } catch (error) {
+    if (seq !== homeRecentSummarySeq) {
+      return { ok: false, error: "", stale: true };
+    }
+    appState.homeRecentSummary = {};
+    return { ok: false, error: toUserError(error) };
+  } finally {
+    if (seq === homeRecentSummarySeq) {
+      appState.homeRecentSummaryLoading = false;
+    }
   }
 }
 
@@ -2467,8 +2646,17 @@ export async function resetHomeMetrics() {
   appState.homeMetricsResetting = true;
   try {
     await resetHomeMetricsSummary();
-    await syncHomeMetrics();
-    return await syncHomeMetricsReport();
+    const summary = await syncHomeMetrics();
+    const report = await syncHomeMetricsReport();
+    if (summary.stale || report.stale) {
+      return {
+        ok: true,
+        error: "",
+        stale: true,
+        report: appState.homeMetricsReport,
+      };
+    }
+    return report;
   } catch (error) {
     appState.homeMetricsError = toUserError(error);
     return {

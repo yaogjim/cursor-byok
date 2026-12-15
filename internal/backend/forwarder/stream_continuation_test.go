@@ -17,21 +17,9 @@ import (
 type continuationTestCompiler struct{}
 
 func (continuationTestCompiler) Compile(conversation *ConversationFile, mode agentv1.AgentMode, latestUserText string, _ string) (CompiledConversation, error) {
+	// 测试替身只做最小编译，不回放持久历史里的 prompt_context。
+	// 续写操作指令必须由被测代码在 Compile 之后真实注入，才能验证“每个请求恰好一次”。
 	messages := []modeladapter.Message{{Role: "user", Content: firstNonEmpty(latestUserText, "continue")}}
-	if conversation != nil {
-		for _, entry := range conversation.Entries {
-			if strings.TrimSpace(entry.Kind) != "prompt_context" {
-				continue
-			}
-			var payload promptContextEntryPayload
-			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				continue
-			}
-			if strings.TrimSpace(payload.Source) == promptContextSourceStreamContinuation {
-				messages = append(messages, modeladapter.Message{Role: firstNonEmpty(payload.Role, "user"), Content: payload.Content})
-			}
-		}
-	}
 	return CompiledConversation{
 		Mode:     mode,
 		Messages: messages,

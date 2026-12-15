@@ -214,12 +214,14 @@ type ActiveStream struct {
 	ContinuationNewVisibleBytes    int
 	ContinuationDeadline           time.Time
 	ContinuationAbortReason        string
-	PendingCompaction              *PendingCompaction
-	OverflowRecoveryAttempted      bool
-	PendingCheckpointBlobWrites    map[uint32]string
-	ConfirmedCheckpointBlobs       map[string]struct{}
-	NextCheckpointBlobRequestID    uint32
-	PendingCheckpoint              *pendingCheckpointPublish
+	// ContinuationPrompt 记录一次性续写操作指令绑定的轮次、编号与 provider pass；终态时清空。
+	ContinuationPrompt          streamContinuationPromptBinding
+	PendingCompaction           *PendingCompaction
+	OverflowRecoveryAttempted   bool
+	PendingCheckpointBlobWrites map[uint32]string
+	ConfirmedCheckpointBlobs    map[string]struct{}
+	NextCheckpointBlobRequestID uint32
+	PendingCheckpoint           *pendingCheckpointPublish
 
 	Backlog                     []StreamEvent
 	Subscribers                 map[string]*StreamSubscriber
@@ -644,6 +646,17 @@ type InboundIntent struct {
 	CancelReason             string
 	IgnoredReason            string
 	Prewarm                  bool
+	// onPersisted 在本条 run 的用户消息与 turn entries 成功落盘后触发，参数是真实落盘的 turn 序号。
+	// 它把“已提交”事实交给 BidiAppend 的序号幂等账本：落盘后即使后续步骤失败，
+	// 客户端重传同一载荷也只能被识别为重复或按准确 turn 恢复，不会把同一个用户回合写第二遍。
+	onPersisted func(turnSeq int64)
+}
+
+// markPersisted 通知序号账本本条 intent 已经越过落盘点，并带回真实 turn 序号；未注入回调时为空操作。
+func (intent InboundIntent) markPersisted(turnSeq int64) {
+	if intent.onPersisted != nil {
+		intent.onPersisted(turnSeq)
+	}
 }
 
 // normalizeMode 对外部传入的 mode 做最小归一化，但不再静默降级。

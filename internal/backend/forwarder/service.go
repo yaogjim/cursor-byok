@@ -276,9 +276,15 @@ type Service struct {
 	// actorCommandTestHook 仅由测试注入，用于在 actor 命令执行前建立同步点；
 	// 使用原子指针保证测试设置/清理与 actor 读取在 -race 下安全。
 	actorCommandTestHook atomic.Pointer[actorCommandTestHookFunc]
+	// runPersistedTestHook 仅由测试注入，用于在 run 越过落盘点之后制造确定性失败，
+	// 覆盖“落盘后失败”的记账与安全恢复；生产路径恒为 nil，不影响行为。
+	runPersistedTestHook atomic.Pointer[runPersistedTestHookFunc]
 }
 
 type actorCommandTestHookFunc func(*ActiveStream, streamCommand)
+
+// runPersistedTestHookFunc 在用户回合落盘之后、启动 run 之前被调用；返回错误即模拟落盘后失败。
+type runPersistedTestHookFunc func() error
 
 func (service *Service) setActorCommandTestHook(hook actorCommandTestHookFunc) {
 	if service == nil {
@@ -289,6 +295,29 @@ func (service *Service) setActorCommandTestHook(hook actorCommandTestHookFunc) {
 		return
 	}
 	service.actorCommandTestHook.Store(&hook)
+}
+
+func (service *Service) setRunPersistedTestHook(hook runPersistedTestHookFunc) {
+	if service == nil {
+		return
+	}
+	if hook == nil {
+		service.runPersistedTestHook.Store(nil)
+		return
+	}
+	service.runPersistedTestHook.Store(&hook)
+}
+
+// applyRunPersistedTestHook 只在测试注入时产生错误；生产路径为空操作。
+func (service *Service) applyRunPersistedTestHook() error {
+	if service == nil {
+		return nil
+	}
+	hook := service.runPersistedTestHook.Load()
+	if hook == nil {
+		return nil
+	}
+	return (*hook)()
 }
 
 type agentModelMemory interface {
@@ -446,25 +475,16 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 	dataHex := req.Msg.GetData()
 	trace := service.beginBidiRequestTrace(ctx, requestID, appendSeqno)
 	defer trace.finish()
-	trace.setStage("sequence_wait")
-	sequenceStarted := time.Now()
-	appendTicket, staleAppend, err := service.appendSeq.Acquire(ctx, requestID, appendSeqno)
-	trace.observe("sequence_wait", sequenceStarted, err, nil)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeCanceled, err)
-	}
-	if staleAppend {
-		log.Printf("forwarder ignored stale bidi append request_id=%s append_seqno=%d", requestID, appendSeqno)
-		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, dataHex, "stale", nil)
-		return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
-	}
-	defer appendTicket.Release()
+
+	// 先完整解码：序号幂等判定必须基于解码后的确定身份（会话、稳定 message ID、确定性摘要），
+	// 且必须在 OpenStream、取消其他请求和落盘之前完成。
 	trace.setStage("decode")
 	payload, payloadSource, err := protocol.ReadAppendPayload(req.Msg)
 	if err != nil {
 		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, dataHex, "decode_error", map[string]any{
 			"error": err.Error(),
 		})
+		service.appendSeq.Skip(ctx, requestID, appendSeqno)
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	payloadLog := map[string]any{
@@ -476,7 +496,31 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, dataHex, "decode_error", mergeDebugFields(payloadLog, map[string]any{
 			"error": err.Error(),
 		}))
+		service.appendSeq.Skip(ctx, requestID, appendSeqno)
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	identity := buildAppendSequenceIdentity(requestID, appendSeqno, clientKind, message)
+
+	trace.setStage("sequence_wait")
+	sequenceStarted := time.Now()
+	appendTicket, disposition, err := service.appendSeq.Acquire(ctx, requestID, appendSeqno, identity)
+	trace.observe("sequence_wait", sequenceStarted, err, map[string]any{"disposition": string(disposition)})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeCanceled, err)
+	}
+	if disposition == appendSequenceStale {
+		log.Printf("forwarder ignored stale bidi append request_id=%s append_seqno=%d", requestID, appendSeqno)
+		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, dataHex, "stale", nil)
+		return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
+	}
+	if disposition == appendSequenceDuplicate {
+		// 重传只需确认，不能依赖可能已经清理的活动流来解析意图。
+		log.Printf("forwarder ignored duplicate bidi append request_id=%s append_seqno=%d", requestID, appendSeqno)
+		service.debug.LogBidiRaw(ctx, requestID, identity.ConversationID, appendSeqno, dataHex, "duplicate", mergeDebugFields(payloadLog, map[string]any{
+			"client_kind": strings.TrimSpace(clientKind),
+			"message_id":  identity.MessageID,
+		}))
+		return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
 	}
 	intent, err := service.decodeInboundIntent(requestID, message, clientKind)
 	if err != nil {
@@ -487,16 +531,64 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		service.debug.LogBidiDecoded(ctx, requestID, "", appendSeqno, clientKind, message, InboundIntent{RequestID: requestID}, map[string]any{
 			"error": err.Error(),
 		})
+		// 没有入队，归还执行或恢复权。已落盘的记录仍保留，后续可再尝试恢复。
+		appendTicket.Fail()
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	switch disposition {
+	case appendSequenceRecoverable:
+		// 同身份的用户回合已经落盘，但上一轮没有走到收口：绝不重写历史，
+		// 只能在确认落盘记录属于本请求时复用已落盘数据恢复；恢复失败要如实报错而不是静默 ack，
+		// 并归还恢复权，让后续重传还能再试一次恢复。
+		// 恢复权同样来自序号门，并携带首轮真实落盘到的 turn：
+		// 只能恢复这个确切的落盘回合，不能只凭 request_id / conversation_id 猜。
+		if err := service.resumePersistedRun(intent, appendTicket.PersistedTurn()); err != nil {
+			appendTicket.Fail()
+			log.Printf("forwarder failed to recover persisted bidi append request_id=%s append_seqno=%d err=%v", requestID, appendSeqno, err)
+			service.debug.LogBidiRaw(ctx, requestID, intent.ConversationID, appendSeqno, dataHex, "recoverable", mergeDebugFields(payloadLog, map[string]any{
+				"client_kind": strings.TrimSpace(clientKind),
+				"message_id":  identity.MessageID,
+				"recovered":   false,
+				"error":       err.Error(),
+			}))
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+		appendTicket.Complete()
+		log.Printf("forwarder recovered persisted bidi append request_id=%s append_seqno=%d", requestID, appendSeqno)
+		service.debug.LogBidiRaw(ctx, requestID, intent.ConversationID, appendSeqno, dataHex, "recoverable", mergeDebugFields(payloadLog, map[string]any{
+			"client_kind": strings.TrimSpace(clientKind),
+			"message_id":  identity.MessageID,
+			"recovered":   true,
+		}))
+		return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
+	}
 	service.debug.LogBidiRaw(ctx, requestID, intent.ConversationID, appendSeqno, dataHex, "accepted", mergeDebugFields(payloadLog, map[string]any{
-		"client_kind": strings.TrimSpace(clientKind),
+		"client_kind":          strings.TrimSpace(clientKind),
+		"message_id":           identity.MessageID,
+		"sequence_disposition": string(disposition),
 	}))
 	service.debug.LogBidiDecoded(ctx, requestID, intent.ConversationID, appendSeqno, clientKind, message, intent, nil)
 	trace.setConversation(intent.ConversationID)
+	// 落盘事实优先：run 越过持久化边界即记账，即使随后失败也不能被重传写第二遍。
+	intent.onPersisted = appendTicket.Persisted
+	settled := atomic.Bool{}
+	settle := func(commandErr error) {
+		if !settled.CompareAndSwap(false, true) {
+			return
+		}
+		// 成功由 actor 实际执行结果决定；请求 ctx 取消不影响这里的判定。
+		if commandErr == nil || shouldAcknowledgeInterruptedInboundIntent(intent, commandErr) {
+			appendTicket.Commit()
+			return
+		}
+		// 未落盘：释放序号允许同载荷重试；已落盘：Fail 是空操作，落盘事实不会被撤销。
+		appendTicket.Fail()
+	}
 	trace.setStage("dispatch")
-	if err := service.dispatchInboundIntentWithTrace(trace, intent); err != nil {
-		// 请求 ctx 在 actor 等待期间取消时立即返回；已入队命令仍由 actor 按 FIFO 执行并释放自身状态。
+	if err := service.dispatchInboundIntentWithSettle(trace, intent, settle); err != nil {
+		// 请求 ctx 在 actor 等待期间取消时立即返回；已入队命令仍由 actor 按 FIFO 执行，
+		// 其终态通过 settle 写回序号账本，因此这里只决定 HTTP 响应。
+		// 注意：handler 退出时绝不能再替已入队命令收口，否则会抢在真实落盘之前把序号记成失败。
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 			return nil, connect.NewError(connect.CodeCanceled, err)
 		}
@@ -883,7 +975,30 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 		appendEntriesInPlace(conversation, initialEntries)
 		deriveConversationLoopState(conversation)
 	}
+	// 用户回合已经越过持久化边界：把“已落盘”事实交给 Bidi 序号账本。
+	// 后续步骤（OpenStream / checkpoint 发布 / 启动 provider）失败时，重传只能复用已落盘数据，
+	// 不会把同一个用户回合写第二遍。
+	intent.markPersisted(turnSeq)
+	startErr := service.applyRunPersistedTestHook()
+	if startErr == nil {
+		startErr = service.startPersistedRun(intent, conversation, effectiveMode, turnSeq)
+	}
+	if startErr != nil {
+		// 落盘已经发生：必须记录真实错误并向上返回，既不静默成功，也不回滚或重写历史。
+		// 客户端重传同一载荷时会被识别为 recoverable，由 resumePersistedRun 复用已落盘数据恢复。
+		log.Printf("forwarder run persisted but failed to start request_id=%s conversation_id=%s turn_seq=%d err=%v", intent.RequestID, intent.ConversationID, turnSeq, startErr)
+		service.debug.LogRuntime(context.Background(), intent.RequestID, intent.ConversationID, "run_persisted_start_failed", map[string]any{
+			"turn_seq": turnSeq,
+			"error":    startErr.Error(),
+		})
+		return fmt.Errorf("run persisted but failed to start: %w", startErr)
+	}
+	return nil
+}
 
+// startPersistedRun 在用户回合已经落盘后建立 stream 状态、发布 checkpoint 并拉起 provider。
+// handleRunIntent 与“已落盘但未收口”的安全恢复共用这一段，确保恢复路径不会再写任何历史。
+func (service *Service) startPersistedRun(intent InboundIntent, conversation *ConversationFile, effectiveMode agentv1.AgentMode, turnSeq int64) error {
 	stream, err := service.broker.OpenStream(intent.RequestID, intent.ConversationID, turnSeq, intent.ModelID, intent.ModelName, effectiveMode, userMessageText(intent.UserMessage))
 	if err != nil {
 		return err
@@ -950,6 +1065,45 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 		return nil
 	}
 	return service.requestProviderAction(stream, providerActionStart)
+}
+
+// resumePersistedRun 处理“用户回合已落盘、但上一轮 run 没有走到收口”的重传：
+// 复用已落盘的历史与回合号，只重建 stream 状态并重新拉起 provider，
+// 不追加、不替换、不重写任何 history entry。
+// 只有落盘记录明确指向同一个 request_id、且磁盘上的当前 turn 正是首轮真实落盘的那个 turn
+// （由序号账本在落盘时记录）时才认为是安全的恢复；其余情况一律返回错误，绝不静默 ack 假装成功。
+func (service *Service) resumePersistedRun(intent InboundIntent, persistedTurn int64) error {
+	if strings.TrimSpace(intent.Kind) != "run" || intent.Prewarm {
+		return fmt.Errorf("recover persisted append requires a non-prewarm run intent, got kind=%q prewarm=%v", intent.Kind, intent.Prewarm)
+	}
+	if service == nil || service.store == nil {
+		return fmt.Errorf("recover persisted append requires history store")
+	}
+	conversation, err := service.store.LoadConversation(intent.ConversationID)
+	if err != nil {
+		return err
+	}
+	if conversation == nil {
+		return fmt.Errorf("recover persisted append: conversation %s not found", intent.ConversationID)
+	}
+	if recorded := strings.TrimSpace(conversation.CurrentRequestID); recorded != strings.TrimSpace(intent.RequestID) {
+		return fmt.Errorf("recover persisted append: conversation %s recorded request %q, want %q", intent.ConversationID, recorded, intent.RequestID)
+	}
+	if persistedTurn <= 0 {
+		return fmt.Errorf("recover persisted append: request %s has no recorded persisted turn", intent.RequestID)
+	}
+	if conversation.CurrentTurnSeq != persistedTurn {
+		return fmt.Errorf("recover persisted append: conversation %s current turn %d, want persisted turn %d", intent.ConversationID, conversation.CurrentTurnSeq, persistedTurn)
+	}
+	if !conversationHasRequestEntry(conversation.Entries, intent.RequestID, persistedTurn) {
+		return fmt.Errorf("recover persisted append: conversation %s has no entry for turn %d of request %q", intent.ConversationID, persistedTurn, intent.RequestID)
+	}
+	turnSeq := persistedTurn
+	effectiveMode, err := parseModeAlias(conversation.Mode)
+	if err != nil {
+		return err
+	}
+	return service.startPersistedRun(intent, conversation, effectiveMode, turnSeq)
 }
 
 func (service *Service) loadPreviousSummaryReplay(conversationID string) ([][]byte, bool, error) {
@@ -1718,7 +1872,8 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	}
 	compiled = guardCompiledConversationForProvider(compiled)
 	if isContinuation {
-		compiled.Tools = nil
+		// 唯一一次续写操作指令在 Compile 之后、输出预算之前注入，并禁用 tools。
+		compiled = service.applyStreamContinuationInstruction(stream, compiled, turnSeq, modelCallID)
 	}
 	imageRetention := ""
 	compiled, imageRetention = service.applyProviderImageRetention(compiled, modelID, turnSeq)

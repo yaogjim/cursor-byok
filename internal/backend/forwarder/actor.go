@@ -135,7 +135,17 @@ func (service *Service) dispatchInboundIntent(intent InboundIntent) error {
 }
 
 func (service *Service) dispatchInboundIntentWithTrace(trace *bidiRequestTrace, intent InboundIntent) error {
+	return service.dispatchInboundIntentWithSettle(trace, intent, nil)
+}
+
+// dispatchInboundIntentWithSettle 与 dispatchInboundIntentWithTrace 语义一致，
+// 但把“命令终态”通过 settle 回调交给调用方：HTTP 请求 ctx 只决定 handler 何时返回，
+// 命令是否成功由 actor 实际执行结果决定。settle 恰好被调用一次。
+func (service *Service) dispatchInboundIntentWithSettle(trace *bidiRequestTrace, intent InboundIntent, settle func(error)) error {
 	if service == nil {
+		if settle != nil {
+			settle(fmt.Errorf("forwarder service is nil"))
+		}
 		return fmt.Errorf("forwarder service is nil")
 	}
 	trace.setStage("stream_lookup")
@@ -145,17 +155,29 @@ func (service *Service) dispatchInboundIntentWithTrace(trace *bidiRequestTrace, 
 	if (err != nil || stream == nil) && strings.TrimSpace(intent.Kind) == "exec_result" {
 		trace.setStage("late_recovery")
 		if handled, recoveryErr := service.recoverLateSubagentResult(intent); handled || recoveryErr != nil {
+			if settle != nil {
+				settle(recoveryErr)
+			}
 			return recoveryErr
 		}
 	}
 	if err != nil {
+		if settle != nil {
+			settle(err)
+		}
 		return err
 	}
 	if stream == nil {
+		if settle != nil {
+			settle(nil)
+		}
 		return nil
 	}
 	commandKind, err := commandKindForIntent(intent)
 	if err != nil {
+		if settle != nil {
+			settle(err)
+		}
 		return err
 	}
 	// run 的跨 actor 取消必须在投递本 run 命令之前完成：
@@ -171,10 +193,10 @@ func (service *Service) dispatchInboundIntentWithTrace(trace *bidiRequestTrace, 
 	}
 	trace.setStage("actor_wait")
 	waitStarted := time.Now()
-	err = service.postStreamCommandWaitContext(trace.requestContext(), stream, streamCommand{
+	err = service.postStreamCommandWaitSettled(trace.requestContext(), stream, streamCommand{
 		Kind:   commandKind,
 		Intent: intent,
-	})
+	}, settle)
 	trace.observe("actor_wait", waitStarted, err, map[string]any{"command_kind": string(commandKind)})
 	if errors.Is(err, errProviderLoopInterrupted) && commandKind == streamCommandExecResult {
 		trace.setStage("late_recovery")
@@ -327,6 +349,54 @@ func (service *Service) postStreamCommandWaitInternal(ctx context.Context, strea
 		}
 	}
 	return waitPostedStreamCommandContext(ctx, done, result)
+}
+
+// postStreamCommandWaitSettled 先入队，再把 actor 的实际终态通过 settle 交给调用方。
+// 调用方 ctx 取消只影响 handler 何时返回，不会把“命令未完成”当成成功或失败：
+// settle 始终由命令出队执行后的结果驱动，保证 Bidi 序号幂等账本与真实落盘一致。
+// settle 为 nil 时退化为 postStreamCommandWaitContext。
+func (service *Service) postStreamCommandWaitSettled(ctx context.Context, stream *ActiveStream, command streamCommand, settle func(error)) error {
+	if settle == nil {
+		return service.postStreamCommandWaitContext(ctx, stream, command)
+	}
+	if stream == nil {
+		settle(nil)
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		settle(err)
+		return err
+	}
+	mailbox, done, err := service.ensureStreamActor(stream)
+	if err != nil {
+		settle(err)
+		return err
+	}
+	result := make(chan error, 1)
+	envelope := streamCommandEnvelope{command: command, result: result}
+	select {
+	case <-done:
+		settle(errProviderLoopInterrupted)
+		return errProviderLoopInterrupted
+	case <-ctx.Done():
+		settle(ctx.Err())
+		return ctx.Err()
+	case mailbox <- envelope:
+	}
+	// 命令已入队：无论调用方是否还在等待，都必须记录 actor 的真实终态。
+	settled := make(chan error, 1)
+	go func() { settled <- waitPostedStreamCommand(done, result) }()
+	select {
+	case err := <-settled:
+		settle(err)
+		return err
+	case <-ctx.Done():
+		go func() { settle(<-settled) }()
+		return ctx.Err()
+	}
 }
 
 func waitPostedStreamCommand(done <-chan struct{}, result <-chan error) error {

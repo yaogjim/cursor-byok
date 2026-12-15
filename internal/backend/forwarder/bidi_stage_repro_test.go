@@ -285,8 +285,8 @@ func TestSequenceMissingNumberWaitsUntilDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	if _, stale, err := tracker.Acquire(ctx, "req-missing", 2); !errors.Is(err, context.DeadlineExceeded) || stale {
-		t.Fatalf("missing number acquire = err %v stale %v", err, stale)
+	if _, disposition, err := tracker.Acquire(ctx, "req-missing", 2, appendSequenceIdentity{}); !errors.Is(err, context.DeadlineExceeded) || appendRejected(disposition) {
+		t.Fatalf("missing number acquire = err %v disposition %v", err, disposition)
 	}
 	if elapsed := time.Since(started); elapsed < 100*time.Millisecond {
 		t.Fatalf("缺号请求提前返回: %s", elapsed)
@@ -297,59 +297,64 @@ func TestSequenceMissingNumberWaitsUntilDeadline(t *testing.T) {
 // 且乱序到达不会在前序完成前获得执行权。
 func TestSequenceOutOfOrderReleaseUnblocks(t *testing.T) {
 	tracker := newAppendSequenceTracker()
-	first, stale, err := tracker.Acquire(context.Background(), "req-order", 1)
-	if err != nil || stale {
-		t.Fatalf("acquire 1: err=%v stale=%v", err, stale)
+	first, disposition, err := tracker.Acquire(context.Background(), "req-order", 1, appendSequenceIdentity{})
+	if err != nil || appendRejected(disposition) {
+		t.Fatalf("acquire 1: err=%v disposition=%v", err, disposition)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, _, err := tracker.Acquire(ctx, "req-order", 2); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := tracker.Acquire(ctx, "req-order", 2, appendSequenceIdentity{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("seq 2 should wait for seq 1, got %v", err)
 	}
 	first.Release()
-	second, stale, err := tracker.Acquire(context.Background(), "req-order", 2)
-	if err != nil || stale {
-		t.Fatalf("acquire 2 after release: err=%v stale=%v", err, stale)
+	second, disposition, err := tracker.Acquire(context.Background(), "req-order", 2, appendSequenceIdentity{})
+	if err != nil || appendRejected(disposition) {
+		t.Fatalf("acquire 2 after release: err=%v disposition=%v", err, disposition)
 	}
 	second.Release()
 }
 
-// TestSequenceDuplicateSemantics 固化现有重复语义：
+// TestSequenceDuplicateSemantics 固化“没有身份信息时”的兼容语义：
 // seq=1 在前序完成后会被当成 request_id 复用的“新一代重启”重新处理；
 // seq>1 的重复在前序完成后被识别为 stale，不会二次派发；前序未完成前重复只能等待。
+// 携带完整身份（AppendSequenceIdentity）时，同序号同身份会先被识别为重复，
+// 见 TestAppendSequenceIdentityDeduplicatesRetransmittedRun。
 func TestSequenceDuplicateSemantics(t *testing.T) {
 	tracker := newAppendSequenceTracker()
 
-	first, stale, err := tracker.Acquire(context.Background(), "req-dup", 1)
-	if err != nil || stale {
-		t.Fatalf("acquire 1: err=%v stale=%v", err, stale)
+	first, disposition, err := tracker.Acquire(context.Background(), "req-dup", 1, appendSequenceIdentity{})
+	if err != nil || appendRejected(disposition) {
+		t.Fatalf("acquire 1: err=%v disposition=%v", err, disposition)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, _, err := tracker.Acquire(ctx, "req-dup", 1); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := tracker.Acquire(ctx, "req-dup", 1, appendSequenceIdentity{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("duplicate while processing should wait, got %v", err)
 	}
 	first.Release()
 
-	restarted, stale, err := tracker.Acquire(context.Background(), "req-dup", 1)
-	if err != nil || stale {
-		t.Fatalf("seq 1 after completion = err %v stale %v, want restart semantics", err, stale)
+	restarted, disposition, err := tracker.Acquire(context.Background(), "req-dup", 1, appendSequenceIdentity{})
+	if err != nil {
+		t.Fatalf("seq 1 after completion = err %v", err)
+	}
+	if disposition != appendSequenceRestarted {
+		t.Fatalf("seq 1 after completion = disposition %v, want restart semantics", disposition)
 	}
 	restarted.Release()
 
-	second, stale, err := tracker.Acquire(context.Background(), "req-dup", 2)
-	if err != nil || stale {
-		t.Fatalf("acquire 2: err=%v stale=%v", err, stale)
+	second, disposition, err := tracker.Acquire(context.Background(), "req-dup", 2, appendSequenceIdentity{})
+	if err != nil || appendRejected(disposition) {
+		t.Fatalf("acquire 2: err=%v disposition=%v", err, disposition)
 	}
 	dupCtx, dupCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer dupCancel()
-	if _, _, err := tracker.Acquire(dupCtx, "req-dup", 2); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := tracker.Acquire(dupCtx, "req-dup", 2, appendSequenceIdentity{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("duplicate seq 2 while processing should wait, got %v", err)
 	}
 	second.Release()
 
-	if _, stale, err := tracker.Acquire(context.Background(), "req-dup", 2); err != nil || !stale {
-		t.Fatalf("duplicate seq 2 after release = err %v stale %v, want stale", err, stale)
+	if _, disposition, err := tracker.Acquire(context.Background(), "req-dup", 2, appendSequenceIdentity{}); err != nil || disposition != appendSequenceStale {
+		t.Fatalf("duplicate seq 2 after release = err %v disposition %v, want stale", err, disposition)
 	}
 }
 
@@ -359,13 +364,13 @@ func TestSequenceDuplicateSemantics(t *testing.T) {
 // 真实链路回归见 TestRegressionBidiAppendCancelReturnsAndQueuedCommandExecutesOnce。
 func TestSequenceUnreleasedHolderBlocksLaterAppends(t *testing.T) {
 	tracker := newAppendSequenceTracker()
-	holder, stale, err := tracker.Acquire(context.Background(), "req-cancel", 1)
-	if err != nil || stale {
-		t.Fatalf("acquire 1: err=%v stale=%v", err, stale)
+	holder, disposition, err := tracker.Acquire(context.Background(), "req-cancel", 1, appendSequenceIdentity{})
+	if err != nil || appendRejected(disposition) {
+		t.Fatalf("acquire 1: err=%v disposition=%v", err, disposition)
 	}
 	result := make(chan error, 1)
 	go func() {
-		next, _, err := tracker.Acquire(context.Background(), "req-cancel", 2)
+		next, _, err := tracker.Acquire(context.Background(), "req-cancel", 2, appendSequenceIdentity{})
 		if err == nil {
 			next.Release()
 		}

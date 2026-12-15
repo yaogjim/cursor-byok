@@ -114,6 +114,41 @@ func isReplayablePromptContext(context PromptContextMessage) bool {
 	return len(context.Message.ToolCalls) == 0 && len(context.Message.ContentParts) == 0
 }
 
+// isStreamContinuationPromptContextEntry 只按结构化 source 判定旧的续写操作指令条目。
+// 旧版本曾把续写指令持久化成 prompt_context；续写指令现在只存在于单次 provider 请求中，
+// 因此投影必须按 source 排除这些历史残留，不能靠正文文字匹配，也不能牵连其他 prompt_context。
+func isStreamContinuationPromptContextEntry(entry HistoryEntry) bool {
+	if strings.TrimSpace(entry.Kind) != "prompt_context" {
+		return false
+	}
+	var payload promptContextEntryPayload
+	if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+		return false
+	}
+	return strings.TrimSpace(payload.Source) == promptContextSourceStreamContinuation
+}
+
+// excludeLegacyStreamContinuationPromptEntries 过滤旧续写指令条目，保留其他所有事实。
+func excludeLegacyStreamContinuationPromptEntries(entries []HistoryEntry) []HistoryEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	kept := entries
+	filtered := make([]HistoryEntry, 0, len(entries))
+	removed := false
+	for _, entry := range entries {
+		if isStreamContinuationPromptContextEntry(entry) {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	if !removed {
+		return kept
+	}
+	return filtered
+}
+
 func newPromptContextEntry(turnSeq int64, requestID string, context PromptContextMessage) HistoryEntry {
 	context = normalizePromptContextMessage(context)
 	payload, _ := json.Marshal(promptContextEntryPayload{

@@ -5,6 +5,19 @@
 
 ## 当前焦点
 
+### 全项目审查缺陷修复（R01–R10）
+
+TASK_ID: repo-review-fixes-r01-r10
+STATUS: committed-v2.4.0
+OWNER: 当前会话主控
+DELIVERY_STATUS: verified-partial
+
+- 基线：`194a446`；macOS arm64、Go 1.26.1、Node 25.6.1、Yarn 1.22.22。修复原先保留在工作区，现随 v2.4.0 提交（`/ship minor --build macos`）；测试使用临时用户目录、本地模拟上游或内存桌面接口。
+- R01–R10 已实现。迁移只清理内容核实后的源文件；首包幂等以服务实例内当前代次为限；Responses 截断保留正文与用量；续写限制不再落入历史；保存和趋势竞态、日志尾部扫描、多语言和窗口契约均有回归用例。逐项修前、修后与兼容证据见 [本轮验证记录](../docs/process.md#全项目审查缺陷修复验证r01r10)。
+- 验收边界：本地浏览器使用内存接口复核了保存中编辑、快速切换趋势范围与四语切换；未在已安装应用、其他桌面平台或远端构建中运行。尚未做日语和俄语母语复核。最终工作区已按 `-race -p 1` 逐包串行复跑 appdata、bridge、gateway、requestlog、forwarder，全部通过。发布前在目标平台复跑候选链路；下一步由主控继续验收，不将当前本地结果标作可发布。
+- 发布边界：`/ship minor --build macos` 已把版本升至 2.4.0 并以提交 `378a3d5` 落库（52 个文件），本机 `task build:darwin:arm64` 产出 `bin/macos-arm64.dmg`（25 MB，回读 2.4.0，`codesign --verify --deep --strict` 通过）；未传 `--push`/`--release`，未推送、未打 tag、未安装。
+- 最终验收矩阵（2026-12-14，独立环境复跑）：基线 `194a446` 不变；`go test -count=1 -p 1 ./...` 38 包 `ok`、无 `FAIL`；`go vet ./...` 退出 0；五个目标包 `-race -p 1` 串行复跑全部退出 0（forwarder 438.041s，最慢），`DATA RACE` 与 `errno=28` 均为 0；三个独立模块 `cursor-tab-server`/`tools/cursor-cli-model-pool`/`tools/log-analyzer` 全部退出 0；前端 `yarn test` 与 9 个脚本单独运行全部退出 0，`npm run build` 退出 0；`git diff --check` 无输出，工作区当时仍是 32 改动 + 12 新增未提交（现已随 v2.4.0 提交）。全程未改文件、未提交、未装依赖、未触发远端构建。仍未验收：已安装桌面应用真实链路、Windows/Linux 目标平台、远端发布工作流、日俄母语质量复核。
+
 ### Subagent 运行稳定性：DeepSeek fallback 协议 + BidiAppend 阻塞（2026-12-09；已安装运行，真实入口一次成功，部分覆盖）
 
 TASK_ID: subagent-runtime-stability-20261209

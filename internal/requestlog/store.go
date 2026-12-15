@@ -6,11 +6,11 @@
 package requestlog
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,6 +30,12 @@ const (
 	// maxScanRecords 限制单次查询解析的行数：时间范围越大命中越多，
 	// 超过上限的旧行不再计入，保证界面查询耗时有界。
 	maxScanRecords = 200_000
+	// scanBlockBytes 是倒序读取分片的固定块大小：查询从文件尾部逐块向前，
+	// 最近的记录总是先被读到，不受历史规模影响。
+	scanBlockBytes = 64 * 1024
+	// maxScanLineBytes 是单行上限：超过它的行视为损坏行跳过，
+	// 避免一条异常长行把整次列表查询拖成无界内存。
+	maxScanLineBytes = 1024 * 1024
 )
 
 // statusFailed 是所有非成功收口的统一筛选值。
@@ -159,29 +165,23 @@ func (store *Store) Distinct(rangeName string) (providers []string, models []str
 	}
 	providerSet := make(map[string]struct{})
 	modelSet := make(map[string]struct{})
-	scanned := 0
-	for index := len(shards) - 1; index >= 0 && scanned < maxScanRecords; index-- {
-		readErr := scanShard(shards[index], func(record Record) bool {
-			scanned++
-			if !record.At.Before(start) && !record.At.After(end) {
-				if record.Provider != "" {
-					providerSet[record.Provider] = struct{}{}
-				}
-				if record.Model != "" {
-					modelSet[record.Model] = struct{}{}
-				}
-				if record.RequestModel != "" {
-					modelSet[record.RequestModel] = struct{}{}
-				}
-				if record.RequestModelName != "" {
-					modelSet[record.RequestModelName] = struct{}{}
-				}
+	if readErr := scanRecent(shards, func(record Record) {
+		if !record.At.Before(start) && !record.At.After(end) {
+			if record.Provider != "" {
+				providerSet[record.Provider] = struct{}{}
 			}
-			return scanned < maxScanRecords
-		})
-		if readErr != nil {
-			return providers, models, readErr
+			if record.Model != "" {
+				modelSet[record.Model] = struct{}{}
+			}
+			if record.RequestModel != "" {
+				modelSet[record.RequestModel] = struct{}{}
+			}
+			if record.RequestModelName != "" {
+				modelSet[record.RequestModelName] = struct{}{}
+			}
 		}
+	}); readErr != nil {
+		return providers, models, readErr
 	}
 	return sortedKeys(providerSet), sortedKeys(modelSet), nil
 }
@@ -219,23 +219,17 @@ func (store *Store) List(query Query) (Result, error) {
 	// 分片按日期升序，倒序读入可优先拿到最新行；扫描行数有界，
 	// 保证即便跨 30 天满量历史，单次查询耗时也不会无限增长。
 	matched := make([]Record, 0, 256)
-	scanned := 0
-	for index := len(shards) - 1; index >= 0 && scanned < maxScanRecords; index-- {
-		readErr := scanShard(shards[index], func(record Record) bool {
-			scanned++
-			if !record.At.Before(start) && !record.At.After(end) &&
-				matchesProvider(record, provider) &&
-				matchesModel(record, model) &&
-				matchesStatus(record, status) {
-				matched = append(matched, record)
-			}
-			return scanned < maxScanRecords
-		})
-		if readErr != nil {
-			return result, readErr
+	if readErr := scanRecent(shards, func(record Record) {
+		if !record.At.Before(start) && !record.At.After(end) &&
+			matchesProvider(record, provider) &&
+			matchesModel(record, model) &&
+			matchesStatus(record, status) {
+			matched = append(matched, record)
 		}
+	}); readErr != nil {
+		return result, readErr
 	}
-	// 分片内的行按写入顺序递增，整体倒序后即为时间倒序。
+	// 分片内按物理写入顺序倒读，通常即时间倒序；乱序或时钟回拨时仍以 At 为准。
 	sort.SliceStable(matched, func(left, right int) bool {
 		return matched[left].At.After(matched[right].At)
 	})
@@ -468,9 +462,42 @@ func (store *Store) shardsSince(since time.Time) ([]string, error) {
 	return paths, nil
 }
 
-// scanShard 逐行解析分片并回调；回调返回 false 时提前结束。
-// 无法解析的行（例如写入中断）被跳过，不使整个列表失败。
-func scanShard(path string, visit func(Record) bool) error {
+// scanRecent 按“日期最新的分片先读、分片内最新的行先读”的顺序回调记录。
+// 预算 maxScanRecords 在所有分片之间共享，且只有解析成功的有效记录才消耗预算：
+// 坏行、空行与跨块残片不会挤占最近数据的名额。
+func scanRecent(shards []string, visit func(Record)) error {
+	budget := maxScanRecords
+	for index := len(shards) - 1; index >= 0 && budget > 0; index-- {
+		if err := scanShardReverse(shards[index], scanBlockBytes, &budget, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseRecordLine 解析一行索引；空行、损坏行和缺少模型调用 ID 的行都视为无效。
+func parseRecordLine(line []byte) (Record, bool) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return Record{}, false
+	}
+	var record Record
+	if err := json.Unmarshal(line, &record); err != nil {
+		return Record{}, false
+	}
+	if strings.TrimSpace(record.ModelCallID) == "" {
+		return Record{}, false
+	}
+	return record, true
+}
+
+// scanShardReverse 从文件尾部按固定大小块倒序读取分片，逐条回调有效记录。
+// 倒序是“保留最近记录”的前提：正向读取会被历史行先耗尽预算。
+//
+// 分片尾部可能出现两类残片：写入中断留下的半行，以及最后一行缺少换行符。
+// 前者解析失败被跳过；后者（无换行）在 EOF 处仍按完整行处理。跨块的 UTF-8
+// 序列与超长行通过 carry 拼接还原，按字节切行不会截断多字节字符。
+func scanShardReverse(path string, blockBytes int, budget *int, visit func(Record)) error {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -480,23 +507,80 @@ func scanShard(path string, visit func(Record) bool) error {
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat request shard: %w", err)
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	if blockBytes <= 0 {
+		blockBytes = scanBlockBytes
+	}
+
+	// accept 解析一行并消耗预算；返回 false 表示预算已耗尽。
+	accept := func(line []byte) bool {
+		record, ok := parseRecordLine(line)
+		if !ok {
+			return true
 		}
-		var record Record
-		if err := json.Unmarshal(line, &record); err != nil || strings.TrimSpace(record.ModelCallID) == "" {
-			continue
+		if budget != nil {
+			if *budget <= 0 {
+				return false
+			}
+			*budget--
 		}
-		if !visit(record) {
-			return nil
+		visit(record)
+		return budget == nil || *budget > 0
+	}
+
+	// 复用同一块读缓冲：每轮只把上次的行尾残片拼到尾部，
+	// 不随历史规模产生额外的整块复制（预算内扫描的内存开销近似常数）。
+	// 初始容量覆盖普通行；只有超长行才按需扩容到单行上限。
+	buffer := make([]byte, blockBytes+64*1024)
+	carry := make([]byte, 0, 1024) // 更靠前块的行尾残片，等待与后续块的块首拼接
+	oversized := false
+	offset := size
+	for offset > 0 {
+		step := int64(blockBytes)
+		if step > offset {
+			step = offset
+		}
+		offset -= step
+		if needed := int(step) + len(carry); needed > len(buffer) {
+			buffer = make([]byte, needed)
+		}
+		if _, err := file.ReadAt(buffer[:step], offset); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read request shard: %w", err)
+		}
+		copy(buffer[step:], carry)
+		data := buffer[:step+int64(len(carry))]
+		end := len(data)
+		for {
+			newline := bytes.LastIndexByte(data[:end], '\n')
+			if newline < 0 {
+				break
+			}
+			line := data[newline+1 : end]
+			if oversized {
+				// 超长行的残余，直接丢弃。
+				oversized = false
+			} else if !accept(line) {
+				return nil
+			}
+			end = newline
+		}
+		// 残片必须复制出读缓冲：下一轮 ReadAt 会覆盖 buffer。
+		carry = append(carry[:0], data[:end]...)
+		if len(carry) > maxScanLineBytes {
+			carry = carry[:0]
+			oversized = true
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan request shard: %w", err)
+	// 文件第一行没有前置换行符；可能是缺换行的最后一行，也可能是首行。
+	if len(carry) > 0 && !oversized {
+		accept(carry)
 	}
 	return nil
 }

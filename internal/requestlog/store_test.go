@@ -327,7 +327,9 @@ func TestListCapsScannedRecords(t *testing.T) {
 	store := testStore(t)
 	base := fixedNow()
 	lines := make([]string, 0, maxScanRecords+10)
-	for index := 0; index < maxScanRecords+10; index++ {
+	// 按真实追加顺序写入：模型调用按时间发生，最新的 cap-0 落在文件末尾。
+	// 这样预算截断必须丢弃最旧的行，而不是最新的行。
+	for index := maxScanRecords + 9; index >= 0; index-- {
 		value := sampleRecord(base.Add(-time.Duration(index)*time.Second), "bulk-model")
 		value.ModelCallID = "cap-" + strconv.Itoa(index)
 		line, err := json.Marshal(value)

@@ -354,6 +354,7 @@ type responsesAggregator struct {
 	textItemID      string
 	textStarted     bool
 	textOutputIndex int
+	finishReason    string
 }
 
 func (agg *responsesAggregator) startTextEvents() []map[string]any {
@@ -375,19 +376,35 @@ func (agg *responsesAggregator) startTextEvents() []map[string]any {
 	}
 }
 
-func (agg *responsesAggregator) finishTextEvents() []map[string]any {
+func (agg *responsesAggregator) textItem(itemStatus string) map[string]any {
+	if strings.TrimSpace(itemStatus) == "" {
+		itemStatus = "completed"
+	}
+	return map[string]any{
+		"id": agg.textItemID, "type": "message", "status": itemStatus, "role": "assistant",
+		"content": []map[string]any{{"type": "output_text", "text": agg.text.String(), "annotations": []any{}}},
+	}
+}
+
+func (agg *responsesAggregator) finishTextEvents(itemStatus string) []map[string]any {
 	if !agg.textStarted {
 		return nil
 	}
-	item := map[string]any{
-		"id": agg.textItemID, "type": "message", "status": "completed", "role": "assistant",
-		"content": []map[string]any{{"type": "output_text", "text": agg.text.String(), "annotations": []any{}}},
-	}
+	item := agg.textItem(itemStatus)
 	agg.output[agg.textOutputIndex] = item
 	return []map[string]any{
 		{"type": "response.content_part.done", "response_id": agg.responseID, "output_index": agg.textOutputIndex, "content_index": 0, "part": item["content"].([]map[string]any)[0]},
 		{"type": "response.output_item.done", "response_id": agg.responseID, "output_index": agg.textOutputIndex, "item": item},
 	}
+}
+
+// settleTextItem 只把已开始的文本项写入最终状态，不追加 SSE 事件。
+// 取消/失败终态使用它收尾，避免 response.failed 的 output 里遗留 in_progress。
+func (agg *responsesAggregator) settleTextItem(itemStatus string) {
+	if !agg.textStarted || agg.textOutputIndex < 0 || agg.textOutputIndex >= len(agg.output) {
+		return
+	}
+	agg.output[agg.textOutputIndex] = agg.textItem(itemStatus)
 }
 func newResponsesAggregator(responseID, publicModel string) *responsesAggregator {
 	return &responsesAggregator{
@@ -416,7 +433,120 @@ func (agg *responsesAggregator) response(status string, responseError any) map[s
 }
 
 func (agg *responsesAggregator) completedOutput() []map[string]any {
-	return append([]map[string]any(nil), agg.output...)
+	// Responses API 的 output 始终是数组；空输出也必须编码为 [] 而不是 null。
+	output := make([]map[string]any, len(agg.output))
+	copy(output, agg.output)
+	return output
+}
+
+// incompleteResponse 构造 status=incomplete 的响应对象。只有在能够由
+// provider 明确终态推导出原因时才写入 incomplete_details；原因未知时保持
+// 未完成但不捏造原因，也不把原始错误文本透传给客户端。
+func (agg *responsesAggregator) incompleteResponse(reason string) map[string]any {
+	response := agg.response("incomplete", nil)
+	if reason = strings.TrimSpace(reason); reason != "" {
+		response["incomplete_details"] = map[string]any{"reason": reason}
+	}
+	return response
+}
+
+type responsesTerminalKind string
+
+const (
+	responsesTerminalCompleted  responsesTerminalKind = "completed"
+	responsesTerminalIncomplete responsesTerminalKind = "incomplete"
+	responsesTerminalFailed     responsesTerminalKind = "failed"
+)
+
+type responsesTerminal struct {
+	kind             responsesTerminalKind
+	incompleteReason string
+	failureCode      string
+	failureMessage   string
+	usagePresent     bool
+	inputTokens      int64
+	outputTokens     int64
+	cacheReadTokens  int64
+	cacheWriteTokens int64
+}
+
+// responsesIncompleteReason 把 provider 的结束原因映射为 Responses API 的
+// incomplete_details.reason。第二个返回值表示是否为明确的未完成终态；
+// 原因未知时返回空字符串和 true，由调用方保持 incomplete 但不写原因。
+func responsesIncompleteReason(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "length", "max_tokens", "max_output_tokens":
+		return "max_output_tokens", true
+	case "content_filter":
+		return "content_filter", true
+	case "incomplete":
+		// provider 已明确报告 incomplete，但没有给出可映射的原因。
+		return "", true
+	default:
+		return "", false
+	}
+}
+
+func providerTerminalIncompleteReason(terminal *modeladapter.ProviderTerminalStatusError) (string, bool) {
+	if terminal == nil {
+		return "", false
+	}
+	for _, candidate := range []string{terminal.Code, terminal.Message} {
+		if reason, ok := responsesIncompleteReason(candidate); ok {
+			return reason, true
+		}
+		normalized := strings.ToLower(candidate)
+		switch {
+		case strings.Contains(normalized, "content_filter"):
+			return "content_filter", true
+		case strings.Contains(normalized, "max_output_tokens"):
+			return "max_output_tokens", true
+		}
+	}
+	return "", false
+}
+
+// classifyResponsesTerminal 先处理取消与失败，再处理未完成和正常完成。
+// 失败优先级高于已观察到的 FinishReason，取消优先级最高；不能仅凭已经
+// 输出了部分文本就把普通错误或传输中断改判为长度上限。
+func classifyResponsesTerminal(err error, ctxErr error, finishReason string) responsesTerminal {
+	if errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled) {
+		return responsesTerminal{kind: responsesTerminalFailed, failureCode: "cancelled", failureMessage: "请求已取消"}
+	}
+	if err != nil {
+		var terminal *modeladapter.ProviderTerminalStatusError
+		if errors.As(err, &terminal) && terminal != nil {
+			switch strings.ToLower(strings.TrimSpace(terminal.Status)) {
+			case "incomplete":
+				reason, _ := providerTerminalIncompleteReason(terminal)
+				return responsesTerminal{
+					kind: responsesTerminalIncomplete, incompleteReason: reason,
+					usagePresent: terminal.UsagePresent, inputTokens: terminal.InputTokens,
+					outputTokens: terminal.OutputTokens, cacheReadTokens: terminal.CacheReadTokens,
+					cacheWriteTokens: terminal.CacheWriteTokens,
+				}
+			case "cancelled", "canceled":
+				return responsesTerminal{kind: responsesTerminalFailed, failureCode: "cancelled", failureMessage: "请求已取消"}
+			}
+		}
+		return responsesTerminal{kind: responsesTerminalFailed, failureCode: "provider_error", failureMessage: "上游模型请求失败"}
+	}
+	if reason, ok := responsesIncompleteReason(finishReason); ok {
+		return responsesTerminal{kind: responsesTerminalIncomplete, incompleteReason: reason}
+	}
+	return responsesTerminal{kind: responsesTerminalCompleted}
+}
+
+// applyTerminalUsage 只在 provider 终态事件确实携带 usage 时覆盖聚合器；
+// usage 未知时保持既有零值/已有事件值，避免伪造数字。
+func (agg *responsesAggregator) applyTerminalUsage(terminal responsesTerminal) {
+	if !terminal.usagePresent {
+		return
+	}
+	agg.usagePresent = true
+	agg.inputTokens = terminal.inputTokens
+	agg.outputTokens = terminal.outputTokens
+	agg.cacheTokens = terminal.cacheReadTokens
 }
 
 func (agg *responsesAggregator) consume(event modeladapter.ModelEvent) (map[string]any, error) {
@@ -469,6 +599,10 @@ func (agg *responsesAggregator) consume(event modeladapter.ModelEvent) (map[stri
 		}
 		agg.output = append(agg.output, item)
 		return map[string]any{"type": "response.output_item.done", "response_id": agg.responseID, "output_index": len(agg.output) - 1, "item": item}, nil
+	case modeladapter.ModelEventKindTurnFinished:
+		if reason := strings.TrimSpace(event.FinishReason); reason != "" {
+			agg.finishReason = reason
+		}
 	}
 	return nil, nil
 }
@@ -560,20 +694,31 @@ func (server *Server) streamResponses(ctx context.Context, writer http.ResponseW
 		}
 		return writeSSE(writer, flusher, payload)
 	})
-	if err != nil {
-		code := "provider_error"
-		message := "上游模型请求失败"
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			code = "cancelled"
-			message = "请求已取消"
+	terminal := classifyResponsesTerminal(err, ctx.Err(), agg.finishReason)
+	agg.applyTerminalUsage(terminal)
+	switch terminal.kind {
+	case responsesTerminalFailed:
+		if err != nil {
+			logger.Errorf("gateway responses stream failed public_model=%s err=%v", publicModel, err)
 		}
-		logger.Errorf("gateway responses stream failed public_model=%s err=%v", publicModel, err)
-		failure := apiError{Message: message, Type: "api_error", Code: code}
+		// 取消/失败也收尾已开始的文本项，避免最终响应遗留 in_progress；
+		// 不追加 done SSE 事件，保持失败路径原有事件形状。
+		agg.settleTextItem("incomplete")
+		failure := apiError{Message: terminal.failureMessage, Type: "api_error", Code: terminal.failureCode}
 		_ = writeSSE(writer, flusher, map[string]any{"type": "response.failed", "response": agg.response("failed", failure)})
 		return
+	case responsesTerminalIncomplete:
+		// 先确定终态，再按终态收尾文本项：未完成时消息 item 必须标记为
+		// incomplete，而不是 completed。
+		for _, payload := range agg.finishTextEvents("incomplete") {
+			_ = writeSSE(writer, flusher, payload)
+		}
+		_ = writeSSE(writer, flusher, map[string]any{"type": "response.incomplete", "response": agg.incompleteResponse(terminal.incompleteReason)})
+		return
+	default:
+		for _, payload := range agg.finishTextEvents("completed") {
+			_ = writeSSE(writer, flusher, payload)
+		}
+		_ = writeSSE(writer, flusher, map[string]any{"type": "response.completed", "response": agg.response("completed", nil)})
 	}
-	for _, payload := range agg.finishTextEvents() {
-		_ = writeSSE(writer, flusher, payload)
-	}
-	_ = writeSSE(writer, flusher, map[string]any{"type": "response.completed", "response": agg.response("completed", nil)})
 }

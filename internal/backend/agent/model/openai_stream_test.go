@@ -1136,6 +1136,35 @@ func TestOpenAIResponsesExplicitTerminalStatusesAreNotTransportErrors(t *testing
 	}
 }
 
+func TestOpenAIResponsesIncompleteCarriesUsageOnTerminalError(t *testing.T) {
+	t.Run("usage present", func(t *testing.T) {
+		err, snapshot := runOpenAIResponsesFixture(t, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-i\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":4}}}\n\n")
+		var terminal *ProviderTerminalStatusError
+		if !errors.As(err, &terminal) || terminal == nil {
+			t.Fatalf("err=%v, want ProviderTerminalStatusError", err)
+		}
+		if !terminal.UsagePresent {
+			t.Fatal("terminal usage not marked present")
+		}
+		if terminal.InputTokens != 7 || terminal.OutputTokens != 4 || terminal.CacheReadTokens != 2 || terminal.CacheWriteTokens != 0 {
+			t.Fatalf("terminal usage = %#v, want input=7 output=4 cache_read=2 cache_write=0", terminal)
+		}
+		if ClassifyProviderError(err) != ProviderErrorTerminal || snapshot.CloseCause != StreamCloseCauseProviderTerminal {
+			t.Fatalf("classification=%q diagnostics=%#v", ClassifyProviderError(err), snapshot)
+		}
+	})
+	t.Run("usage absent", func(t *testing.T) {
+		err, _ := runOpenAIResponsesFixture(t, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-i\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n")
+		var terminal *ProviderTerminalStatusError
+		if !errors.As(err, &terminal) || terminal == nil {
+			t.Fatalf("err=%v, want ProviderTerminalStatusError", err)
+		}
+		if terminal.UsagePresent || terminal.InputTokens != 0 || terminal.OutputTokens != 0 || terminal.CacheReadTokens != 0 {
+			t.Fatalf("terminal usage = %#v, want absent/zero", terminal)
+		}
+	})
+}
+
 func TestOpenAIHTTP200OverflowCodeIsContextOverflow(t *testing.T) {
 	err, _ := runOpenAIResponsesFixture(t, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-overflow\",\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too many tokens\"}}}\n\n")
 	var terminal *ProviderTerminalStatusError

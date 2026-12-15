@@ -7,7 +7,7 @@ import { useMessage } from "@/composables/useMessage";
 import { showActionError } from "@/composables/useActionError";
 import { showModal } from "@/composables/useModal";
 import { accessRouteLocation } from "@/router/access";
-import { getAdRuntime, getHomeMetricsReport, launchCursor } from "@/services/clientApi";
+import { getAdRuntime, launchCursor } from "@/services/clientApi";
 import {
   appState,
   appViewState,
@@ -18,13 +18,14 @@ import {
   startService,
   stopGateway,
   stopService,
+  syncHomeActivity,
   syncHomeMetricsReport,
+  syncHomeRecentSummary,
   syncRequestList,
   syncRequestListFilterOptions,
   toUserError,
   updateRequestListFilters,
 } from "@/state/appState";
-import { normalizeHomeMetricsReport } from "@/state/homeMetrics";
 import { DEFAULT_GATEWAY_LISTEN_ADDR, countPublishedGatewayModels } from "@/state/configProjection";
 import { Events } from "@wailsio/runtime";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
@@ -38,10 +39,6 @@ const message = useMessage();
 const adRuntime = ref(null);
 let unsubscribeAdUpdated = null;
 const homeView = ref("overview");
-const activityDaily = ref([]);
-const activityLoading = ref(false);
-const activityError = ref("");
-const recentSummary = ref({});
 const launchCursorBusy = ref(false);
 
 function asString(value) {
@@ -141,30 +138,18 @@ function goAccess(client) {
 }
 
 async function loadActivityDaily() {
-  activityLoading.value = true;
-  activityError.value = "";
-  try {
-    const report = normalizeHomeMetricsReport(await getHomeMetricsReport("all"));
-    activityDaily.value = report.daily;
-  } catch (error) {
-    activityDaily.value = [];
-    activityError.value = toUserError(error);
-  } finally {
-    activityLoading.value = false;
-  }
+  return syncHomeActivity();
 }
 
 async function loadRecentSummary() {
-  try {
-    const report = normalizeHomeMetricsReport(await getHomeMetricsReport("30d"));
-    recentSummary.value = report.summary && typeof report.summary === "object" ? report.summary : {};
-  } catch (_error) {
-    recentSummary.value = {};
-  }
+  return syncHomeRecentSummary();
 }
 
 async function handleRefreshMetrics() {
   const result = await syncHomeMetricsReport();
+  if (result.stale) {
+    return;
+  }
   await loadActivityDaily();
   await loadRecentSummary();
   if (result.ok) {
@@ -176,6 +161,9 @@ async function handleRefreshMetrics() {
 
 async function handleRangeChange(range) {
   const result = await syncHomeMetricsReport(range);
+  if (result.stale) {
+    return;
+  }
   if (!result.ok) showActionError("加载趋势失败", result.error);
 }
 
@@ -242,6 +230,9 @@ async function handleResetMetrics() {
     return;
   }
   const result = await resetHomeMetrics();
+  if (result.stale) {
+    return;
+  }
   await loadActivityDaily();
   await loadRecentSummary();
   if (result.ok) {
@@ -309,8 +300,8 @@ onMounted(() => {
   unsubscribeAdUpdated = Events.On(AD_UPDATED_EVENT, handleAdUpdated);
   void syncAdRuntimeQuietly();
   void syncHomeMetricsReport();
-  void loadActivityDaily();
-  void loadRecentSummary();
+  void syncHomeActivity();
+  void syncHomeRecentSummary();
 });
 
 onBeforeUnmount(() => {
@@ -447,10 +438,10 @@ onBeforeUnmount(() => {
 
     <OverviewMetrics
       :metrics="appState.homeMetrics"
-      :activity-daily="activityDaily"
-      :activity-loading="activityLoading"
-      :activity-error="activityError"
-      :recent-summary="recentSummary"
+      :activity-daily="appState.homeActivityDaily"
+      :activity-loading="appState.homeActivityLoading"
+      :activity-error="appState.homeActivityError"
+      :recent-summary="appState.homeRecentSummary"
       @retry-activity="loadActivityDaily"
       :loading="appState.homeMetricsLoading"
       :resetting="appState.homeMetricsResetting"

@@ -1762,7 +1762,11 @@ responsesScan:
 				}
 			}
 			if strings.TrimSpace(event.Type) == "response.incomplete" {
-				return fail(&ProviderTerminalStatusError{Provider: "openai responses", Status: "incomplete", Message: finishReason})
+				return fail(&ProviderTerminalStatusError{
+					Provider: "openai responses", Status: "incomplete", Message: finishReason,
+					UsagePresent: usagePresent, InputTokens: inputTokens, OutputTokens: outputTokens,
+					CacheReadTokens: cacheReadTokens, CacheWriteTokens: cacheWriteTokens,
+				})
 			}
 			turnFinishedPending = true
 			sawCompletionMarker = true

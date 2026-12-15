@@ -91,6 +91,15 @@ type streamContinuationDecision struct {
 	Reason   string
 }
 
+// streamContinuationPromptBinding 记录一次性续写操作指令绑定的轮次、编号与 provider pass。
+// 绑定只存在于当前活动流内存中；流取消或结束后由 clearStreamContinuationTransientLocked 清空。
+type streamContinuationPromptBinding struct {
+	TurnSeq     int64
+	Index       int
+	ModelCallID string
+	Key         string
+}
+
 func normalizeStreamContinuationSettings(input StreamContinuationSettings) StreamContinuationSettings {
 	output := input
 	if output.MaxPerTurn <= 0 {
@@ -329,7 +338,7 @@ func streamContinuationReminderText(parentText string, parentReasoning string, w
 	return builder.String()
 }
 
-func streamContinuationPromptIdempotencyKey(turnSeq int64, requestID string, index int) string {
+func streamContinuationPromptKey(turnSeq int64, requestID string, index int) string {
 	return strings.Join([]string{
 		"stream_continuation_prompt",
 		strconv.FormatInt(turnSeq, 10),
@@ -338,12 +347,93 @@ func streamContinuationPromptIdempotencyKey(turnSeq int64, requestID string, ind
 	}, ":")
 }
 
-func newStreamContinuationPromptEntry(turnSeq int64, requestID string, index int, parentText string, parentReasoning string, window int) HistoryEntry {
-	context := newPromptContextReminder(promptContextSourceStreamContinuation, streamContinuationReminderText(parentText, parentReasoning, window))
-	context.Persist = true
-	entry := newPromptContextEntry(turnSeq, requestID, context)
-	entry.IdempotencyKey = streamContinuationPromptIdempotencyKey(turnSeq, requestID, index)
-	return entry
+// streamContinuationInstructionMessage 构造唯一的续写操作指令消息。
+// 指令形状与其他 reminder 一致（system_reminder 包裹的 user 消息），且只作为当前请求尾部出现。
+func streamContinuationInstructionMessage(parentText string, parentReasoning string, window int) modeladapter.Message {
+	content := wrapSystemReminder(streamContinuationReminderText(parentText, parentReasoning, window))
+	if strings.TrimSpace(content) == "" {
+		return modeladapter.Message{}
+	}
+	return modeladapter.Message{Role: "user", Content: content}
+}
+
+// applyStreamContinuationInstruction 在 Compile 之后、输出预算之前，为续写 pass 追加一次操作指令。
+// 每次 freshly compiled 请求都重新附加且只附加一次，不使用跨请求标记跳过：
+// 同一轮次的每次 provider pass（含重试）都必须拿到底层请求级指令，不能依赖上一次请求的注入状态。
+// 指令绑定 turn_seq + continuation_index + model_call_id，只进入本次 provider 请求，不写入持久历史；
+// 续写请求同时禁用 tools，避免模型在恢复输出时发起新的工具调用。
+func (service *Service) applyStreamContinuationInstruction(stream *ActiveStream, compiled CompiledConversation, turnSeq int64, modelCallID string) CompiledConversation {
+	if stream == nil {
+		return compiled
+	}
+	stream.mu.Lock()
+	index := stream.ContinuationIndex
+	if index < 1 {
+		stream.mu.Unlock()
+		return compiled
+	}
+	parentText := stream.ContinuationParentText
+	parentReasoning := stream.ContinuationParentReasoning
+	window := stream.ContinuationOverlapWindow
+	requestID := stream.RequestID
+	stream.ContinuationPrompt = streamContinuationPromptBinding{
+		TurnSeq:     turnSeq,
+		Index:       index,
+		ModelCallID: strings.TrimSpace(modelCallID),
+		Key:         streamContinuationPromptKey(turnSeq, requestID, index),
+	}
+	stream.mu.Unlock()
+
+	message := streamContinuationInstructionMessage(parentText, parentReasoning, window)
+	if strings.TrimSpace(message.Content) == "" {
+		return compiled
+	}
+	messages := make([]modeladapter.Message, 0, len(compiled.Messages)+1)
+	messages = append(messages, compiled.Messages...)
+	messages = append(messages, message)
+	compiled.Messages = messages
+	compiled.Tools = nil
+	service.logStreamContinuationEvent(stream, "stream_continuation_prompt_injected", map[string]any{
+		"turn_seq":           turnSeq,
+		"continuation_index": index,
+		"model_call_id":      strings.TrimSpace(modelCallID),
+		"source":             promptContextSourceStreamContinuation,
+		"tools_disabled":     true,
+		"prompt_chars":       len(message.Content),
+	})
+	return compiled
+}
+
+// resetStreamContinuationForNewTurnLocked 在 broker 复用既有流承载新 turn 时清空续写状态。
+// 复用流会沿用上一轮写入的 ContinuationIndex/ContinuationSpawned/ContinuationContinuedFrom 等诊断字段，
+// 若不清空，新轮次会被误判为续写：工具被禁用且尾部被塞入操作指令。
+func resetStreamContinuationForNewTurnLocked(stream *ActiveStream) {
+	if stream == nil {
+		return
+	}
+	stream.ContinuationIndex = 0
+	stream.ContinuationSpawned = false
+	stream.ContinuedFromModelCallID = ""
+	clearStreamContinuationTransientLocked(stream)
+}
+
+// clearStreamContinuationTransientLocked 清理续写瞬时状态。
+// 只在流到达终态时调用，保证取消/结束不残留任何续写指令绑定或断点内容。
+func clearStreamContinuationTransientLocked(stream *ActiveStream) {
+	if stream == nil {
+		return
+	}
+	stream.ContinuationParentText = ""
+	stream.ContinuationParentReasoning = ""
+	stream.ContinuationOverlapWindow = 0
+	stream.ContinuationOverlapResolved = false
+	stream.ContinuationOverlapMismatch = false
+	stream.ContinuationRemainderText = ""
+	stream.ContinuationRemainderReasoning = ""
+	stream.ContinuationNewVisibleBytes = 0
+	stream.ContinuationDeadline = time.Time{}
+	stream.ContinuationAbortReason = ""
+	stream.ContinuationPrompt = streamContinuationPromptBinding{}
 }
 
 func continuationFlushText(continuationIndex int, mismatch bool, accumulated string, remainder string) string {
@@ -467,10 +557,8 @@ func (service *Service) trySpawnStreamContinuation(
 	service.recordModelCallFinal(stream, "partial")
 
 	nextIndex := eval.ContinuationIndex + 1
-	entry := newStreamContinuationPromptEntry(turnSeq, requestID, nextIndex, accumulatedText, accumulatedReasoning, settings.OverlapWindowChars)
-	if _, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{entry}); err != nil {
-		return false, err
-	}
+	// 续写操作指令改为只在续写 pass 的 provider 请求中注入一次，不写入 context.json；
+	// 旧版本遗留的同类条目由 projector 按 source 排除。
 
 	stream.mu.Lock()
 	if stream.ContinuationSpawned || stream.PendingProviderAction == providerActionContinue || isTerminalStreamStatus(stream.Status) {

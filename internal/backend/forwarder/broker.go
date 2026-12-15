@@ -44,6 +44,11 @@ func (broker *StreamBroker) OpenStream(requestID string, conversationID string, 
 	defer broker.mu.Unlock()
 	if existing, ok := broker.streams[normalizedRequestID]; ok {
 		existing.mu.Lock()
+		// 复用既有流承载新 turn（或上一轮已终结）时，必须先清空上一轮的续写诊断字段，
+		// 否则新轮次会被误判为续写：tools 被禁用并在请求尾部追加操作指令。
+		if turnSeq > 0 && (existing.TurnSeq != turnSeq || isTerminalStreamStatus(existing.Status)) {
+			resetStreamContinuationForNewTurnLocked(existing)
+		}
 		existing.ConversationID = strings.TrimSpace(conversationID)
 		existing.TurnSeq = turnSeq
 		existing.ModelID = strings.TrimSpace(modelID)
@@ -374,6 +379,7 @@ func (broker *StreamBroker) Complete(requestID string, terminalCode string, term
 	}
 	broker.stopTerminalCleanupTimerLocked(stream)
 	stream.Status = StreamStatusCompleted
+	clearStreamContinuationTransientLocked(stream)
 	subscriberCount := len(stream.Subscribers)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
@@ -412,6 +418,7 @@ func (broker *StreamBroker) FailEvent(requestID string, event StreamEvent) error
 	}
 	broker.stopTerminalCleanupTimerLocked(stream)
 	stream.Status = StreamStatusFailed
+	clearStreamContinuationTransientLocked(stream)
 	subscriberCount := len(stream.Subscribers)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
@@ -449,6 +456,7 @@ func (broker *StreamBroker) Cancel(requestID string, terminalMessage string) err
 	}
 	stream.ProviderActive = false
 	stream.Status = StreamStatusCanceled
+	clearStreamContinuationTransientLocked(stream)
 	subscriberCount := len(stream.Subscribers)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()

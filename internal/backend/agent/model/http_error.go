@@ -122,6 +122,17 @@ type ProviderTerminalStatusError struct {
 	Status   string
 	Code     string
 	Message  string
+	// UsagePresent 表示 provider 的终态事件里实际携带了 usage。
+	// 仅当为 true 时下方 token 字段才可信；未携带时保持零值并沿用既有 API 形状。
+	UsagePresent bool
+	// InputTokens 是去除 cache read 后的输入 token，语义与 ModelEvent.InputTokens 一致。
+	InputTokens int64
+	// OutputTokens 是输出 token。
+	OutputTokens int64
+	// CacheReadTokens 是显式 cache read token。
+	CacheReadTokens int64
+	// CacheWriteTokens 是显式 cache write token。
+	CacheWriteTokens int64
 }
 
 func (err *ProviderTerminalStatusError) Error() string {
