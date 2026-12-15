@@ -85,9 +85,9 @@ git tag v1.78.0
 git push origin v1.78.0
 ```
 
-- Pushing to `main` / `gateway` builds macOS (arm64 + amd64 DMG and updater tar.gz), Windows (ZIP and NSIS installer) and Linux (updater tar.gz plus deb/rpm), uploaded as workflow artifacts.
+- Pushing to `main` / `gateway` builds macOS (arm64 DMG and updater tar.gz, plus an amd64 updater tar.gz, run as two parallel jobs), Windows (ZIP and NSIS installer) and Linux (updater tar.gz plus deb/rpm), uploaded as workflow artifacts. Release builds no longer produce a macOS amd64 DMG: amd64 can only be cross-compiled on an Apple Silicon runner and costs roughly 13 minutes on its own, while Intel users still receive automatic updates through the tar.gz. Run `task release:build:macos:installers:all` locally when an amd64 DMG is needed.
 - Pushing a `v*` tag publishes those artifacts to GitHub Releases together with a generated `update.json`. The tag must match `v` + `build/config.yml` `info.version`.
-- Build one platform locally with `task release:prepare:macos`, `task release:build:windows:amd64`, `task release:build:windows:installer`, `task release:build:linux:amd64` or `task release:build:linux:installers` (deb/rpm needs `nfpm` installed).
+- Build one platform locally with `task release:prepare:macos` (both arm64 and amd64 DMG plus tar.gz), `task release:prepare:macos:arm64` and `task release:prepare:macos:amd64` (the two parallel CI jobs), `task release:build:windows:amd64`, `task release:build:windows:installer`, `task release:build:linux:amd64` or `task release:build:linux:installers` (deb/rpm needs `nfpm` installed).
 - Tool versions (wails3, Node, yarn, nfpm, protoc plugins) are pinned at the top of `.github/workflows/build.yml`.
 
 ## License

@@ -107,8 +107,20 @@ type streamCommand struct {
 }
 
 type streamCommandEnvelope struct {
-	command streamCommand
-	result  chan error
+	command    streamCommand
+	generation uint64
+	result     chan error
+}
+
+// errStreamCommandSuperseded 表示命令已通过入队校验但执行前流已换代。
+// run 命令需要该错误让 appendSeq 走 Fail/回滚而非误提交；其他命令保持静默忽略。
+var errStreamCommandSuperseded = errors.New("stream command superseded by newer generation")
+
+func supersededCommandResult(command streamCommand) error {
+	if command.Kind == streamCommandRun {
+		return errStreamCommandSuperseded
+	}
+	return nil
 }
 
 func commandKindForIntent(intent InboundIntent) (streamCommandKind, error) {
@@ -275,8 +287,15 @@ func (service *Service) ensureStreamActor(stream *ActiveStream) (chan streamComm
 	if stream.ActorMailbox != nil && stream.ActorDone != nil {
 		mailbox := stream.ActorMailbox
 		done := stream.ActorDone
-		stream.mu.Unlock()
-		return mailbox, done, nil
+		select {
+		case <-done:
+			// 旧 actor 已退出；清掉残留句柄，让新代次创建新 actor。
+			stream.ActorMailbox = nil
+			stream.ActorDone = nil
+		default:
+			stream.mu.Unlock()
+			return mailbox, done, nil
+		}
 	}
 	mailbox := make(chan streamCommandEnvelope, 128)
 	done := make(chan struct{})
@@ -309,6 +328,46 @@ func (service *Service) postStreamCommandWaitContextEnqueue(ctx context.Context,
 	return service.postStreamCommandWaitInternal(ctx, stream, command, false)
 }
 
+func currentStreamGeneration(stream *ActiveStream) uint64 {
+	if stream == nil {
+		return 0
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.Generation
+}
+
+func streamGenerationMatches(stream *ActiveStream, generation uint64) bool {
+	if stream == nil {
+		return false
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.Generation == generation
+}
+
+func streamGenerationMatchesIntentLocked(stream *ActiveStream, intent InboundIntent) bool {
+	if stream == nil {
+		return false
+	}
+	if !intent.streamGenerationBound {
+		return true
+	}
+	return stream.Generation == intent.streamGeneration
+}
+
+func streamIntentGenerationMatches(stream *ActiveStream, intent InboundIntent) bool {
+	if stream == nil {
+		return false
+	}
+	if !intent.streamGenerationBound {
+		return true
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.Generation == intent.streamGeneration
+}
+
 func (service *Service) postStreamCommandWaitInternal(ctx context.Context, stream *ActiveStream, command streamCommand, cancelBeforeEnqueue bool) error {
 	if stream == nil {
 		return nil
@@ -325,10 +384,12 @@ func (service *Service) postStreamCommandWaitInternal(ctx context.Context, strea
 	if err != nil {
 		return err
 	}
+	generation := currentStreamGeneration(stream)
 	result := make(chan error, 1)
 	envelope := streamCommandEnvelope{
-		command: command,
-		result:  result,
+		command:    command,
+		generation: generation,
+		result:     result,
 	}
 	if cancelBeforeEnqueue {
 		if err := ctx.Err(); err != nil {
@@ -375,8 +436,9 @@ func (service *Service) postStreamCommandWaitSettled(ctx context.Context, stream
 		settle(err)
 		return err
 	}
+	generation := currentStreamGeneration(stream)
 	result := make(chan error, 1)
-	envelope := streamCommandEnvelope{command: command, result: result}
+	envelope := streamCommandEnvelope{command: command, generation: generation, result: result}
 	select {
 	case <-done:
 		settle(errProviderLoopInterrupted)
@@ -430,7 +492,7 @@ func (service *Service) postStreamCommandAsync(stream *ActiveStream, command str
 	if err != nil {
 		return err
 	}
-	envelope := streamCommandEnvelope{command: command}
+	envelope := streamCommandEnvelope{command: command, generation: currentStreamGeneration(stream)}
 	select {
 	case <-done:
 		return errProviderLoopInterrupted
@@ -448,21 +510,64 @@ func (service *Service) runStreamActor(stream *ActiveStream, mailbox <-chan stre
 		if !ok {
 			return
 		}
+		// 已出队但尚未执行的命令必须仍属于当前代次；跨代命令直接丢弃，
+		// 避免旧轮取消/旧工具回执/旧元数据污染新轮，也避免被当成协议错误。
+		if !streamGenerationMatches(stream, envelope.generation) {
+			if envelope.result != nil {
+				envelope.result <- supersededCommandResult(envelope.command)
+			}
+			if service.releaseStreamActorIfDone(stream, mailbox, done) {
+				return
+			}
+			continue
+		}
+		// 真正进入 handler 前校验代次；同步点位于第二次校验之后，用于复现
+		// “校验通过后到 handler 写入前 OpenStream 换代”的窗口。
+		if !streamGenerationMatches(stream, envelope.generation) {
+			if envelope.result != nil {
+				envelope.result <- supersededCommandResult(envelope.command)
+			}
+			if service.releaseStreamActorIfDone(stream, mailbox, done) {
+				return
+			}
+			continue
+		}
 		if hook := service.actorCommandTestHook.Load(); hook != nil {
 			(*hook)(stream, envelope.command)
 		}
+		command := envelope.command
+		command.Intent.streamGeneration = envelope.generation
+		command.Intent.streamGenerationBound = true
 		commandStarted := time.Now()
-		err := service.handleStreamCommand(stream, envelope.command)
-		service.observeActorCommandTiming(stream, envelope.command, time.Since(commandStarted), err)
+		err := service.handleStreamCommand(stream, command)
+		service.observeActorCommandTiming(stream, command, time.Since(commandStarted), err)
 		if envelope.result != nil {
 			envelope.result <- err
 		} else if err != nil {
 			_ = service.failStream(stream, "unknown", err)
 		}
-		if shouldStopStreamActor(stream) {
+		if service.releaseStreamActorIfDone(stream, mailbox, done) {
 			return
 		}
 	}
+}
+
+// releaseStreamActorIfDone 在持有流锁时同时判断停止条件并解除当前 actor 句柄，
+// 避免“刚判定终止并退出”与“新代次刚好复用流”之间留下失效 mailbox。
+func (service *Service) releaseStreamActorIfDone(stream *ActiveStream, mailbox <-chan streamCommandEnvelope, done chan struct{}) bool {
+	if stream == nil {
+		return true
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if !shouldStopStreamActorLocked(stream) {
+		return false
+	}
+	if stream.ActorMailbox == mailbox && stream.ActorDone == done {
+		stream.ActorMailbox = nil
+		stream.ActorDone = nil
+	}
+	return true
 }
 
 func shouldStopStreamActor(stream *ActiveStream) bool {
@@ -471,6 +576,13 @@ func shouldStopStreamActor(stream *ActiveStream) bool {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	return shouldStopStreamActorLocked(stream)
+}
+
+func shouldStopStreamActorLocked(stream *ActiveStream) bool {
+	if stream == nil {
+		return true
+	}
 	if isTerminalStreamStatus(stream.Status) {
 		return true
 	}
@@ -558,8 +670,8 @@ func (service *Service) reconcileStream(stream *ActiveStream) error {
 		return nil
 	}
 	providerActive := stream.ProviderActive
-	pendingExecCount := len(stream.PendingExecs)
-	pendingInteractionCount := len(stream.PendingInteractions)
+	pendingExecCount := currentPendingExecCountLocked(stream)
+	pendingInteractionCount := currentPendingInteractionCountLocked(stream)
 	hasPendingCompaction := stream.PendingCompaction != nil
 	action := stream.PendingProviderAction
 	completion := stream.PendingProviderCompletion
@@ -1085,34 +1197,58 @@ func providerProtocolStatus(protocolStatus string) string {
 }
 
 func (service *Service) recordProviderTerminal(stream *ActiveStream) {
-	if service == nil || stream == nil || service.debug == nil {
-		return
+	_ = service.recordProviderTerminalAtGeneration(stream, 0, false)
+}
+
+// recordProviderTerminalAtGeneration 在同一个 stream.mu 临界区内校验代次并登记 provider 终态；
+// 已换代时返回 false 且不写新轮状态、不输出新轮日志。
+func (service *Service) recordProviderTerminalAtGeneration(stream *ActiveStream, generation uint64, bound bool) bool {
+	if service == nil || stream == nil {
+		return false
 	}
 	stream.mu.Lock()
-	if stream.ProviderTerminalRecorded || strings.TrimSpace(stream.CurrentModelCallID) == "" || stream.ProviderStreamStats.Attempt < 1 {
+	if bound && stream.Generation != generation {
 		stream.mu.Unlock()
-		return
+		return false
+	}
+	if service.debug == nil || stream.ProviderTerminalRecorded || strings.TrimSpace(stream.CurrentModelCallID) == "" || stream.ProviderStreamStats.Attempt < 1 {
+		stream.mu.Unlock()
+		return true
 	}
 	stream.ProviderTerminalRecorded = true
 	stats := stream.ProviderStreamStats
 	requestID, conversationID, modelCallID := stream.RequestID, stream.ConversationID, stream.CurrentModelCallID
 	stream.mu.Unlock()
 	service.debug.LogProvider(context.Background(), requestID, conversationID, "provider_stream_finished", providerTerminalFields(modelCallID, stats))
+	return true
 }
 
 func (service *Service) recordModelCallFinal(stream *ActiveStream, businessOutcome string) {
-	if service == nil || stream == nil || service.debug == nil {
-		return
+	_ = service.recordModelCallFinalAtGeneration(stream, businessOutcome, 0, false)
+}
+
+// recordModelCallFinalAtGeneration 在同一个 stream.mu 临界区内校验代次并登记 model_call 终态。
+func (service *Service) recordModelCallFinalAtGeneration(stream *ActiveStream, businessOutcome string, generation uint64, bound bool) bool {
+	if service == nil || stream == nil {
+		return false
 	}
 	businessOutcome = strings.TrimSpace(businessOutcome)
 	if businessOutcome == "" {
 		businessOutcome = "failed"
 	}
 	stream.mu.Lock()
+	if bound && stream.Generation != generation {
+		stream.mu.Unlock()
+		return false
+	}
+	if service.debug == nil {
+		stream.mu.Unlock()
+		return true
+	}
 	modelCallID := strings.TrimSpace(stream.CurrentModelCallID)
 	if modelCallID == "" || stream.ProviderStreamStats.Attempt < 1 {
 		stream.mu.Unlock()
-		return
+		return true
 	}
 	// Check per-model_call_id deduplication map instead of stream-level bool
 	if stream.FinalizedModelCallIDs == nil {
@@ -1120,7 +1256,7 @@ func (service *Service) recordModelCallFinal(stream *ActiveStream, businessOutco
 	}
 	if _, alreadyFinalized := stream.FinalizedModelCallIDs[modelCallID]; alreadyFinalized {
 		stream.mu.Unlock()
-		return
+		return true
 	}
 	stream.FinalizedModelCallIDs[modelCallID] = struct{}{}
 	stream.ProviderStreamStats.ModelCallFinalStatus = businessOutcome
@@ -1131,6 +1267,7 @@ func (service *Service) recordModelCallFinal(stream *ActiveStream, businessOutco
 	fields["status"] = businessOutcome
 	fields["business_outcome"] = businessOutcome
 	service.debug.LogRuntime(context.Background(), requestID, conversationID, "model_call_final", fields)
+	return true
 }
 
 func safeProviderErrorSummary(stats ProviderStreamStats) string {
@@ -1496,7 +1633,7 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		SyntheticThinking: stream.ProviderSyntheticThinkingPublished,
 		HadTool:           hadToolInvocation || terminalToolInvocation,
 		PartialTools:      stream.ProviderStreamStats.PartialToolCount > 0 || stream.ProviderPublishedToolArgs,
-		Pending:           len(stream.PendingExecs) + len(stream.PendingInteractions),
+		Pending:           currentPendingExecCountLocked(stream) + currentPendingInteractionCountLocked(stream),
 		Continuation:      stream.ContinuationIndex > 0 || stream.ContinuationSpawned,
 		AlreadyAttempted:  stream.OverflowRecoveryAttempted,
 		Terminal:          isTerminalStreamStatus(stream.Status),
@@ -1819,7 +1956,10 @@ func hasPendingAwaitingUserInteraction(stream *ActiveStream) bool {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	for _, pending := range stream.PendingInteractions {
+	for key, pending := range stream.PendingInteractions {
+		if !pendingInteractionIsCurrentLocked(stream, key) {
+			continue
+		}
 		if !shouldAutoResumeAfterInteraction(pending) {
 			return true
 		}
@@ -1954,8 +2094,8 @@ func (service *Service) scheduleOrphanCancelActor(requestID string, reason strin
 	stream.mu.Lock()
 	placeholder := strings.TrimSpace(stream.ConversationID) == "" &&
 		!stream.ProviderActive &&
-		len(stream.PendingExecs) == 0 &&
-		len(stream.PendingInteractions) == 0 &&
+		currentPendingExecCountLocked(stream) == 0 &&
+		currentPendingInteractionCountLocked(stream) == 0 &&
 		len(stream.Backlog) == 0
 	terminal := isTerminalStreamStatus(stream.Status)
 	stream.mu.Unlock()
@@ -2018,17 +2158,27 @@ func streamHasInFlightWork(stream *ActiveStream) bool {
 	if stream.PendingProviderAction != providerActionNone {
 		return true
 	}
-	return len(stream.PendingExecs) > 0 || len(stream.PendingInteractions) > 0
+	return currentPendingExecCountLocked(stream) > 0 || currentPendingInteractionCountLocked(stream) > 0
 }
 
 func (service *Service) setTurnPhase(stream *ActiveStream, phase TurnPhase) {
+	_ = service.setTurnPhaseAtGeneration(stream, phase, 0, false)
+}
+
+// setTurnPhaseAtGeneration 在同一个 stream.mu 临界区内校验代次并写 phase。
+func (service *Service) setTurnPhaseAtGeneration(stream *ActiveStream, phase TurnPhase, generation uint64, bound bool) bool {
 	if stream == nil {
-		return
+		return false
 	}
 	stream.mu.Lock()
+	if bound && stream.Generation != generation {
+		stream.mu.Unlock()
+		return false
+	}
 	stream.Phase = phase
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
+	return true
 }
 
 func rememberPendingProviderCompletion(stream *ActiveStream, completion pendingTurnCompletion) {
@@ -2094,11 +2244,21 @@ func completionDispositionForExternalResults(finishReason string, forceComplete 
 }
 
 func clearPendingProviderCompletion(stream *ActiveStream) {
+	_ = clearPendingProviderCompletionAtGeneration(stream, 0, false)
+}
+
+// clearPendingProviderCompletionAtGeneration 在同一个 stream.mu 临界区内校验代次并清理待完成状态。
+func clearPendingProviderCompletionAtGeneration(stream *ActiveStream, generation uint64, bound bool) bool {
 	if stream == nil {
-		return
+		return false
 	}
 	stream.mu.Lock()
+	if bound && stream.Generation != generation {
+		stream.mu.Unlock()
+		return false
+	}
 	stream.PendingProviderCompletion = nil
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
+	return true
 }

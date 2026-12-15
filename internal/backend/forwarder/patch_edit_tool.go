@@ -187,7 +187,7 @@ func (service *Service) startHiddenPatchEditRead(stream *ActiveStream, toolCallI
 	pendingExec.ExecKind = patchEditReadExecKindName
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.mu.Unlock()
 	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
 		return err
@@ -240,7 +240,7 @@ func (service *Service) startHiddenPatchEditWrite(stream *ActiveStream, toolCall
 	pendingExec.ExecKind = patchEditWriteExecKindName
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.mu.Unlock()
 	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
 		return err
@@ -277,7 +277,7 @@ func (service *Service) startHiddenPatchEditPostRead(stream *ActiveStream, toolC
 	pendingExec.ExecKind = patchEditPostReadExecKindName
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.mu.Unlock()
 	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
 		return err
@@ -428,8 +428,8 @@ func patchEditPathHasInFlightOperation(stream *ActiveStream, key string) bool {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	for _, pending := range stream.PendingExecs {
-		if !isHiddenPatchEditExecKind(pending.ExecKind) {
+	for itemKey, pending := range stream.PendingExecs {
+		if !pendingExecIsCurrentLocked(stream, itemKey) || !isHiddenPatchEditExecKind(pending.ExecKind) {
 			continue
 		}
 		payload, err := decodePendingPatchEditPayload(pending.ArgsJSON)

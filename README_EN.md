@@ -224,10 +224,10 @@ This repository no longer synchronizes with the original upstream repository. `m
 
 Installers are built by [GitHub Actions](.github/workflows/build.yml) on hosted macOS, Windows, and Linux runners, rather than uploaded manually from local builds:
 
-- Pushing to `main` or `gateway` builds macOS (DMG + tar.gz), Windows (ZIP + NSIS installer), and Linux (tar.gz + deb + rpm), with outputs stored as Actions artifacts.
+- Pushing to `main` or `gateway` builds macOS (arm64 DMG and tar.gz, plus an amd64 tar.gz, as two parallel jobs), Windows (ZIP + NSIS installer), and Linux (tar.gz + deb + rpm), with outputs stored as Actions artifacts. Release builds no longer produce a macOS amd64 DMG; Intel users still get automatic updates via the amd64 tar.gz, and `task release:build:macos:installers:all` produces one locally if needed.
 - Pushing a `v*` tag publishes the three-platform builds and a generated `update.json` to Releases after all builds pass. The tag must equal `v` plus `info.version` in `build/config.yml`.
 
-For local checks of one platform, use `task release:prepare:macos`, `task release:build:windows:amd64`, `task release:build:windows:installer`, `task release:build:linux:amd64`, or `task release:build:linux:installers`. See the build and release section in [`CONTRIBUTING_EN.md`](./CONTRIBUTING_EN.md) for full instructions.
+For local checks of one platform, use `task release:prepare:macos`, `task release:prepare:macos:arm64`, `task release:prepare:macos:amd64`, `task release:build:windows:amd64`, `task release:build:windows:installer`, `task release:build:linux:amd64`, or `task release:build:linux:installers`. See the build and release section in [`CONTRIBUTING_EN.md`](./CONTRIBUTING_EN.md) for full instructions.
 
 ## Compatibility and limits
 

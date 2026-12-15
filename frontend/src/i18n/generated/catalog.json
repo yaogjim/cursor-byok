@@ -193,7 +193,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 661,
+          "line": 714,
           "column": 21
         }
       ]
@@ -231,6 +231,18 @@
           "file": "src/views/UnsupportedClientPanel.vue",
           "line": 60,
           "column": 26
+        }
+      ]
+    },
+    "0448ca910bb2a5ef": {
+      "source": "磁盘存在重复的模型标识，无法唯一定位目标模型",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/state/appState.js",
+          "line": 2202,
+          "column": 36
         }
       ]
     },
@@ -294,12 +306,12 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 808,
+          "line": 861,
           "column": 15
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 822,
+          "line": 875,
           "column": 15
         }
       ]
@@ -316,18 +328,6 @@
         }
       ]
     },
-    "069d0701453c22a9": {
-      "source": "缓存命中率 ·",
-      "kind": "text",
-      "placeholders": 0,
-      "refs": [
-        {
-          "file": "src/components/home/OverviewMetrics.vue",
-          "line": 400,
-          "column": 21
-        }
-      ]
-    },
     "06b4eba5701046b4": {
       "source": "· 请求",
       "kind": "text",
@@ -335,7 +335,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 524,
+          "line": 525,
           "column": 20
         }
       ]
@@ -470,7 +470,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 632,
+          "line": 685,
           "column": 9
         },
         {
@@ -528,7 +528,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 503,
+          "line": 504,
           "column": 19
         }
       ]
@@ -598,7 +598,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 191,
+          "line": 192,
           "column": 21
         }
       ]
@@ -673,7 +673,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1118,
+          "line": 1171,
           "column": 81
         }
       ]
@@ -757,7 +757,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 204,
+          "line": 205,
           "column": 21
         }
       ]
@@ -769,7 +769,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 207,
+          "line": 208,
           "column": 5
         }
       ]
@@ -793,12 +793,12 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 428,
+          "line": 429,
           "column": 37
         },
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 447,
+          "line": 448,
           "column": 1
         }
       ]
@@ -822,7 +822,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 511,
+          "line": 564,
           "column": 34
         }
       ]
@@ -834,7 +834,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 480,
+          "line": 481,
           "column": 19
         }
       ]
@@ -856,11 +856,6 @@
       "kind": "text",
       "placeholders": 0,
       "refs": [
-        {
-          "file": "src/components/charts/HomeTrendChart.vue",
-          "line": 106,
-          "column": 14
-        },
         {
           "file": "src/components/RequestListPanel.vue",
           "line": 301,
@@ -923,7 +918,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1099,
+          "line": 1152,
           "column": 81
         }
       ]
@@ -964,7 +959,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 192,
+          "line": 193,
           "column": 24
         }
       ]
@@ -978,6 +973,18 @@
           "file": "src/state/configProjection.js",
           "line": 482,
           "column": 12
+        }
+      ]
+    },
+    "1636d51192f811a8": {
+      "source": "缓存命中率（默认口径）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/charts/HomeTrendChart.vue",
+          "line": 106,
+          "column": 14
         }
       ]
     },
@@ -1128,7 +1135,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1028,
+          "line": 1081,
           "column": 25
         }
       ]
@@ -1152,7 +1159,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 958,
+          "line": 1011,
           "column": 75
         }
       ]
@@ -1176,7 +1183,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 743,
+          "line": 796,
           "column": 15
         }
       ]
@@ -1188,7 +1195,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1023,
+          "line": 1076,
           "column": 81
         }
       ]
@@ -1272,7 +1279,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 518,
+          "line": 519,
           "column": 33
         }
       ]
@@ -1366,7 +1373,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 832,
+          "line": 885,
           "column": 21
         },
         {
@@ -1448,7 +1455,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2318,
+          "line": 2457,
           "column": 32
         }
       ]
@@ -1481,6 +1488,11 @@
         {
           "file": "src/state/appState.js",
           "line": 2105,
+          "column": 32
+        },
+        {
+          "file": "src/state/appState.js",
+          "line": 2174,
           "column": 32
         }
       ]
@@ -1569,7 +1581,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 205,
+          "line": 206,
           "column": 5
         }
       ]
@@ -1687,7 +1699,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1125,
+          "line": 1178,
           "column": 1
         }
       ]
@@ -1808,7 +1820,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 209,
+          "line": 210,
           "column": 29
         }
       ]
@@ -1849,8 +1861,8 @@
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1169,
-          "column": 91
+          "line": 1222,
+          "column": 111
         },
         {
           "file": "src/components/SubscriptionAuthPanel.vue",
@@ -1904,7 +1916,7 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 2737,
+          "line": 2876,
           "column": 17
         },
         {
@@ -2013,7 +2025,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 211,
+          "line": 212,
           "column": 23
         }
       ]
@@ -2049,7 +2061,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1157,
+          "line": 1210,
           "column": 13
         }
       ]
@@ -2155,7 +2167,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 221,
+          "line": 222,
           "column": 5
         }
       ]
@@ -2266,7 +2278,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 919,
+          "line": 972,
           "column": 21
         },
         {
@@ -2464,7 +2476,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 370,
+          "line": 371,
           "column": 21
         }
       ]
@@ -2524,7 +2536,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1104,
+          "line": 1157,
           "column": 25
         }
       ]
@@ -2702,7 +2714,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 618,
+          "line": 671,
           "column": 11
         },
         {
@@ -2763,7 +2775,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 473,
+          "line": 474,
           "column": 1
         }
       ]
@@ -2874,7 +2886,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 219,
+          "line": 220,
           "column": 5
         }
       ]
@@ -2951,7 +2963,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 408,
+          "line": 409,
           "column": 23
         }
       ]
@@ -3002,7 +3014,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 124,
+          "line": 125,
           "column": 65
         }
       ]
@@ -3014,12 +3026,12 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 675,
+          "line": 728,
           "column": 21
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 680,
+          "line": 733,
           "column": 15
         }
       ]
@@ -3067,7 +3079,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 208,
+          "line": 209,
           "column": 26
         }
       ]
@@ -3108,7 +3120,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 396,
+          "line": 397,
           "column": 34
         }
       ]
@@ -3144,7 +3156,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 526,
+          "line": 527,
           "column": 20
         }
       ]
@@ -3216,7 +3228,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 742,
+          "line": 795,
           "column": 15
         }
       ]
@@ -3288,7 +3300,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 214,
+          "line": 215,
           "column": 5
         }
       ]
@@ -3430,7 +3442,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 200,
+          "line": 201,
           "column": 23
         }
       ]
@@ -3490,7 +3502,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 511,
+          "line": 564,
           "column": 41
         }
       ]
@@ -3514,7 +3526,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 698,
+          "line": 751,
           "column": 1
         }
       ]
@@ -3615,7 +3627,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2736,
+          "line": 2875,
           "column": 18
         }
       ]
@@ -3627,12 +3639,12 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 802,
+          "line": 855,
           "column": 21
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 816,
+          "line": 869,
           "column": 21
         }
       ]
@@ -3673,7 +3685,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2339,
+          "line": 2478,
           "column": 32
         }
       ]
@@ -3834,7 +3846,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 203,
+          "line": 204,
           "column": 5
         }
       ]
@@ -3892,7 +3904,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 194,
+          "line": 195,
           "column": 24
         }
       ]
@@ -4039,7 +4051,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2688,
+          "line": 2827,
           "column": 56
         }
       ]
@@ -4131,7 +4143,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 515,
+          "line": 516,
           "column": 1
         }
       ]
@@ -4215,7 +4227,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 518,
+          "line": 519,
           "column": 96
         }
       ]
@@ -4355,12 +4367,12 @@
         },
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 245,
+          "line": 246,
           "column": 55
         },
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 248,
+          "line": 249,
           "column": 54
         },
         {
@@ -4387,12 +4399,12 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 382,
+          "line": 383,
           "column": 21
         },
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 385,
+          "line": 386,
           "column": 16
         }
       ]
@@ -4578,7 +4590,7 @@
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 161,
+          "line": 162,
           "column": 54
         }
       ]
@@ -4590,8 +4602,20 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 598,
+          "line": 651,
           "column": 38
+        }
+      ]
+    },
+    "680d865ef8e77281": {
+      "source": "页面存在重复的模型标识，无法唯一定位目标模型",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/state/appState.js",
+          "line": 2184,
+          "column": 36
         }
       ]
     },
@@ -4672,7 +4696,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 693,
+          "line": 746,
           "column": 15
         }
       ]
@@ -4841,7 +4865,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 216,
+          "line": 217,
           "column": 5
         }
       ]
@@ -4865,12 +4889,12 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2764,
+          "line": 2903,
           "column": 32
         },
         {
           "file": "src/state/appState.js",
-          "line": 2784,
+          "line": 2923,
           "column": 32
         }
       ]
@@ -4906,7 +4930,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 464,
+          "line": 517,
           "column": 12
         }
       ]
@@ -4976,18 +5000,6 @@
         }
       ]
     },
-    "72f6c3525c0192a7": {
-      "source": "开启后把缓存创建纳入分母",
-      "kind": "text",
-      "placeholders": 0,
-      "refs": [
-        {
-          "file": "src/components/home/OverviewMetrics.vue",
-          "line": 407,
-          "column": 23
-        }
-      ]
-    },
     "730da9b0a4b60a1d": {
       "source": "重置统计",
       "kind": "text",
@@ -4995,7 +5007,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 382,
+          "line": 383,
           "column": 21
         }
       ]
@@ -5031,7 +5043,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2217,
+          "line": 2356,
           "column": 14
         }
       ]
@@ -5043,7 +5055,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 202,
+          "line": 203,
           "column": 5
         }
       ]
@@ -5079,7 +5091,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 990,
+          "line": 1043,
           "column": 25
         }
       ]
@@ -5167,7 +5179,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1166,
+          "line": 1219,
           "column": 55
         }
       ]
@@ -5273,12 +5285,12 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 633,
+          "line": 686,
           "column": 18
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 633,
+          "line": 686,
           "column": 18
         }
       ]
@@ -5307,7 +5319,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 950,
+          "line": 1003,
           "column": 13
         }
       ]
@@ -5384,7 +5396,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 187,
+          "line": 188,
           "column": 16
         }
       ]
@@ -5408,7 +5420,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 935,
+          "line": 988,
           "column": 13
         },
         {
@@ -5457,7 +5469,7 @@
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1171,
+          "line": 1224,
           "column": 14
         },
         {
@@ -5547,7 +5559,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 856,
+          "line": 909,
           "column": 21
         }
       ]
@@ -5619,12 +5631,12 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 603,
+          "line": 656,
           "column": 17
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 607,
+          "line": 660,
           "column": 13
         },
         {
@@ -5806,7 +5818,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 687,
+          "line": 740,
           "column": 21
         }
       ]
@@ -5818,7 +5830,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 198,
+          "line": 199,
           "column": 18
         }
       ]
@@ -5854,7 +5866,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 525,
+          "line": 526,
           "column": 20
         }
       ]
@@ -5926,7 +5938,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 752,
+          "line": 805,
           "column": 25
         }
       ]
@@ -5962,7 +5974,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 457,
+          "line": 510,
           "column": 12
         }
       ]
@@ -5974,7 +5986,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 311,
+          "line": 312,
           "column": 54
         }
       ]
@@ -6145,8 +6157,20 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 193,
+          "line": 194,
           "column": 20
+        }
+      ]
+    },
+    "8be98e8f727ec51b": {
+      "source": "适用范围：此开关仅影响本页概况卡片的缓存命中率；趋势图、近 30 天摘要和请求列表固定使用默认口径（不计缓存创建）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/home/OverviewMetrics.vue",
+          "line": 174,
+          "column": 5
         }
       ]
     },
@@ -6210,7 +6234,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 184,
+          "line": 185,
           "column": 5
         }
       ]
@@ -6330,8 +6354,20 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 202,
+          "line": 203,
           "column": 26
+        }
+      ]
+    },
+    "905be7ad73d7d88e": {
+      "source": "保存后未能定位目标模型，请刷新后重试",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/state/appState.js",
+          "line": 2247,
+          "column": 34
         }
       ]
     },
@@ -6383,7 +6419,7 @@
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1174,
+          "line": 1227,
           "column": 14
         },
         {
@@ -6439,12 +6475,12 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 428,
+          "line": 429,
           "column": 85
         },
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 451,
+          "line": 452,
           "column": 1
         }
       ]
@@ -6514,7 +6550,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 735,
+          "line": 788,
           "column": 21
         }
       ]
@@ -6591,7 +6627,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 218,
+          "line": 219,
           "column": 5
         }
       ]
@@ -6627,12 +6663,12 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2673,
+          "line": 2812,
           "column": 32
         },
         {
           "file": "src/state/appState.js",
-          "line": 2747,
+          "line": 2886,
           "column": 32
         }
       ]
@@ -6680,7 +6716,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 409,
+          "line": 410,
           "column": 23
         }
       ]
@@ -6728,7 +6764,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 182,
+          "line": 183,
           "column": 5
         }
       ]
@@ -6764,7 +6800,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 786,
+          "line": 839,
           "column": 21
         }
       ]
@@ -6875,7 +6911,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 428,
+          "line": 429,
           "column": 137
         }
       ]
@@ -6887,7 +6923,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 190,
+          "line": 191,
           "column": 5
         }
       ]
@@ -7017,7 +7053,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1174,
+          "line": 1227,
           "column": 14
         }
       ]
@@ -7041,7 +7077,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2266,
+          "line": 2405,
           "column": 14
         },
         {
@@ -7087,7 +7123,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 938,
+          "line": 991,
           "column": 73
         }
       ]
@@ -7147,7 +7183,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 199,
+          "line": 200,
           "column": 25
         }
       ]
@@ -7159,7 +7195,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 656,
+          "line": 709,
           "column": 48
         }
       ]
@@ -7212,7 +7248,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1171,
+          "line": 1224,
           "column": 14
         }
       ]
@@ -7301,7 +7337,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1166,
+          "line": 1219,
           "column": 12
         }
       ]
@@ -7313,7 +7349,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1128,
+          "line": 1181,
           "column": 72
         }
       ]
@@ -7325,7 +7361,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 722,
+          "line": 775,
           "column": 21
         }
       ]
@@ -7494,6 +7530,18 @@
         }
       ]
     },
+    "ac677d37297fe933": {
+      "source": "仅影响本页概况卡片；趋势图、近 30 天摘要和请求列表按默认口径计算",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/home/OverviewMetrics.vue",
+          "line": 408,
+          "column": 23
+        }
+      ]
+    },
     "ad10bbb40992b3b6": {
       "source": "默认：{0}",
       "kind": "template",
@@ -7631,7 +7679,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2801,
+          "line": 2940,
           "column": 32
         }
       ]
@@ -7643,7 +7691,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2644,
+          "line": 2783,
           "column": 32
         }
       ]
@@ -7667,7 +7715,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 217,
+          "line": 218,
           "column": 5
         }
       ]
@@ -7730,12 +7778,12 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 2676,
+          "line": 2815,
           "column": 32
         },
         {
           "file": "src/state/appState.js",
-          "line": 2767,
+          "line": 2906,
           "column": 32
         },
         {
@@ -7752,7 +7800,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 970,
+          "line": 1023,
           "column": 1
         }
       ]
@@ -7800,7 +7848,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 198,
+          "line": 199,
           "column": 5
         }
       ]
@@ -7841,6 +7889,18 @@
         }
       ]
     },
+    "b6b1a194d3d395cf": {
+      "source": "目标模型配置已不存在，请刷新后重试",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/state/appState.js",
+          "line": 2199,
+          "column": 36
+        }
+      ]
+    },
     "b71a1380d98e5d2c": {
       "source": "腾讯接口",
       "kind": "text",
@@ -7860,7 +7920,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 741,
+          "line": 794,
           "column": 15
         }
       ]
@@ -7872,7 +7932,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 195,
+          "line": 196,
           "column": 19
         }
       ]
@@ -7884,7 +7944,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 727,
+          "line": 780,
           "column": 15
         }
       ]
@@ -7896,7 +7956,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 965,
+          "line": 1018,
           "column": 21
         }
       ]
@@ -7908,7 +7968,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 704,
+          "line": 757,
           "column": 21
         }
       ]
@@ -7954,7 +8014,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1009,
+          "line": 1062,
           "column": 25
         }
       ]
@@ -8026,7 +8086,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 761,
+          "line": 814,
           "column": 21
         }
       ]
@@ -8062,7 +8122,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 370,
+          "line": 371,
           "column": 21
         }
       ]
@@ -8122,7 +8182,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 181,
+          "line": 182,
           "column": 5
         }
       ]
@@ -8158,7 +8218,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 205,
+          "line": 206,
           "column": 20
         }
       ]
@@ -8194,7 +8254,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1042,
+          "line": 1095,
           "column": 81
         }
       ]
@@ -8206,7 +8266,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 435,
+          "line": 436,
           "column": 19
         }
       ]
@@ -8230,7 +8290,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 206,
+          "line": 207,
           "column": 19
         }
       ]
@@ -8401,7 +8461,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 201,
+          "line": 202,
           "column": 28
         }
       ]
@@ -8449,7 +8509,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1061,
+          "line": 1114,
           "column": 81
         }
       ]
@@ -8490,7 +8550,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1004,
+          "line": 1057,
           "column": 81
         }
       ]
@@ -8514,7 +8574,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 775,
+          "line": 828,
           "column": 21
         }
       ]
@@ -8526,7 +8586,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1047,
+          "line": 1100,
           "column": 25
         }
       ]
@@ -8538,7 +8598,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 716,
+          "line": 769,
           "column": 48
         },
         {
@@ -8548,17 +8608,17 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 2238,
+          "line": 2377,
           "column": 28
         },
         {
           "file": "src/state/appState.js",
-          "line": 2240,
+          "line": 2379,
           "column": 38
         },
         {
           "file": "src/state/appState.js",
-          "line": 2274,
+          "line": 2413,
           "column": 93
         },
         {
@@ -8643,7 +8703,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 183,
+          "line": 184,
           "column": 5
         }
       ]
@@ -8667,7 +8727,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 385,
+          "line": 386,
           "column": 16
         }
       ]
@@ -8696,6 +8756,18 @@
         }
       ]
     },
+    "ccbd44595e84549b": {
+      "source": "概况缓存命中率 ·",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/home/OverviewMetrics.vue",
+          "line": 401,
+          "column": 21
+        }
+      ]
+    },
     "cd7ca5fb221e1c53": {
       "source": "{0}不能为空",
       "kind": "template",
@@ -8715,7 +8787,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2735,
+          "line": 2874,
           "column": 14
         }
       ]
@@ -8869,7 +8941,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 190,
+          "line": 191,
           "column": 11
         }
       ]
@@ -8881,7 +8953,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1066,
+          "line": 1119,
           "column": 25
         }
       ]
@@ -8893,7 +8965,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2192,
+          "line": 2331,
           "column": 14
         },
         {
@@ -8992,7 +9064,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 895,
+          "line": 948,
           "column": 21
         },
         {
@@ -9079,7 +9151,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 512,
+          "line": 565,
           "column": 10
         }
       ]
@@ -9127,7 +9199,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 797,
+          "line": 850,
           "column": 48
         }
       ]
@@ -9156,7 +9228,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 871,
+          "line": 924,
           "column": 21
         },
         {
@@ -9185,7 +9257,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 767,
+          "line": 820,
           "column": 15
         }
       ]
@@ -9226,7 +9298,7 @@
         },
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 406,
+          "line": 407,
           "column": 23
         }
       ]
@@ -9250,7 +9322,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1152,
+          "line": 1205,
           "column": 19
         },
         {
@@ -9392,7 +9464,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1080,
+          "line": 1133,
           "column": 81
         }
       ]
@@ -9428,7 +9500,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1166,
+          "line": 1219,
           "column": 12
         }
       ]
@@ -9452,7 +9524,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 196,
+          "line": 197,
           "column": 22
         }
       ]
@@ -9529,7 +9601,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 521,
+          "line": 522,
           "column": 13
         }
       ]
@@ -9541,7 +9613,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 200,
+          "line": 201,
           "column": 5
         }
       ]
@@ -9589,7 +9661,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 189,
+          "line": 190,
           "column": 12
         }
       ]
@@ -9618,7 +9690,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 461,
+          "line": 462,
           "column": 19
         }
       ]
@@ -9726,7 +9798,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 186,
+          "line": 187,
           "column": 12
         }
       ]
@@ -9738,7 +9810,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 197,
+          "line": 198,
           "column": 26
         }
       ]
@@ -9750,7 +9822,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 210,
+          "line": 211,
           "column": 29
         }
       ]
@@ -9762,7 +9834,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 204,
+          "line": 205,
           "column": 5
         }
       ]
@@ -9880,12 +9952,12 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2693,
+          "line": 2832,
           "column": 53
         },
         {
           "file": "src/state/appState.js",
-          "line": 2704,
+          "line": 2843,
           "column": 55
         }
       ]
@@ -9909,7 +9981,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 124,
+          "line": 125,
           "column": 32
         }
       ]
@@ -9921,7 +9993,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 213,
+          "line": 214,
           "column": 5
         }
       ]
@@ -10106,7 +10178,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 944,
+          "line": 997,
           "column": 19
         }
       ]
@@ -10253,7 +10325,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 188,
+          "line": 189,
           "column": 12
         }
       ]
@@ -10316,7 +10388,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 212,
+          "line": 213,
           "column": 16
         }
       ]
@@ -10340,7 +10412,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 1085,
+          "line": 1138,
           "column": 25
         }
       ]
@@ -10424,7 +10496,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 192,
+          "line": 193,
           "column": 5
         }
       ]
@@ -10448,27 +10520,27 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 840,
+          "line": 893,
           "column": 21
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 879,
+          "line": 932,
           "column": 21
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 903,
+          "line": 956,
           "column": 21
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 927,
+          "line": 980,
           "column": 21
         },
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 979,
+          "line": 1032,
           "column": 21
         }
       ]
@@ -10664,7 +10736,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 523,
+          "line": 524,
           "column": 41
         },
         {
@@ -10681,7 +10753,7 @@
       "refs": [
         {
           "file": "src/components/home/OverviewMetrics.vue",
-          "line": 179,
+          "line": 180,
           "column": 5
         }
       ]
@@ -10746,7 +10818,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 203,
+          "line": 204,
           "column": 18
         }
       ]
@@ -10865,7 +10937,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 207,
+          "line": 208,
           "column": 26
         }
       ]
@@ -10935,7 +11007,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 2734,
+          "line": 2873,
           "column": 12
         }
       ]
@@ -10947,7 +11019,7 @@
       "refs": [
         {
           "file": "src/components/ModelEditor.vue",
-          "line": 984,
+          "line": 1037,
           "column": 1
         }
       ]

@@ -16,7 +16,7 @@ func writeShardBody(t *testing.T, store *Store, at time.Time, body string) strin
 	if err := os.MkdirAll(store.Dir(), 0o700); err != nil {
 		t.Fatalf("create shard dir: %v", err)
 	}
-	path := filepath.Join(store.Dir(), shardName(at))
+	path := filepath.Join(store.Dir(), shardName(at, store.loc))
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write shard: %v", err)
 	}

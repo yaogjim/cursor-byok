@@ -98,6 +98,7 @@ if (!draft.type) {
   draft.type = "openai";
 }
 const editorBaseline = ref(JSON.stringify(normalizeModelAdapter(draft)));
+const operationPending = ref(false);
 const lastTestAdapterID = ref("");
 const localTestFailure = ref("");
 const availableModelIDs = ref(draft.modelID ? [draft.modelID] : []);
@@ -277,42 +278,74 @@ async function persistDraft() {
   const singleCheck = validateModelAdapters([adapter], { allAdapters: appState.modelAdapters });
   if (singleCheck) {
     message(singleCheck, { tone: "error" });
-    return { ok: false, error: singleCheck, adapter: null };
+    return { ok: false, error: singleCheck, adapter: null, hasPendingDraft: false };
   }
 
   const result = await saveModelAdapterAt(editorIndex.value, adapter);
   if (!result.ok) {
     message(result.error, { tone: "error" });
-    return { ok: false, error: result.error, adapter: null };
+    return { ok: false, error: result.error, adapter: null, hasPendingDraft: false };
   }
 
   if (typeof result.index === "number") {
     editorIndex.value = result.index;
   }
-  if (result.adapter) {
-    Object.assign(draft, normalizeModelAdapter(result.adapter));
-  } else {
-    Object.assign(draft, adapter);
+  const savedAdapter = result.adapter ? normalizeModelAdapter(result.adapter) : normalizeModelAdapter(adapter);
+  const currentDraft = normalizeModelAdapter(draft);
+  const draftChangedDuringSave = JSON.stringify(currentDraft) !== JSON.stringify(adapter);
+  if (!draftChangedDuringSave) {
+    Object.assign(draft, savedAdapter);
+    editorBaseline.value = JSON.stringify(normalizeModelAdapter(draft));
+    setModelsEditorDraftDirty(false);
+    return {
+      ok: true,
+      error: "",
+      adapter: savedAdapter,
+      draftChangedDuringSave: false,
+      hasPendingDraft: false,
+    };
   }
-  editorBaseline.value = JSON.stringify(normalizeModelAdapter(draft));
-  setModelsEditorDraftDirty(false);
+
+  // 保存期间有后续输入：保留草稿，只合并服务端生成的标识字段并更新已保存基线。
+  if (String(currentDraft.id || "") === String(adapter.id || "")) {
+    draft.id = savedAdapter.id;
+  }
+  draft.sort = savedAdapter.sort;
+  if (JSON.stringify(currentDraft.providerFallback) === JSON.stringify(adapter.providerFallback)) {
+    draft.providerFallback = JSON.parse(JSON.stringify(savedAdapter.providerFallback));
+  }
+  editorBaseline.value = JSON.stringify(savedAdapter);
+  const hasPendingDraft = JSON.stringify(normalizeModelAdapter(draft)) !== JSON.stringify(savedAdapter);
+  setModelsEditorDraftDirty(hasPendingDraft);
   return {
     ok: true,
     error: "",
-    adapter: result.adapter ? normalizeModelAdapter(result.adapter) : normalizeModelAdapter(adapter),
+    adapter: savedAdapter,
+    draftChangedDuringSave: true,
+    hasPendingDraft,
   };
 }
 
 async function handleSave() {
-  const result = await persistDraft();
-  if (!result.ok) {
+  if (operationPending.value) {
     return;
   }
-  if (isLogicalRoutingAdapter(result.adapter)) {
-    message(LOGICAL_ROUTING_RUNTIME_VERIFY_HINT);
+  operationPending.value = true;
+  try {
+    const result = await persistDraft();
+    if (!result.ok) {
+      return;
+    }
+    if (isLogicalRoutingAdapter(result.adapter)) {
+      message(LOGICAL_ROUTING_RUNTIME_VERIFY_HINT);
+    }
+    emit("saved", result.adapter);
+    if (!result.hasPendingDraft) {
+      emit("close");
+    }
+  } finally {
+    operationPending.value = false;
   }
-  emit("saved", result.adapter);
-  emit("close");
 }
 
 function handleCancel() {
@@ -330,8 +363,15 @@ function handleModelTypeChange(type) {
 }
 
 async function handleTest() {
-  localTestFailure.value = "";
+  if (operationPending.value) {
+    return;
+  }
+  operationPending.value = true;
+  let testedAdapter = null;
+  let previousTestResult = null;
+  let expectedRequestHash = "";
   try {
+    localTestFailure.value = "";
     const saved = await persistDraft();
     if (!saved.ok || !saved.adapter) {
       return;
@@ -341,17 +381,30 @@ async function handleTest() {
       emit("saved", saved.adapter);
       return;
     }
+    testedAdapter = saved.adapter;
+    expectedRequestHash = buildModelAdapterTestRequestHash(saved.adapter);
+    previousTestResult = getModelAdapterTestResult(saved.adapter);
     const result = await runModelAdapterTest(saved.adapter);
     if (result?.adapterID) {
       lastTestAdapterID.value = result.adapterID;
     }
   } catch (error) {
-    const latest = getModelAdapterTestResult(draft);
-    if (latest?.adapterID) {
-      lastTestAdapterID.value = latest.adapterID;
+    const latest = testedAdapter ? getModelAdapterTestResult(testedAdapter) : null;
+    const currentResult = testedAdapter &&
+      latest &&
+      latest.adapterID &&
+      latest !== previousTestResult &&
+      latest.status !== "running" &&
+      (!latest.requestHash || !expectedRequestHash || latest.requestHash === expectedRequestHash)
+      ? latest
+      : null;
+    if (currentResult) {
+      lastTestAdapterID.value = currentResult.adapterID;
       return;
     }
     localTestFailure.value = toUserError(error);
+  } finally {
+    operationPending.value = false;
   }
 }
 
@@ -1166,11 +1219,11 @@ watch(
         {{ draft.enabled !== false ? "已启用" : "已停用" }} · 保存后生效
       </span>
       <div class="ml-auto flex shrink-0 items-center gap-2">
-        <Button variant="default" :disabled="appState.configSaving" @click="handleCancel">取消</Button>
-        <Button variant="default" :disabled="isCurrentConfigTesting || appState.configSaving" @click="handleTest">
+        <Button variant="default" :disabled="operationPending || appState.configSaving" @click="handleCancel">取消</Button>
+        <Button variant="default" :disabled="operationPending || isCurrentConfigTesting || appState.configSaving" @click="handleTest">
           {{ isCurrentConfigTesting ? "测试中..." : "保存并测试" }}
         </Button>
-        <Button variant="primary" :disabled="appState.configSaving" @click="handleSave">
+        <Button variant="primary" :disabled="operationPending || appState.configSaving" @click="handleSave">
           {{ appState.configSaving ? "保存中..." : "保存" }}
         </Button>
       </div>

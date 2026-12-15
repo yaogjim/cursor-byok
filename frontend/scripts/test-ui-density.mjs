@@ -230,6 +230,9 @@ for (const hex of ["#3B82F6", "#10B981", "#F59E0B", "#06B6D4", "#8B5CF6"]) {
   assert(!trendChart.includes(hex), `趋势图不再硬编码 ${hex}`);
 }
 assert(trendChart.includes('label: "Prompt"'), "Input 序列更名为 Prompt");
+assert(trendChart.includes('label: "缓存命中率（默认口径）"'), "趋势图命中率标明固定默认口径");
+assert(overviewMetrics.includes("仅影响本页概况卡片"), "概况命中率开关标明适用范围");
+assert(overviewMetrics.includes("趋势图、近 30 天摘要和请求列表固定使用默认口径"), "概况 Tooltip 说明其它区域固定默认口径");
 const hitChart = read("components/charts/CacheHitRateChart.vue");
 assert(hitChart.includes("--c-rate"), "命中率环命中色读 --c-rate");
 assert(hitChart.includes("--line-soft"), "命中率环轨道读 --line-soft");

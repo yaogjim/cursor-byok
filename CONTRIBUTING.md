@@ -131,9 +131,9 @@ git tag v1.78.0
 git push origin v1.78.0
 ```
 
-- push 到 `main` / `gateway`：自动构建 macOS（arm64、amd64 的 DMG 与 updater tar.gz）、Windows（ZIP 与 NSIS 安装包）、Linux（updater tar.gz 与 deb、rpm），产物保留在 Actions 的 Artifacts 中。
+- push 到 `main` / `gateway`：自动构建 macOS（arm64 的 DMG 与 updater tar.gz、amd64 的 updater tar.gz，两个架构并行运行）、Windows（ZIP 与 NSIS 安装包）、Linux（updater tar.gz 与 deb、rpm），产物保留在 Actions 的 Artifacts 中。发布流程不再生成 macOS amd64 的 DMG：amd64 在 Apple Silicon 运行器上只能交叉编译，单独一份就要约 13 分钟，而 Intel 用户仍可通过 tar.gz 自动更新。需要 amd64 DMG 时在本机执行 `task release:build:macos:installers:all`。
 - push `v*` tag：三平台构建通过后自动生成 `update.json` 并发布到 GitHub Releases；tag 必须与 `build/config.yml` 的版本一致（`v` + `info.version`），否则流水线直接失败。
-- 本地复现单个平台的产物：`task release:prepare:macos`（DMG + tar.gz）、`task release:build:windows:amd64` 与 `task release:build:windows:installer`、`task release:build:linux:amd64` 与 `task release:build:linux:installers`（deb/rpm 需要本机安装 `nfpm`）。
+- 本地复现单个平台的产物：`task release:prepare:macos`（arm64 与 amd64 的 DMG + tar.gz）、`task release:prepare:macos:arm64` 与 `task release:prepare:macos:amd64`（分别对应 CI 的两个并行 job）、`task release:build:windows:amd64` 与 `task release:build:windows:installer`、`task release:build:linux:amd64` 与 `task release:build:linux:installers`（deb/rpm 需要本机安装 `nfpm`）。
 - 流水线用到的工具版本（wails3、Node、yarn、nfpm、protoc 插件）集中写在 `.github/workflows/build.yml` 顶部；Linux 任务会用 `wails3 task common:update:build-assets` 校验 `build/` 下的生成资产与 `build/config.yml` 是否一致。
 
 ## 许可证

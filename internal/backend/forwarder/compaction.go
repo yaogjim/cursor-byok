@@ -341,7 +341,7 @@ func (service *Service) beginPendingCompaction(stream *ActiveStream, plan *compa
 	pendingExec.ProviderPass = stream.ProviderPassCount
 	stream.PendingCompaction = newPendingCompaction(plan)
 	stream.PendingProviderAction = providerActionNone
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.Phase = TurnPhaseCompacting
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()

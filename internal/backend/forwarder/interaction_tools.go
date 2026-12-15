@@ -28,17 +28,14 @@ func (service *Service) handleInteractionToolInvocation(stream *ActiveStream, in
 	}
 
 	stream.mu.Lock()
-	if stream.PendingInteractions == nil {
-		stream.PendingInteractions = make(map[string]runtimecore.PendingInteraction)
-	}
 	pendingInteraction.ProviderPass = stream.ProviderPassCount
-	stream.PendingInteractions[pendingInteraction.InteractionID] = pendingInteraction
+	registerPendingInteractionLocked(stream, pendingInteraction)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 
 	removePending := func() {
 		stream.mu.Lock()
-		delete(stream.PendingInteractions, pendingInteraction.InteractionID)
+		removePendingInteractionLocked(stream, pendingInteraction.InteractionID)
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
 	}
@@ -58,11 +55,17 @@ func (service *Service) handleInteractionResult(intent InboundIntent) error {
 	if !ok || stream == nil {
 		return fmt.Errorf("request is not active: %s", intent.RequestID)
 	}
+	if !streamIntentGenerationMatches(stream, intent) {
+		return nil
+	}
 	if intent.InteractionResponse == nil {
 		return fmt.Errorf("interaction response is required")
 	}
 	pending, found := selectPendingInteraction(intent.InteractionResponse, stream)
 	if !found {
+		if stalePendingInteractionExists(intent.InteractionResponse, stream) {
+			return nil
+		}
 		return fmt.Errorf("pending interaction not found")
 	}
 	result, err := service.interactionBridge.ApplyInteractionResponse(intent.InteractionResponse, pending)
@@ -175,7 +178,7 @@ func markInteractionCompleted(stream *ActiveStream, pending runtimecore.PendingI
 		return
 	}
 	stream.mu.Lock()
-	delete(stream.PendingInteractions, pending.InteractionID)
+	removePendingInteractionLocked(stream, pending.InteractionID)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 }

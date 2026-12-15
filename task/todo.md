@@ -5,6 +5,21 @@
 
 ## 当前焦点
 
+### v2.4.0 二次审查与改进（R11–R18）
+
+TASK_ID: repo-review-fixes-r11-r18
+STATUS: in_progress
+OWNER: 当前会话主控
+DELIVERY_STATUS: verified-partial
+
+- 基线：`f9d3190`；保留工作区中不属于本轮的构建配置及文档改动。本轮不提交、不安装、不发布。
+- R11–R16 已实现并通过修前失败/修后回归或入口覆盖验证。R17 已在主路径修复基础上完成本轮收口：保留订阅，broker 级单调代号（`ActiveStream.Generation` 删除后不复用，`StreamBroker.nextGeneration` 单调分配），`handleCancelIntent` 改为代次租约并覆盖中断输出、取消条目、pending checkpoint 清理、pending provider completion、provider 终态、`TurnPhaseCanceled` 与 model_call final，被跨代丢弃的 `run` 命令返回 `errStreamCommandSuperseded` 并由 BidiAppend settle 走 `Fail` 回滚（重传仍只执行一次），仅带 `message_id` 的旧 exec 回执不再匹配新代同编号 pending。R17 定向 4 个用例修前退出码 1（`/tmp/r17_red2.log`）、修后 0（`/tmp/r17_green2.log`）；随后全包回归 `TestRegressionConcurrentRunsWithPrecreatedStreamsDoNotKillEachOther` 已定位为测试夹具缺 `generation` 与 `turnSeq=1` 预创建占位流，仅补夹具后 forwarder 全包、定向与 `go vet ./internal/backend/forwarder` 退出 0（`/tmp/cursor-byok-r3-fXLdoC/logs-fix/`），根模块 `go test -count=1 -p 1 ./...` 退出 0（38 包全 ok，`/tmp/cursor-byok-review2.8MKT0g/full-root.log`）、`go vet -p 1 ./...` 退出 0（`full-vet.log` 为空）；R17 竞态复验退出 0，原生二进制已重建并确认注入版本 2.4.0 与链接器 ad-hoc 签名。R18 已离线确认托管工具空流可以跨渠道重发，策略未变。
+- R17 竞态复验与原生二进制回填：`GOFLAGS=-mod=readonly go test -race -count=1 -p 1 -timeout=15m ./internal/backend/forwarder ./internal/requestlog` 退出码 0（`ok cursor/internal/backend/forwarder 435.717s`、`ok cursor/internal/requestlog 62.276s`，日志 `/tmp/cursor-byok-review2.8MKT0g/race-final.log`，无 ENOSPC）。构建方式取自 `build/darwin/Taskfile.yml`（版本由 `go run ./scripts/release version -config ./build/config.yml` 输出 2.4.0），实际命令 `GOFLAGS=-mod=readonly go build -tags production -trimpath -buildvcs=false -ldflags="-w -s -X cursor/internal/buildinfo.Version=2.4.0" -o bin/review2-macos-arm64/cursor-byok .`，环境 `CGO_ENABLED=1`、`MACOSX_DEPLOYMENT_TARGET=10.15`、`go version go1.26.1 darwin/arm64`，退出码 0、约 6 秒，日志 `/tmp/cursor-byok-review2.8MKT0g/r17-native-build.log`。新产物为 Mach-O 64-bit arm64，65684370 字节（约 62.6 MiB），SHA-256 `32ef28702f2bbae359566651fd7f698c92311f794c93f91f031578ecabaf8f74`（此前候选为 `c189ad8345f756933c36ee9757878eeb366369afb154f7bccd20246b91d71253`，65651250 字节）。主程序不解析命令行参数、直接启动 GUI，未用 `--version` 启动；版本确认改为检查注入值与二进制内 `strings -a` 可见的 `v2.4.0`。`codesign --verify --strict` 退出码 0 无输出；`codesign -dv` 显示 `Signature=adhoc`、`flags=0x20002(adhoc,linker-signed)`，即链接器 ad-hoc 签名，不是开发者证书签名，也不是未签名。构建前可用 1.6 GiB、构建后 1.4 GiB，全程无 ENOSPC。
+- 待跟进（R17 残余风险，本轮未解决）：`handleProviderEvent` 及 exec/metadata 等长 handler 只在入口校验代次，进入后发生换代仍可能写入新代（与 provider token 校验后的窗口同源，严重性中，取决于窗口命中，本轮未构造该交错测试）；取消落盘为两次独立 append（中断输出、取消控制条目），换代恰在其间会留下“旧轮已写中断输出、缺取消元数据”，旧条目仍在换代前落盘、不污染新轮顺序；撤销代号仅在同一 `request_id` 内保证不复用，对象内 `Generation++` 数值可能与其他流重合，当前比较均绑定同一流对象，未来跨流按代号关联需修改；仅带 `message_id` 且新轮合法复用同编号的旧回执会被保守忽略；墓碑每条 exec 记录可能占两个 key，128 上限实际保留旧工具数少于 128，超出后最迟到的回执返回 not found 而非静默成功（有界性代价）；`TestR17SupersededRunCommandFailsSequenceAndRetryExecutesOnce` 的 hook 位于 actor 两次校验之后，实际命中 `handleRunIntent` 入口校验分支，actor 出队即丢弃走 `supersededCommandResult` 的分支未直接覆盖（两路径最终同为 Fail）；`TestR17CancelSideEffectsDoNotLeakIntoNewGeneration` 设 `store=nil`，未覆盖真实 `AppendEntries` 持久化分支。
+- 带本轮修复的 macOS arm64 生产二进制位于 `bin/review2-macos-arm64/cursor-byok`，架构及本地签名校验通过；未覆盖旧 DMG。根模块全量测试恢复磁盘空间后复跑 38 包通过，`go vet`、三个独立模块、前端生产构建及 17 个测试入口通过。7 个目标包竞态验证通过（请求日志修复测试夹具时区竞态后复跑）；受末次修改影响的普通测试与静态检查已复跑。Windows 完整迁移用例已加并在 macOS 验证，尚未做 Windows 真机验证。
+- 交付复核：最终产物 SHA-256 为 `c189ad8345f756933c36ee9757878eeb366369afb154f7bccd20246b91d71253`，与重建日志一致。已检查暂存区和未暂存改动的空白格式；本轮未提交，其他任务已暂存的文件保留原状。（该 SHA 为 R17 第二轮收口前产物；R17 重建后的新产物见上条。）
+- 详细证据与剩余验收见 [二次审查实施与验证](../docs/process.md#v240-二次审查实施与验证r11r18)。
+
 ### 全项目审查缺陷修复（R01–R10）
 
 TASK_ID: repo-review-fixes-r01-r10

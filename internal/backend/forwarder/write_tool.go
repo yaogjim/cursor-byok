@@ -115,7 +115,7 @@ func (service *Service) startHiddenWriteRead(stream *ActiveStream, toolCallID st
 	pendingExec.ExecKind = writeReadExecKind
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.mu.Unlock()
 	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
 		return err
@@ -158,7 +158,7 @@ func (service *Service) startHiddenWriteExec(stream *ActiveStream, toolCallID st
 	pendingExec.ExecKind = writeWriteExecKind
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.mu.Unlock()
 	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
 		return err
@@ -197,7 +197,7 @@ func (service *Service) startHiddenWritePostRead(stream *ActiveStream, toolCallI
 	pendingExec.ExecKind = writePostReadExecKind
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	stream.PendingExecs[pendingExec.ExecID] = pendingExec
+	registerPendingExecLocked(stream, pendingExec)
 	stream.mu.Unlock()
 	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
 		return err

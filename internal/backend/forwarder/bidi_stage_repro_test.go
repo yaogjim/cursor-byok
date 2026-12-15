@@ -43,10 +43,15 @@ func newReproService(t *testing.T) (*Service, *ConversationFileStore) {
 
 func seedReproStream(t *testing.T, service *Service, requestID string, conversationID string) *ActiveStream {
 	t.Helper()
+	return seedReproStreamWithTurn(t, service, requestID, conversationID, 1)
+}
+
+func seedReproStreamWithTurn(t *testing.T, service *Service, requestID string, conversationID string, turnSeq int64) *ActiveStream {
+	t.Helper()
 	if _, err := service.store.CreateConversation(conversationID, agentv1.AgentMode_AGENT_MODE_AGENT, "", "", ""); err != nil {
 		t.Fatalf("create conversation: %v", err)
 	}
-	stream, err := service.broker.OpenStream(requestID, conversationID, 1, "default", "test", agentv1.AgentMode_AGENT_MODE_AGENT, "synthetic")
+	stream, err := service.broker.OpenStream(requestID, conversationID, turnSeq, "default", "test", agentv1.AgentMode_AGENT_MODE_AGENT, "synthetic")
 	if err != nil || stream == nil {
 		t.Fatalf("open stream: %v", err)
 	}
@@ -190,8 +195,10 @@ func TestReproSlowStoreBlocksBidiAppendCancelAndResult(t *testing.T) {
 // 修复前：run handler 内互发取消，两个 actor 会卡在 cancelOtherConversationActors。
 func TestRegressionConcurrentRunsWithPrecreatedStreamsDoNotKillEachOther(t *testing.T) {
 	service, _ := newReproService(t)
-	streamA := seedReproStream(t, service, "req-a", "conv-cross")
-	streamB := seedReproStream(t, service, "req-b", "conv-cross")
+	// 生产入口预创建占位流时使用 turnSeq=0；若预置为 1，run 的 streamForIntent
+	// 会用 turnSeq=0 打开同一流并判定为换代，使先入队的标记命令成为旧代命令被丢弃。
+	streamA := seedReproStreamWithTurn(t, service, "req-a", "conv-cross", 0)
+	streamB := seedReproStreamWithTurn(t, service, "req-b", "conv-cross", 0)
 
 	var orderMu sync.Mutex
 	order := map[string][]streamCommandKind{}
@@ -227,12 +234,14 @@ func TestRegressionConcurrentRunsWithPrecreatedStreamsDoNotKillEachOther(t *test
 	// 各自先入队一条不影响 stream 状态的标记命令（带 result，避免触发 failStream），
 	// run 必须排在其后并保持 FIFO。
 	mailboxA <- streamCommandEnvelope{
-		command: streamCommand{Kind: fifoMarkerKind, Intent: InboundIntent{Kind: "metadata", RequestID: "req-a"}},
-		result:  make(chan error, 1),
+		command:    streamCommand{Kind: fifoMarkerKind, Intent: InboundIntent{Kind: "metadata", RequestID: "req-a"}},
+		generation: currentStreamGeneration(streamA),
+		result:     make(chan error, 1),
 	}
 	mailboxB <- streamCommandEnvelope{
-		command: streamCommand{Kind: fifoMarkerKind, Intent: InboundIntent{Kind: "metadata", RequestID: "req-b"}},
-		result:  make(chan error, 1),
+		command:    streamCommand{Kind: fifoMarkerKind, Intent: InboundIntent{Kind: "metadata", RequestID: "req-b"}},
+		generation: currentStreamGeneration(streamB),
+		result:     make(chan error, 1),
 	}
 
 	dispatchDone := make(chan error, 2)

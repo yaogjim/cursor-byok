@@ -286,7 +286,7 @@ func TestConcurrentAppendKeepsEveryLine(t *testing.T) {
 
 func TestAppendPrunesShardsOlderThanRetention(t *testing.T) {
 	store := testStore(t)
-	expired := filepath.Join(store.Dir(), shardName(fixedNow().Add(-40*24*time.Hour)))
+	expired := filepath.Join(store.Dir(), shardName(fixedNow().Add(-40*24*time.Hour), store.loc))
 	if err := os.MkdirAll(store.Dir(), 0o700); err != nil {
 		t.Fatalf("create shard dir: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestListCapsScannedRecords(t *testing.T) {
 	if err := os.MkdirAll(store.Dir(), 0o700); err != nil {
 		t.Fatalf("create shard dir: %v", err)
 	}
-	path := filepath.Join(store.Dir(), shardName(base))
+	path := filepath.Join(store.Dir(), shardName(base, store.loc))
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatalf("write shard: %v", err)
 	}

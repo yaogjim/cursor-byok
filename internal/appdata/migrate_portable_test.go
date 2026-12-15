@@ -61,3 +61,31 @@ func TestEnsureAssistantHomePortableMigration(t *testing.T) {
 		t.Fatalf("legacy root removed while unknown entries remain: %v", err)
 	}
 }
+
+// TestEnsureAssistantHomePortableCompleteMigration also exercises removal of
+// the empty legacy root while the migration still holds its os.Root handle.
+func TestEnsureAssistantHomePortableCompleteMigration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	legacyRoot := filepath.Join(home, ".cursor-local-assistant")
+	newRoot := filepath.Join(home, ".cursor-local-assistant-v2")
+	files := map[string]string{"config.yaml": "cfg", filepath.Join("rules", "a.md"): "rule"}
+	for rel, content := range files {
+		portableWrite(t, filepath.Join(legacyRoot, rel), content)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := EnsureAssistantHome(); err != nil {
+			t.Fatalf("EnsureAssistantHome attempt %d: %v", i+1, err)
+		}
+		for rel, want := range files {
+			if got := portableRead(t, filepath.Join(newRoot, rel)); got != want {
+				t.Fatalf("attempt %d: %s = %q, want %q", i+1, rel, got, want)
+			}
+		}
+		if _, err := os.Lstat(legacyRoot); !os.IsNotExist(err) {
+			t.Fatalf("attempt %d: empty legacy root was not removed: %v", i+1, err)
+		}
+	}
+}

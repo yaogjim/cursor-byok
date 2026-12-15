@@ -171,6 +171,7 @@ const cacheTooltipContent = computed(() => {
     `当前：${formatRateLabel(selectedCacheHitRate.value)}`,
     `公式：${formula}`,
     `默认 ${formatRateLabel(defaultCacheHitRate.value)} / 计入创建 ${formatRateLabel(cacheReuseRate.value)}`,
+    "适用范围：此开关仅影响本页概况卡片的缓存命中率；趋势图、近 30 天摘要和请求列表固定使用默认口径（不计缓存创建）。",
   ].join("\n");
 });
 
@@ -397,14 +398,14 @@ function handleTabKeydown(event) {
         <div class="home-hero-main">
           <div class="home-hero-rate">
             <div class="home-hero-label center-row justify-start gap-1 type-kicker">
-              <span>缓存命中率 · {{ selectedCacheRateModeLabel }}</span>
+              <span>概况缓存命中率 · {{ selectedCacheRateModeLabel }}</span>
               <Tooltip>
                 <div class="w-[280px] space-y-3">
                   <div class="border-b border-[var(--color-border)] pb-3">
                     <Switch
                       compact
                       label="计入缓存创建"
-                      description="开启后把缓存创建纳入分母"
+                      description="仅影响本页概况卡片；趋势图、近 30 天摘要和请求列表按默认口径计算"
                       enabled-text="当前按复用率口径显示"
                       disabled-text="当前按默认命中率口径显示"
                       :enabled="includeCacheWriteInHitRate"

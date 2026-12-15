@@ -277,8 +277,29 @@ tasks:
           ZIP_NAME: 'release/{{.APP_VERSION}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-windows-amd64.zip'
           SCAN: '{{.SCAN}}'
 
+  # 发布流程只产出 macOS arm64 的 DMG。Intel（amd64）仍保留 tar.gz 供自动更新使用，
+  # 但不再生成 DMG：CI 上 amd64 只能交叉编译，单这一份就要多花约 13 分钟，
+  # 而 arm64 已覆盖 Apple Silicon 绝大多数用户。需要旧式 Intel 安装包时，
+  # 本地执行 release:build:macos:installers:all 生成两个架构的 DMG。
   release:build:macos:installers:
-    summary: 生成 macOS arm64 与 amd64 的 DMG 安装包
+    summary: 生成 macOS arm64 的 DMG 安装包（发布用）
+    preconditions:
+      - sh: '[ "{{OS}}" = "darwin" ]'
+        msg: "DMG 安装包只能在 macOS 上生成。"
+    cmds:
+      - task: release:ensure:dir
+      - task: darwin:package:dmg
+        vars:
+          ARCH: arm64
+          BINARY_NAME: cursor-release-macos-arm64
+          OUTPUT: '{{.BIN_DIR}}/cursor-release-macos-arm64'
+          APP_BUNDLE: '{{.APP_NAME}}.app'
+          DMG_NAME: '{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-macos-arm64.dmg'
+          SCAN: '{{.SCAN}}'
+      - mv "{{.BIN_DIR}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-macos-arm64.dmg" "{{.RELEASE_DIR}}/"
+
+  release:build:macos:installers:all:
+    summary: 生成 macOS arm64 与 amd64 的 DMG 安装包（本机备用，CI 不使用）
     preconditions:
       - sh: '[ "{{OS}}" = "darwin" ]'
         msg: "DMG 安装包只能在 macOS 上生成。"
@@ -349,6 +370,38 @@ tasks:
         msg: "未检测到 wails3，请先安装 Wails v3 CLI。"
     cmds:
       - task: '{{if eq OS "darwin"}}release:prepare:darwin{{else}}release:prepare:linux{{end}}'
+
+  # CI 把 macOS 拆成两个并行 job：arm64 产出 tar.gz + DMG，amd64 只产出 tar.gz。
+  # amd64 在 Apple Silicon runner 上是交叉编译，独占约 13 分钟，因此留给它单独一个 job 并行运行，
+  # 不再生成 amd64 DMG（Intel 用户仍能通过 tar.gz 自动更新）。
+  release:prepare:macos:arm64:
+    summary: 生成 macOS arm64 的 tar.gz 与 DMG（CI 用）
+    preconditions:
+      - sh: '[ "{{OS}}" = "darwin" ]'
+        msg: "release:prepare:macos:arm64 仅支持在 macOS 上执行。"
+      - sh: wails3 version >/dev/null 2>&1
+        msg: "未检测到 wails3，请先安装 Wails v3 CLI。"
+    cmds:
+      - task: release:clean
+      - task: common:update:build-assets
+      - task: release:notes
+      - task: release:build:macos:arm64
+      - task: release:build:macos:installers
+      - task: release:verify:analyzer-isolation
+
+  release:prepare:macos:amd64:
+    summary: 生成 macOS amd64 的 tar.gz（CI 用，不产出 DMG）
+    preconditions:
+      - sh: '[ "{{OS}}" = "darwin" ]'
+        msg: "release:prepare:macos:amd64 仅支持在 macOS 上执行。"
+      - sh: wails3 version >/dev/null 2>&1
+        msg: "未检测到 wails3，请先安装 Wails v3 CLI。"
+    cmds:
+      - task: release:ensure:dir
+      - task: common:update:build-assets
+      - task: release:notes
+      - task: release:build:macos:amd64
+      - task: release:verify:analyzer-isolation
 
   release:prepare:macos:
     summary: 在 macOS 上生成 arm64 与 amd64 发布资产（含 DMG 安装包）
@@ -474,8 +527,10 @@ tasks:
     preconditions:
       - sh: test -f "{{.RELEASE_DIR}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-macos-arm64.dmg"
         msg: "缺少 macOS arm64 DMG 安装包。"
-      - sh: test -f "{{.RELEASE_DIR}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-macos-amd64.dmg"
-        msg: "缺少 macOS amd64 DMG 安装包。"
+      # 发布流程只出 arm64 DMG；amd64 DMG 仅在本机 release:build:macos:installers:all 时存在，
+      # 因此这里只在文件存在时校验，不必强制要求。
+      - sh: dmg="{{.RELEASE_DIR}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-macos-amd64.dmg"; [ ! -e "$dmg" ] || [ -s "$dmg" ]
+        msg: "macOS amd64 DMG 存在但为空文件。"
       - sh: test -f "{{.RELEASE_DIR}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-windows-amd64-installer.exe"
         msg: "缺少 Windows amd64 安装包。"
       - sh: test -f "{{.RELEASE_DIR}}/{{.RELEASE_BASE_NAME}}-{{.APP_VERSION}}-linux-amd64.deb"

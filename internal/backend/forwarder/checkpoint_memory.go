@@ -58,34 +58,49 @@ func (service *Service) snapshotCheckpointConversation(stream *ActiveStream) (*C
 	}
 	conversation := cloneConversationFile(stream.CheckpointConversation)
 	pendingExecs := make([]runtimecore.PendingExec, 0, len(stream.PendingExecs))
-	for _, pending := range stream.PendingExecs {
-		pendingExecs = append(pendingExecs, pending)
+	for key, pending := range stream.PendingExecs {
+		if pendingExecIsCurrentLocked(stream, key) {
+			pendingExecs = append(pendingExecs, pending)
+		}
 	}
 	pendingInteractions := make([]runtimecore.PendingInteraction, 0, len(stream.PendingInteractions))
-	for _, pending := range stream.PendingInteractions {
-		pendingInteractions = append(pendingInteractions, pending)
+	for key, pending := range stream.PendingInteractions {
+		if pendingInteractionIsCurrentLocked(stream, key) {
+			pendingInteractions = append(pendingInteractions, pending)
+		}
 	}
 	return conversation, pendingExecs, pendingInteractions, nil
 }
 
 func (service *Service) appendConversationEntries(stream *ActiveStream, conversationID string, entries []HistoryEntry) ([]HistoryEntry, error) {
+	assigned, _, err := service.appendConversationEntriesAtGeneration(stream, conversationID, entries, 0, false)
+	return assigned, err
+}
+
+// appendConversationEntriesAtGeneration 在同一个 stream.mu 临界区内校验代次并追加历史；
+// 已换代时返回 applied=false 且不写任何状态，供取消等锁外副作用走忽略路径。
+func (service *Service) appendConversationEntriesAtGeneration(stream *ActiveStream, conversationID string, entries []HistoryEntry, generation uint64, bound bool) ([]HistoryEntry, bool, error) {
 	if len(entries) == 0 {
-		return nil, nil
+		return nil, true, nil
 	}
 	if stream == nil {
-		return nil, fmt.Errorf("active stream is required")
+		return nil, false, fmt.Errorf("active stream is required")
 	}
 	stream.mu.Lock()
+	if bound && stream.Generation != generation {
+		stream.mu.Unlock()
+		return nil, false, nil
+	}
 	if stream.CheckpointConversation == nil {
 		stream.mu.Unlock()
-		return nil, fmt.Errorf("checkpoint conversation is not initialized")
+		return nil, true, fmt.Errorf("checkpoint conversation is not initialized")
 	}
 	working := cloneConversationFile(stream.CheckpointConversation)
 	if service.store != nil {
 		persisted, assigned, err := service.store.AppendEntries(conversationID, resetEntrySequences(entries))
 		if err != nil {
 			stream.mu.Unlock()
-			return nil, err
+			return nil, true, err
 		}
 		if persisted != nil {
 			working = persisted
@@ -95,13 +110,13 @@ func (service *Service) appendConversationEntries(stream *ActiveStream, conversa
 		stream.CheckpointConversation = working
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
-		return assigned, nil
+		return assigned, true, nil
 	}
 	assigned := appendEntriesInPlace(working, entries)
 	stream.CheckpointConversation = working
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
-	return assigned, nil
+	return assigned, true, nil
 }
 
 func resetEntrySequences(entries []HistoryEntry) []HistoryEntry {

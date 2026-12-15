@@ -349,18 +349,34 @@ func (service *Service) finishCheckpointTerminalAction(stream *ActiveStream, ter
 }
 
 func (service *Service) discardPendingCheckpoint(stream *ActiveStream, reason string) {
+	_ = service.discardPendingCheckpointAtGeneration(stream, reason, 0, false)
+}
+
+// discardPendingCheckpointAtGeneration 在同一个 stream.mu 临界区内校验代次并清理待确认 checkpoint；
+// 已换代时返回 false 且不改写新轮状态、不清理新轮定时器。
+func (service *Service) discardPendingCheckpointAtGeneration(stream *ActiveStream, reason string, generation uint64, bound bool) bool {
 	if stream == nil {
-		return
+		return false
 	}
 	stream.mu.Lock()
+	if bound && stream.Generation != generation {
+		stream.mu.Unlock()
+		return false
+	}
 	pendingCount := len(stream.PendingCheckpointBlobWrites)
 	stream.PendingCheckpoint = nil
 	stream.PendingCheckpointBlobWrites = make(map[uint32]string)
+	if stream.TimerTokens != nil {
+		delete(stream.TimerTokens, providerTimerKey(streamTimerCheckpointBlobs, ""))
+	}
 	stream.UpdatedAt = time.Now().UTC()
+	requestID, conversationID := stream.RequestID, stream.ConversationID
 	stream.mu.Unlock()
-	clearStreamTimer(stream, providerTimerKey(streamTimerCheckpointBlobs, ""))
+	if bound && !streamGenerationMatches(stream, generation) {
+		return false
+	}
 	if strings.TrimSpace(reason) != "" {
-		log.Printf("forwarder pending checkpoint discarded request_id=%s conversation_id=%s reason=%s", stream.RequestID, stream.ConversationID, strings.TrimSpace(reason))
+		log.Printf("forwarder pending checkpoint discarded request_id=%s conversation_id=%s reason=%s", requestID, conversationID, strings.TrimSpace(reason))
 	}
 	if pendingCount > 0 {
 		result := "discarded"
@@ -372,6 +388,7 @@ func (service *Service) discardPendingCheckpoint(stream *ActiveStream, reason st
 			"missing_blob_count": pendingCount,
 		})
 	}
+	return true
 }
 
 // recordCheckpointBlobDelivery 记录一次 SetBlob 投递；只带请求标识与计数，不带 blob key。

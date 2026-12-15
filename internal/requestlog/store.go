@@ -92,6 +92,9 @@ type Store struct {
 	dir       string
 	retention time.Duration
 	now       func() time.Time
+	// loc 在构造时捕获本地时区，分片命名、窗口与清理共享同一时区，
+	// 不随后续全局 time.Local 变化漂移。
+	loc *time.Location
 
 	mu sync.Mutex
 	// lastPrune 记录上次清理的日期，把目录扫描从每次追加降为每天一次，
@@ -103,10 +106,15 @@ type Store struct {
 }
 
 func NewStore(historyRoot string, retention time.Duration) *Store {
+	loc := time.Local
+	if loc == nil {
+		loc = time.UTC
+	}
 	return &Store{
 		dir:       filepath.Join(strings.TrimSpace(historyRoot), shardDirname),
 		retention: retention,
 		now:       time.Now,
+		loc:       loc,
 	}
 }
 
@@ -139,7 +147,7 @@ func (store *Store) Append(record Record) error {
 	}
 	store.maybePruneLocked(record.At)
 
-	path := filepath.Join(store.dir, shardName(record.At))
+	path := filepath.Join(store.dir, shardName(record.At, store.loc))
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open request shard: %w", err)
@@ -158,7 +166,7 @@ func (store *Store) Distinct(rangeName string) (providers []string, models []str
 	if store == nil || strings.TrimSpace(store.dir) == "" {
 		return providers, models, nil
 	}
-	start, end := rangeWindow(rangeName, store.now())
+	start, end := rangeWindow(rangeName, store.now(), store.loc)
 	shards, listErr := store.shardsSince(start)
 	if listErr != nil {
 		return providers, models, listErr
@@ -203,7 +211,7 @@ func (store *Store) List(query Query) (Result, error) {
 		return result, nil
 	}
 	result.Page, result.PageSize = normalizePage(query)
-	start, end := rangeWindow(query.Range, store.now())
+	start, end := rangeWindow(query.Range, store.now(), store.loc)
 	provider := strings.ToLower(strings.TrimSpace(query.Provider))
 	model := strings.TrimSpace(query.Model)
 	status := strings.ToLower(strings.TrimSpace(query.Status))
@@ -304,23 +312,31 @@ func nonNegative(value int64) int64 {
 	return value
 }
 
-// rangeWindow 按本地日期分片边界计算窗口：起始与结束均含。
-func rangeWindow(rangeName string, now time.Time) (time.Time, time.Time) {
-	now = now.UTC()
-	end := now
-	local := now.In(time.Local)
-	todayStart := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local).UTC()
+// localDayStart 返回 at 在 loc 中所在当地日历日的零点。
+func localDayStart(at time.Time, loc *time.Location) time.Time {
+	local := at.In(loc)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+}
+
+// rangeWindow 返回查询窗口（起始与结束均含）。
+// today/7d/30d 先在 loc 的当地日历上定位零点并减天数，再转回 UTC；24h 仍是绝对滚动窗口。
+func rangeWindow(rangeName string, now time.Time, loc *time.Location) (time.Time, time.Time) {
+	end := now.UTC()
+	todayStart := localDayStart(end, loc)
+	startDaysAgo := func(days int) time.Time {
+		return todayStart.AddDate(0, 0, -days).UTC()
+	}
 	switch strings.ToLower(strings.TrimSpace(rangeName)) {
 	case "", "all", "30d":
-		return todayStart.AddDate(0, 0, -(shardRetentionDays - 1)), end
+		return startDaysAgo(shardRetentionDays - 1), end
 	case "today":
-		return todayStart, end
+		return todayStart.UTC(), end
 	case "24h":
-		return now.Add(-24 * time.Hour), end
+		return end.Add(-24 * time.Hour), end
 	case "7d":
-		return todayStart.AddDate(0, 0, -6), end
+		return startDaysAgo(6), end
 	default:
-		return todayStart.AddDate(0, 0, -(shardRetentionDays - 1)), end
+		return startDaysAgo(shardRetentionDays - 1), end
 	}
 }
 
@@ -345,16 +361,16 @@ func matchesStatus(record Record, status string) bool {
 	return strings.ToLower(record.Status) != "completed"
 }
 
-func shardName(at time.Time) string {
-	return shardPrefix + at.In(time.Local).Format(shardDateLayout) + shardExtension
+func shardName(at time.Time, loc *time.Location) string {
+	return shardPrefix + at.In(loc).Format(shardDateLayout) + shardExtension
 }
 
-func shardDate(name string) (time.Time, bool) {
+func shardDate(name string, loc *time.Location) (time.Time, bool) {
 	if !strings.HasPrefix(name, shardPrefix) || !strings.HasSuffix(name, shardExtension) {
 		return time.Time{}, false
 	}
 	value := strings.TrimSuffix(strings.TrimPrefix(name, shardPrefix), shardExtension)
-	parsed, err := time.ParseInLocation(shardDateLayout, value, time.Local)
+	parsed, err := time.ParseInLocation(shardDateLayout, value, loc)
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -368,8 +384,8 @@ func (store *Store) maybePruneLocked(now time.Time) {
 	if store.retention <= 0 || store.pruneBusy {
 		return
 	}
-	today := now.In(time.Local).Truncate(24 * time.Hour)
-	if !store.lastPrune.IsZero() && !today.After(store.lastPrune.In(time.Local).Truncate(24*time.Hour)) {
+	today := localDayStart(now, store.loc)
+	if !store.lastPrune.IsZero() && !today.After(localDayStart(store.lastPrune, store.loc)) {
 		return
 	}
 	store.lastPrune = now
@@ -403,7 +419,9 @@ func (store *Store) pruneLocked(now time.Time) {
 	if store.retention <= 0 {
 		return
 	}
-	cutoff := now.Add(-store.retention)
+	// 只删除整日都早于保留截止时刻的分片；截止时刻所在当地日期仍可能有
+	// 保留期内的记录，保留该分片，避免按绝对时刻比较扩大删除范围。
+	cutoffDay := localDayStart(now.Add(-store.retention), store.loc)
 	entries, err := os.ReadDir(store.dir)
 	if err != nil {
 		return
@@ -412,8 +430,8 @@ func (store *Store) pruneLocked(now time.Time) {
 		if entry.IsDir() {
 			continue
 		}
-		windowStart, ok := shardDate(entry.Name())
-		if !ok || !windowStart.Before(cutoff) {
+		windowStart, ok := shardDate(entry.Name(), store.loc)
+		if !ok || !windowStart.Before(cutoffDay) {
 			continue
 		}
 		_ = os.Remove(filepath.Join(store.dir, entry.Name()))
@@ -443,11 +461,11 @@ func (store *Store) shardsSince(since time.Time) ([]string, error) {
 		if entry.IsDir() {
 			continue
 		}
-		date, ok := shardDate(entry.Name())
+		date, ok := shardDate(entry.Name(), store.loc)
 		if !ok {
 			continue
 		}
-		if !since.IsZero() && date.Before(since.In(time.Local).Truncate(24*time.Hour)) {
+		if !since.IsZero() && date.Before(localDayStart(since, store.loc)) {
 			continue
 		}
 		shards = append(shards, shardEntry{path: filepath.Join(store.dir, entry.Name()), date: date})

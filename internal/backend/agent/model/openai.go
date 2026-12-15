@@ -1174,6 +1174,7 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 	sawCompletionMarker := false
 	emittedToolInvocation := false
 	emittedText := false
+	incompleteToolSeen := false
 	thinkingStarted := time.Time{}
 	thinkingActive := false
 	emittedReasoningSignature := ""
@@ -1415,7 +1416,15 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 		})
 	}
 	completeImageGeneration := func(key string, accumulator *openAIImageGenerationAccumulator) error {
-		if accumulator == nil || strings.TrimSpace(accumulator.ImageData) == "" {
+		if accumulator == nil {
+			return nil
+		}
+		if strings.EqualFold(strings.TrimSpace(accumulator.ProviderStatus), "incomplete") {
+			// 显式未完成图像项不发出已完成工具事件；沿用现有 incomplete/截断终态规则。
+			incompleteToolSeen = true
+			return nil
+		}
+		if strings.TrimSpace(accumulator.ImageData) == "" {
 			return nil
 		}
 		completionKey := firstNonEmptyString(key, accumulator.CallID, accumulator.ProviderItemID)
@@ -1526,6 +1535,11 @@ func (adapter *OpenAIAdapter) streamResponses(ctx context.Context, req StreamReq
 		}
 		if complete {
 			delete(tools, key)
+			if strings.EqualFold(strings.TrimSpace(accumulator.ProviderStatus), "incomplete") || !openAIToolArgsComplete(accumulator.Args.String()) {
+				// 显式未完成项或半截参数不发出已完成工具事件；由终帧或真实断线决定终态。
+				incompleteToolSeen = true
+				return nil
+			}
 			return completeTool(key, accumulator)
 		}
 		return nil
@@ -1618,6 +1632,9 @@ responsesScan:
 				}
 				// [DONE] 兜底路径下仍有未收口的 function_call 参数：completeTool 已因非法 JSON 跳过，
 				// 不能当作普通成功收尾，必须 fail-closed。
+				return fail(newStreamTruncatedError("openai", nil))
+			}
+			if incompleteToolSeen {
 				return fail(newStreamTruncatedError("openai", nil))
 			}
 			if !turnFinishedPending {
@@ -1768,6 +1785,9 @@ responsesScan:
 					CacheReadTokens: cacheReadTokens, CacheWriteTokens: cacheWriteTokens,
 				})
 			}
+			if incompleteToolSeen {
+				return fail(newStreamTruncatedError("openai", nil))
+			}
 			turnFinishedPending = true
 			sawCompletionMarker = true
 			break responsesScan
@@ -1795,6 +1815,9 @@ responsesScan:
 		if err := completeImageGeneration(key, accumulator); err != nil {
 			return fail(err)
 		}
+	}
+	if incompleteToolSeen {
+		return fail(newStreamTruncatedError("openai", nil))
 	}
 	if err := flushTaggedContentTail(); err != nil {
 		return fail(err)

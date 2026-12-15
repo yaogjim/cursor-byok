@@ -71,6 +71,19 @@ test("trend series uses a 0-100 percent track separate from token counts", () =>
   }), 0.2);
 });
 
+test("default cache hit rate excludes cache write tokens from its denominator", () => {
+  assert.equal(cacheHitRateFromBucket({
+    promptTokens: 110,
+    cacheReadTokens: 20,
+    cacheWriteTokens: 10,
+  }), 0.2);
+  assert.equal(cacheHitRateFromBucket({
+    inputTokens: 80,
+    cacheReadTokens: 20,
+    cacheWriteTokens: 10,
+  }), 0.2);
+});
+
 test("zero-filled hourly buckets are an empty trend, not mock activity", () => {
   const report = normalizeHomeMetricsReport({
     range: "24h",

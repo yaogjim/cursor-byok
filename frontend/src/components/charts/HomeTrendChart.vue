@@ -103,7 +103,7 @@ const chartData = computed(() => ({
       tension: 0.25,
     },
     {
-      label: "缓存命中率",
+      label: "缓存命中率（默认口径）",
       data: series.value.map((point) => point.cacheHitPercent),
       yAxisID: "rate",
       borderColor: chartTheme.value.rate,

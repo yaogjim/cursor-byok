@@ -166,6 +166,7 @@ type ActiveStream struct {
 	SubagentModelOverrides map[string]runtimecore.SubagentModelOverrideSelection
 
 	CurrentModelCallID                          string
+	Generation                                  uint64
 	ProviderActive                              bool
 	ProviderCancel                              func()
 	ProviderPassCount                           int
@@ -223,25 +224,31 @@ type ActiveStream struct {
 	NextCheckpointBlobRequestID uint32
 	PendingCheckpoint           *pendingCheckpointPublish
 
-	Backlog                     []StreamEvent
-	Subscribers                 map[string]*StreamSubscriber
-	CheckpointConversation      *ConversationFile
-	ExecutionEvidence           executionEvidenceIndex
-	PendingExecs                map[string]runtimecore.PendingExec
-	PendingInteractions         map[string]runtimecore.PendingInteraction
-	PartialToolCallIDs          map[string]struct{}
-	PatchEditQueues             map[string][]queuedPatchEditOperation
-	MCPToolServers              map[string]string
-	WorkspacePaths              []string
-	TerminalsFolder             string
-	RequestFileContents         map[string]string
-	RecentCompletedExecs        map[uint32]time.Time
-	BackgroundShells            map[string]*BackgroundShellState
-	BackgroundShellsByMessageID map[uint32]string
-	BackgroundShellsByExecID    map[string]string
-	BackgroundShellActions      map[string]time.Time
-	TerminalCleanupTimer        *time.Timer
-	TerminalCleanupSeq          atomic.Uint64
+	Backlog                       []StreamEvent
+	Subscribers                   map[string]*StreamSubscriber
+	CheckpointConversation        *ConversationFile
+	ExecutionEvidence             executionEvidenceIndex
+	PendingExecs                  map[string]runtimecore.PendingExec
+	PendingExecGenerations        map[string]uint64
+	PendingInteractions           map[string]runtimecore.PendingInteraction
+	PendingInteractionGenerations map[string]uint64
+	// RetiredPending*Tombstones 保存已回收代次的有限数量标识，
+	// 让迟到回执继续保持静默忽略语义，同时避免跨轮无限累积。
+	RetiredPendingExecTombstones        pendingIDTombstones
+	RetiredPendingInteractionTombstones pendingIDTombstones
+	PartialToolCallIDs                  map[string]struct{}
+	PatchEditQueues                     map[string][]queuedPatchEditOperation
+	MCPToolServers                      map[string]string
+	WorkspacePaths                      []string
+	TerminalsFolder                     string
+	RequestFileContents                 map[string]string
+	RecentCompletedExecs                map[uint32]time.Time
+	BackgroundShells                    map[string]*BackgroundShellState
+	BackgroundShellsByMessageID         map[uint32]string
+	BackgroundShellsByExecID            map[string]string
+	BackgroundShellActions              map[string]time.Time
+	TerminalCleanupTimer                *time.Timer
+	TerminalCleanupSeq                  atomic.Uint64
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -298,6 +305,44 @@ type checkpointTerminalAction struct {
 	ErrorCategory             string
 	ModelCallID               string
 	RequestID                 string
+}
+
+// pendingRetiredTombstoneLimit 限定 exec/interaction 各自保留的过期标识条目数上限。
+const pendingRetiredTombstoneLimit = 128
+
+// pendingIDTombstones 是按插入顺序淘汰的有界集合，仅保存标识字符串。
+type pendingIDTombstones struct {
+	order []string
+	set   map[string]struct{}
+}
+
+func (t *pendingIDTombstones) add(key string) {
+	key = strings.TrimSpace(key)
+	if t == nil || key == "" {
+		return
+	}
+	if t.set == nil {
+		t.set = make(map[string]struct{})
+	}
+	if _, exists := t.set[key]; exists {
+		return
+	}
+	if len(t.order) >= pendingRetiredTombstoneLimit {
+		oldest := t.order[0]
+		delete(t.set, oldest)
+		copy(t.order, t.order[1:])
+		t.order = t.order[:len(t.order)-1]
+	}
+	t.order = append(t.order, key)
+	t.set[key] = struct{}{}
+}
+
+func (t *pendingIDTombstones) contains(key string) bool {
+	if t == nil || len(t.set) == 0 {
+		return false
+	}
+	_, exists := t.set[strings.TrimSpace(key)]
+	return exists
 }
 
 type pendingCheckpointPublish struct {
@@ -650,6 +695,10 @@ type InboundIntent struct {
 	// 它把“已提交”事实交给 BidiAppend 的序号幂等账本：落盘后即使后续步骤失败，
 	// 客户端重传同一载荷也只能被识别为重复或按准确 turn 恢复，不会把同一个用户回合写第二遍。
 	onPersisted func(turnSeq int64)
+	// streamGeneration/streamGenerationBound 由 actor 在执行命令前绑定到出队代次，
+	// 让 handler 在写入流状态前把“代次校验 + 状态写入”放在同一个 stream.mu 临界区内。
+	streamGeneration      uint64
+	streamGenerationBound bool
 }
 
 // markPersisted 通知序号账本本条 intent 已经越过落盘点，并带回真实 turn 序号；未注入回调时为空操作。

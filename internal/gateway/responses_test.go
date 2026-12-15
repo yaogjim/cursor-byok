@@ -926,6 +926,388 @@ func TestGatewayResponsesRealAnthropicAdapterMaxTokensThroughWrapping(t *testing
 	}
 }
 
+func realOpenAIResponsesGateway(t *testing.T, endpoint string, sse string, sawRequest *atomic.Bool) http.Handler {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if sawRequest != nil {
+			sawRequest.Store(true)
+		}
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(writer, sse)
+	}))
+	t.Cleanup(upstream.Close)
+	cfg, _ := gatewayTestConfig(t, "secret-token")
+	providerGateway := forwarder.NewProviderGateway(gatewayStaticChannelResolver{channel: &legacyruntime.ResolvedChannel{
+		ID:             "real-openai",
+		Provider:       "openai",
+		BaseURL:        upstream.URL,
+		APIKey:         "test-key",
+		Model:          "provider-model",
+		OpenAIEndpoint: endpoint,
+	}})
+	return New(providerGateway, staticConfig{cfg: cfg}).Handler()
+}
+
+func sseEvents(lines ...string) string {
+	return strings.Join(append(append([]string(nil), lines...), ""), "\n\n")
+}
+
+func assertGatewayNoFunctionCall(t *testing.T, events []map[string]any, body map[string]any, callID string) {
+	t.Helper()
+	for _, event := range events {
+		if event["type"] != "response.output_item.done" {
+			continue
+		}
+		item, _ := event["item"].(map[string]any)
+		if item != nil && item["type"] == "function_call" && item["call_id"] == callID {
+			t.Fatalf("incomplete item %s emitted output_item.done: %#v", callID, event)
+		}
+	}
+	output, _ := body["output"].([]any)
+	for _, raw := range output {
+		item, _ := raw.(map[string]any)
+		if item != nil && item["type"] == "function_call" && item["call_id"] == callID {
+			t.Fatalf("incomplete item %s promoted into response output: %#v", callID, item)
+		}
+	}
+}
+
+func assertGatewayIncompleteUsage(t *testing.T, body map[string]any, wantInput, wantOutput, wantTotal, wantCached float64) {
+	t.Helper()
+	usage, ok := body["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage missing: %#v", body["usage"])
+	}
+	if usage["input_tokens"] != wantInput || usage["output_tokens"] != wantOutput || usage["total_tokens"] != wantTotal {
+		t.Fatalf("usage = %#v, want input=%v output=%v total=%v", usage, wantInput, wantOutput, wantTotal)
+	}
+	cached := usage["input_tokens_details"].(map[string]any)["cached_tokens"]
+	if cached != wantCached {
+		t.Fatalf("cached_tokens = %v, want %v", cached, wantCached)
+	}
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteTerminalHalfToolArguments(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		`data: {"type":"response.incomplete","response":{"id":"resp-half","model":"provider-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":2},"output_tokens":4},"output":[{"id":"fc_half","type":"function_call","status":"incomplete","call_id":"call_half","name":"read_file","arguments":"{\"path\":\"a"}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	if !sawRequest.Load() {
+		t.Fatalf("local mock upstream was not called; body=%s", response.Body.String())
+	}
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	if body["status"] != "incomplete" {
+		t.Fatalf("status = %v, want incomplete", body["status"])
+	}
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+	}
+	deltas := gatewayEventsOfType(events, "response.output_text.delta")
+	if len(deltas) != 1 || deltas[0]["delta"] != "partial" {
+		t.Fatalf("text deltas = %#v, want partial", deltas)
+	}
+	output := body["output"].([]any)
+	if len(output) != 1 {
+		t.Fatalf("output = %#v, want one incomplete message", output)
+	}
+	message := output[0].(map[string]any)
+	if message["type"] != "message" || message["status"] != "incomplete" {
+		t.Fatalf("output[0] = %#v, want incomplete message", message)
+	}
+	if text := message["content"].([]any)[0].(map[string]any)["text"]; text != "partial" {
+		t.Fatalf("partial text = %v, want partial", text)
+	}
+	assertGatewayNoFunctionCall(t, events, body, "call_half")
+	assertGatewayIncompleteUsage(t, body, 7, 4, 11, 2)
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteItemBeforeTerminal(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_half","call_id":"call_half","name":"read_file","arguments":"","status":"in_progress"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_half","output_index":1,"delta":"{\"path\":\"a"}`,
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_half","call_id":"call_half","name":"read_file","arguments":"{\"path\":\"a","status":"incomplete"}}`,
+		`data: {"type":"response.incomplete","response":{"id":"resp-half-before","model":"provider-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":2},"output_tokens":4}}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+	}
+	deltas := gatewayEventsOfType(events, "response.output_text.delta")
+	if len(deltas) != 1 || deltas[0]["delta"] != "partial" {
+		t.Fatalf("text deltas = %#v, want partial", deltas)
+	}
+	output := body["output"].([]any)
+	if len(output) != 1 {
+		t.Fatalf("output = %#v, want one incomplete message", output)
+	}
+	message := output[0].(map[string]any)
+	if message["type"] != "message" || message["status"] != "incomplete" {
+		t.Fatalf("output[0] = %#v, want incomplete message", message)
+	}
+	if text := message["content"].([]any)[0].(map[string]any)["text"]; text != "partial" {
+		t.Fatalf("partial text = %v, want partial", text)
+	}
+	assertGatewayNoFunctionCall(t, events, body, "call_half")
+	assertGatewayIncompleteUsage(t, body, 7, 4, 11, 2)
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteKeepsCompletedToolBesideHalfTool(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_complete","call_id":"call_complete","name":"read_file","arguments":"","status":"in_progress"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_complete","output_index":1,"delta":"{\"path\":"}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_complete","output_index":1,"delta":"\"a\"}"}`,
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_complete","call_id":"call_complete","name":"read_file","arguments":"{\"path\":\"a\"}","status":"completed"}}`,
+		`data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_half","call_id":"call_half","name":"read_file","arguments":"","status":"in_progress"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_half","output_index":2,"delta":"{\"path\":\"b"}`,
+		`data: {"type":"response.incomplete","response":{"id":"resp-mixed","model":"provider-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":2},"output_tokens":4},"output":[{"id":"fc_complete","type":"function_call","status":"completed","call_id":"call_complete","name":"read_file","arguments":"{\"path\":\"a\"}"},{"id":"fc_half","type":"function_call","status":"incomplete","call_id":"call_half","name":"read_file","arguments":"{\"path\":\"b"}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello","tools":[{"type":"function","name":"read_file"}]}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+	}
+	deltas := gatewayEventsOfType(events, "response.output_text.delta")
+	if len(deltas) != 1 || deltas[0]["delta"] != "partial" {
+		t.Fatalf("text deltas = %#v, want partial", deltas)
+	}
+	output := body["output"].([]any)
+	if len(output) != 2 {
+		t.Fatalf("output count = %d, want 2 (incomplete message + completed tool): %#v", len(output), output)
+	}
+	message := output[0].(map[string]any)
+	if message["type"] != "message" || message["status"] != "incomplete" {
+		t.Fatalf("output[0] = %#v, want incomplete message", message)
+	}
+	if text := message["content"].([]any)[0].(map[string]any)["text"]; text != "partial" {
+		t.Fatalf("partial text = %v, want partial", text)
+	}
+	tool := output[1].(map[string]any)
+	if tool["type"] != "function_call" || tool["status"] != "completed" || tool["call_id"] != "call_complete" || tool["arguments"] != `{"path":"a"}` {
+		t.Fatalf("output[1] = %#v, want completed call_complete tool", tool)
+	}
+	assertGatewayNoFunctionCall(t, events, body, "call_half")
+	completedEvents := gatewayEventsOfType(events, "response.output_item.done")
+	toolDoneCount := 0
+	for _, event := range completedEvents {
+		if item, _ := event["item"].(map[string]any); item != nil && item["type"] == "function_call" {
+			toolDoneCount++
+			if item["call_id"] != "call_complete" {
+				t.Fatalf("unexpected completed tool item: %#v", item)
+			}
+		}
+	}
+	if toolDoneCount != 1 {
+		t.Fatalf("completed tool output_item.done count = %d, want 1", toolDoneCount)
+	}
+	assertGatewayIncompleteUsage(t, body, 7, 4, 11, 2)
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteExplicitItemWithValidArgsIsNotCompleted(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		`data: {"type":"response.incomplete","response":{"id":"resp-explicit","model":"provider-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":4,"output_tokens":2},"output":[{"id":"fc_explicit","type":"function_call","status":"incomplete","call_id":"call_explicit","name":"read_file","arguments":"{}"}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	assertGatewayNoFunctionCall(t, events, body, "call_explicit")
+}
+
+func TestGatewayResponsesRealOpenAIAdapterCompletedNoArgToolStillCompletes(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_noargs","call_id":"call_noargs","name":"get_time","arguments":"","status":"in_progress"}}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_noargs","call_id":"call_noargs","name":"get_time","arguments":"","status":"completed"}}`,
+		`data: {"type":"response.completed","response":{"id":"resp-ok","model":"provider-model","status":"completed","usage":{"input_tokens":5,"output_tokens":2},"output":[{"id":"fc_noargs","type":"function_call","status":"completed","call_id":"call_noargs","name":"get_time","arguments":""}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello","tools":[{"type":"function","name":"get_time"}]}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.completed")
+	body := gatewayResponseObject(t, terminal)
+	if body["status"] != "completed" {
+		t.Fatalf("status = %v, want completed", body["status"])
+	}
+	output := body["output"].([]any)
+	if len(output) != 1 {
+		t.Fatalf("output = %#v, want one completed no-arg tool", output)
+	}
+	tool := output[0].(map[string]any)
+	if tool["type"] != "function_call" || tool["status"] != "completed" || tool["call_id"] != "call_noargs" || tool["arguments"] != "" {
+		t.Fatalf("output[0] = %#v, want completed no-arg call_noargs tool", tool)
+	}
+	if len(gatewayEventsOfType(events, "response.incomplete")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected incomplete/failed terminal: %s", response.Body.String())
+	}
+	usage := body["usage"].(map[string]any)
+	if usage["input_tokens"] != float64(5) || usage["output_tokens"] != float64(2) || usage["total_tokens"] != float64(7) {
+		t.Fatalf("usage = %#v, want input=5 output=2 total=7", usage)
+	}
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteItemThenDisconnectStaysFailed(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_half","call_id":"call_half","name":"read_file","arguments":"","status":"in_progress"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_half","output_index":1,"delta":"{\"path\":\"a"}`,
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_half","call_id":"call_half","name":"read_file","arguments":"{\"path\":\"a","status":"incomplete"}}`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.failed")
+	body := gatewayResponseObject(t, terminal)
+	errBody, ok := body["error"].(map[string]any)
+	if !ok || errBody["code"] != "provider_error" {
+		t.Fatalf("response.error = %#v, want code provider_error", body["error"])
+	}
+	if len(gatewayEventsOfType(events, "response.incomplete")) != 0 || len(gatewayEventsOfType(events, "response.completed")) != 0 {
+		t.Fatalf("unexpected success/incomplete terminal: %s", response.Body.String())
+	}
+	assertGatewayNoFunctionCall(t, events, body, "call_half")
+}
+
+func assertGatewayNoGenerateImageTool(t *testing.T, events []map[string]any, body map[string]any) {
+	t.Helper()
+	for _, event := range events {
+		if event["type"] != "response.output_item.done" {
+			continue
+		}
+		item, _ := event["item"].(map[string]any)
+		if item != nil && item["type"] == "function_call" && item["name"] == "GenerateImage" {
+			t.Fatalf("incomplete image_generation_call emitted completed tool event: %#v", event)
+		}
+	}
+	output, _ := body["output"].([]any)
+	for _, raw := range output {
+		item, _ := raw.(map[string]any)
+		if item != nil && item["type"] == "function_call" && item["name"] == "GenerateImage" {
+			t.Fatalf("incomplete image_generation_call promoted into response output: %#v", item)
+		}
+	}
+}
+
+func TestGatewayResponsesRealOpenAIAdapterIncompleteImageItemSkipsCompletedTool(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"ig_partial","output_index":0,"partial_image_b64":"cGFydGlhbA==","output_format":"png"}`,
+		`data: {"type":"response.incomplete","response":{"id":"resp-img-incomplete","model":"provider-model","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":2},"output_tokens":4},"output":[{"id":"ig_partial","type":"image_generation_call","status":"incomplete"}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	if !sawRequest.Load() {
+		t.Fatalf("local mock upstream was not called; body=%s", response.Body.String())
+	}
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.incomplete")
+	body := gatewayResponseObject(t, terminal)
+	if body["status"] != "incomplete" {
+		t.Fatalf("status = %v, want incomplete", body["status"])
+	}
+	details, ok := body["incomplete_details"].(map[string]any)
+	if !ok || details["reason"] != "max_output_tokens" {
+		t.Fatalf("incomplete_details = %#v, want reason max_output_tokens", body["incomplete_details"])
+	}
+	if len(gatewayEventsOfType(events, "response.completed")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected competing terminal: %s", response.Body.String())
+	}
+	assertGatewayNoGenerateImageTool(t, events, body)
+	assertGatewayIncompleteUsage(t, body, 7, 4, 11, 2)
+}
+
+func TestGatewayResponsesRealOpenAIAdapterCompletedTerminalWithIncompleteImageItemStaysFailed(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"ig_partial","output_index":0,"partial_image_b64":"cGFydGlhbA==","output_format":"png"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-img-contradictory","model":"provider-model","status":"completed","usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":2},"output_tokens":4},"output":[{"id":"ig_partial","type":"image_generation_call","status":"incomplete"}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.failed")
+	body := gatewayResponseObject(t, terminal)
+	errBody, ok := body["error"].(map[string]any)
+	if !ok || errBody["code"] != "provider_error" {
+		t.Fatalf("response.error = %#v, want code provider_error", body["error"])
+	}
+	if len(gatewayEventsOfType(events, "response.incomplete")) != 0 || len(gatewayEventsOfType(events, "response.completed")) != 0 {
+		t.Fatalf("unexpected success/incomplete terminal: %s", response.Body.String())
+	}
+	assertGatewayNoGenerateImageTool(t, events, body)
+}
+
+func TestGatewayResponsesRealOpenAIAdapterCompletedImageItemStillEmitsTool(t *testing.T) {
+	sse := sseEvents(
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"ig_complete","output_index":0,"partial_image_b64":"ZmluYWw=","output_format":"png"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-img-complete","model":"provider-model","status":"completed","usage":{"input_tokens":5,"output_tokens":2},"output":[{"id":"ig_complete","type":"image_generation_call","status":"completed"}]}}`,
+		`data: [DONE]`,
+	)
+	var sawRequest atomic.Bool
+	response := doGatewayRequest(t, realOpenAIResponsesGateway(t, "/v1/responses", sse, &sawRequest), http.MethodPost, responsesPath, "secret-token", `{"model":"public-a","stream":true,"input":"hello"}`)
+	events := decodeGatewaySSE(t, response.Body.String())
+	terminal := assertGatewaySingleTerminal(t, events, "response.completed")
+	body := gatewayResponseObject(t, terminal)
+	if body["status"] != "completed" {
+		t.Fatalf("status = %v, want completed", body["status"])
+	}
+	if len(gatewayEventsOfType(events, "response.incomplete")) != 0 || len(gatewayEventsOfType(events, "response.failed")) != 0 {
+		t.Fatalf("unexpected incomplete/failed terminal: %s", response.Body.String())
+	}
+	output, ok := body["output"].([]any)
+	if !ok || len(output) != 1 {
+		t.Fatalf("output = %#v, want one completed GenerateImage tool", body["output"])
+	}
+	tool, _ := output[0].(map[string]any)
+	if tool == nil || tool["type"] != "function_call" || tool["name"] != "GenerateImage" || tool["status"] != "completed" {
+		t.Fatalf("output[0] = %#v, want completed GenerateImage tool", output[0])
+	}
+	arguments, _ := tool["arguments"].(string)
+	if !strings.Contains(arguments, `"image_data":"ZmluYWw="`) {
+		t.Fatalf("GenerateImage arguments = %q, want partial image data", arguments)
+	}
+	usage := body["usage"].(map[string]any)
+	if usage["input_tokens"] != float64(5) || usage["output_tokens"] != float64(2) || usage["total_tokens"] != float64(7) {
+		t.Fatalf("usage = %#v, want input=5 output=2 total=7", usage)
+	}
+}
+
 func TestGatewayResponsesFailureFinalizesPartialTextItem(t *testing.T) {
 	cases := []struct {
 		name string

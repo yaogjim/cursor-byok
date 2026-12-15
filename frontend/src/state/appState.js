@@ -2137,33 +2137,172 @@ export async function reloadUserConfig(options = {}) {
   return config;
 }
 
-export async function saveModelAdapterAt(index, adapter) {
-  const nextAdapters = normalizeModelAdapters(appState.modelAdapters);
-  const nextAdapter = normalizeModelAdapter(adapter);
-  const targetIndex = index >= 0 && index < nextAdapters.length ? index : nextAdapters.length;
-
-  if (index >= 0 && index < nextAdapters.length) {
-    nextAdapters.splice(index, 1, nextAdapter);
-  } else {
-    nextAdapters.push(nextAdapter);
+function rewriteAdapterFallbackChannelIDs(adapter, remap) {
+  const map = remap && typeof remap === "object" ? remap : {};
+  if (Object.keys(map).length === 0) {
+    return adapter;
   }
-
-  const currentConfig = await loadPersistedUserConfig();
-  const result = await persistConfigPayload(
-    {
-      ...currentConfig,
-      modelAdapters: nextAdapters,
-    },
-    { modelAdaptersOnly: true },
-  );
-  if (!result.ok) {
-    return result;
-  }
+  const rewrite = (value) => map[asString(value)] || asString(value);
+  const fallback = normalizeProviderFallback(adapter.providerFallback);
   return {
-    ...result,
-    index: targetIndex,
-    adapter: appState.modelAdapters[targetIndex] ?? null,
+    ...adapter,
+    providerFallback: {
+      ...fallback,
+      primaryChannelID: rewrite(fallback.primaryChannelID),
+      candidateChannelIDs: fallback.candidateChannelIDs.map(rewrite),
+    },
   };
+}
+
+function applyChannelIDRemapToPageState(remap) {
+  if (!remap || Object.keys(remap).length === 0) {
+    return;
+  }
+  appState.modelAdapters = normalizeModelAdapters(appState.modelAdapters)
+    .map((adapter) => rewriteAdapterFallbackChannelIDs(adapter, remap));
+  appState.gatewayPublicModels = asArray(appState.gatewayPublicModels).map((item) => {
+    const normalized = normalizeGatewayPublicModel(item);
+    if (remap[normalized.targetAdapterID]) {
+      normalized.targetAdapterID = remap[normalized.targetAdapterID];
+    }
+    return normalized;
+  });
+}
+
+export async function saveModelAdapterAt(index, adapter) {
+  if (appState.configSaving) {
+    return { ok: false, error: "已有配置操作正在进行，请稍后再试" };
+  }
+  appState.configSaving = true;
+  try {
+    const targetInput = normalizeModelAdapter(adapter);
+    const requestedID = asString(targetInput.id);
+    const pageBefore = normalizeModelAdapters(appState.modelAdapters);
+    if (requestedID) {
+      const pageMatches = pageBefore.filter((item) => asString(item.id) === requestedID);
+      if (pageMatches.length > 1) {
+        return { ok: false, error: "页面存在重复的模型标识，无法唯一定位目标模型" };
+      }
+    }
+
+    const currentConfig = await loadPersistedUserConfig();
+    const diskAdapters = normalizeModelAdapters(currentConfig.modelAdapters);
+    let diskTargetIndex = -1;
+    if (requestedID) {
+      const diskMatches = [];
+      diskAdapters.forEach((item, itemIndex) => {
+        if (asString(item.id) === requestedID) {
+          diskMatches.push(itemIndex);
+        }
+      });
+      if (diskMatches.length === 0) {
+        return { ok: false, error: "目标模型配置已不存在，请刷新后重试" };
+      }
+      if (diskMatches.length > 1) {
+        return { ok: false, error: "磁盘存在重复的模型标识，无法唯一定位目标模型" };
+      }
+      diskTargetIndex = diskMatches[0];
+    }
+
+    const mergedAdapters = diskTargetIndex >= 0
+      ? diskAdapters.map((item, itemIndex) => (
+          itemIndex === diskTargetIndex
+            ? { ...targetInput, id: requestedID, sort: item.sort }
+            : item
+        ))
+      : [
+          ...diskAdapters,
+          { ...targetInput, id: "", sort: diskAdapters.length + 1 },
+        ];
+
+    const normalized = normalizeConfig({
+      ...currentConfig,
+      modelAdapters: mergedAdapters,
+    });
+    const prepared = prepareModelAdaptersForPersist(
+      normalized.modelAdapters,
+      (adaptersWithIds) => validateModelAdapters(adaptersWithIds),
+    );
+    if (!prepared.ok) {
+      return { ok: false, error: prepared.error };
+    }
+    const payload = serializeConfigPayload({
+      ...normalized,
+      modelAdapters: prepared.payloadAdapters,
+    });
+    await saveModelAdapters(payload);
+    const persisted = await loadPersistedUserConfig();
+
+    const targetKey = buildModelAdapterIdentityKey(targetInput);
+    const persistedAdapters = normalizeModelAdapters(persisted.modelAdapters);
+    const expectedIndex = diskTargetIndex >= 0 ? diskTargetIndex : persistedAdapters.length - 1;
+    let savedTarget = persistedAdapters[expectedIndex] ?? null;
+    if (!savedTarget || buildModelAdapterIdentityKey(savedTarget) !== targetKey) {
+      const matches = persistedAdapters.filter((item) => buildModelAdapterIdentityKey(item) === targetKey);
+      if (matches.length === 1) {
+        savedTarget = matches[0];
+      }
+    }
+    if (!savedTarget) {
+      return { ok: false, error: "保存后未能定位目标模型，请刷新后重试" };
+    }
+
+    const savedAdapter = normalizeModelAdapter(savedTarget);
+    const savedID = asString(savedAdapter.id);
+    const remap = requestedID && savedID && requestedID !== savedID
+      ? { [requestedID]: savedID }
+      : {};
+    const currentPage = normalizeModelAdapters(appState.modelAdapters);
+    let pageTargetIndex = -1;
+    if (requestedID) {
+      const matches = [];
+      currentPage.forEach((item, itemIndex) => {
+        if (asString(item.id) === requestedID) {
+          matches.push(itemIndex);
+        }
+      });
+      if (matches.length === 1) {
+        pageTargetIndex = matches[0];
+      }
+    } else {
+      const hintIndex = Number.isInteger(index) && index >= 0 && index < currentPage.length ? index : -1;
+      if (hintIndex >= 0 && asString(currentPage[hintIndex].id) === "") {
+        pageTargetIndex = hintIndex;
+      }
+    }
+
+    const nextPage = currentPage.map((item) => ({ ...item }));
+    if (pageTargetIndex >= 0) {
+      const previousSort = nextPage[pageTargetIndex].sort;
+      nextPage[pageTargetIndex] = { ...savedAdapter, sort: previousSort };
+    } else if (!requestedID) {
+      pageTargetIndex = nextPage.length;
+      nextPage.push({ ...savedAdapter, sort: nextPage.length + 1 });
+    }
+    appState.modelAdapters = normalizeModelAdapters(nextPage);
+    applyChannelIDRemapToPageState(remap);
+
+    savedConfigSectionSnapshots.models = JSON.stringify(persistedAdapters);
+    const persistedGateway = normalizeGatewayConfig(persisted.gateway);
+    savedConfigSectionSnapshots.gateway = snapshotGatewaySection({
+      gatewayEnabled: persistedGateway.enabled,
+      gatewayListenAddr: persistedGateway.listenAddr,
+      gatewayPublicModels: persistedGateway.publicModels,
+    });
+    appState.lastAgentModelHash = asString(persisted.lastAgentModelHash);
+    rememberSavedOutboundProxy(persisted.outboundProxy);
+
+    return {
+      ok: true,
+      error: "",
+      index: pageTargetIndex,
+      adapter: savedAdapter,
+    };
+  } catch (error) {
+    return { ok: false, error: toUserError(error) };
+  } finally {
+    appState.configSaving = false;
+  }
 }
 
 export async function fetchAvailableModelIDs(payload) {

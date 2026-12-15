@@ -7,6 +7,45 @@
 
 ## 一、待完成的内容
 
+### v2.4.0 二次审查实施与验证（R11–R18）
+
+基线 `f9d3190`，macOS arm64，Go 1.26.1。Go 验证先固定原缓存路径，再使用临时 `HOME` / `USERPROFILE`；模型流量仅发往本机模拟服务。另有非本轮的构建配置及文档改动，原样保留。
+
+| 工单 | 修前现象或基线 | 本轮局部验证 |
+| --- | --- | --- |
+| R11 | 隔离副本用 `HEAD` 的 `appState.js` 运行 `node scripts/test-model-single-save.mjs` 退出 1：保存 A 后磁盘列表只剩 A。 | 同一脚本修后退出 0：待删除 B 和合法网关映射保留，显式保存整页才提交；覆盖未保存排序、复制/新增、身份变化、目标缺失和拒写。 |
+| R12 | `node scripts/test-model-editor-component.mjs` 退出 1：异步预读期间输入 B 被旧快照 A 覆盖；回归补测还发现旧测试成功结果吞掉本次异常。 | 同一脚本退出 0：真实 Vue 组件经内存接口覆盖预读、写入、回读、改回原值、失败、双击、本次测试异常和提交版本识别。未使用已安装桌面界面。 |
+| R13 | `go test -count=1 -p 1 ./internal/gateway -run 'TestGatewayResponsesRealOpenAIAdapter(Incomplete\|.*ImageItem)'` 对应两组定向用例修前均退出 1：半截参数导致错误终态，未完成图像项仍发送工具完成事件。 | 修后 Gateway 和模型适配器全包、定向及局部 `go vet` 退出 0；保留唯一明确 `response.incomplete`、正文、用量和完整工具，断线仍失败；正常无参工具、正常图像和 Chat Completions 原语义保留。 |
+| R14 | `/tmp/r14-red.log`：四种续写子用例失败，普通取消对照通过。 | `TestStreamContinuationCancelReusesFlushRulesAndNextCompile` 和 `TestCancelWithoutContinuationStillPersistsFullOutputAndSignature` 在最终定向合跑退出 0；覆盖部分重合、完全重合、待匹配、失配、重开历史与真实编译；被抑制的推理不携带签名。 |
+| R15 | 正时区固定时钟的 24 小时查询漏掉昨日分片；定向测试退出 1。 | `go test -count=1 -p 1 ./internal/requestlog` 退出 0；列表、汇总和模型选项使用相同时间边界，覆盖 UTC、正负偏移、夏令时、边界和跨日 20 万条预算；清理未扩大到额外日期。 |
+| R16 | `src` 下 6 个 `node:test` 文件单独通过，但原统一入口不发现它们。 | `npm run build`、`yarn test` 退出 0，共 17 个测试入口（11 个脚本、6 个 `node:test` 文件）；两类临时失败样本均返回非零并继续执行其余用例。四语共 815 键无空值。趋势图固定用默认口径，概况开关仅影响概况卡片，未改后端统计。 |
+| R17 | `/tmp/r17-red.log`：保留订阅同编号换轮的三个场景失败，相同首包去重对照通过。独立复核另发现旧轮次状态和待处理工具可能跨代。 | 最终 `go test -count=1 -p 1 ./internal/backend/forwarder -run 'TestR17\|TestBidiAppendSameRequestID\|TestStreamContinuationCancelReusesFlushRulesAndNextCompile\|TestCancelWithoutContinuationStillPersistsFullOutputAndSignature\|TestBidiRunRedelivery' -v` 退出 0（11.830s）。覆盖已结束、仍在流式、迟到事件、重复首包、旧取消命令和旧工具结果。保留订阅及旧代工具记录；仅有 `message_id` 的控制消息仍有同 ID 歧义，且需要补换代与运行中命令交错、旧记录回收的验证。 |
+| R18 | `go test -count=1 -p 1 ./internal/backend/agent/model -run '^TestR18' -v` 退出 0（刻画现状，并非修复验收）：两个本机渠道分别收到托管工具 2xx 空流 `1/1`、无工具空流 `2/1`、明确 429 `2/1` 次请求。 | 仅新增测试，策略未改。建议在托管工具请求已发出且首渠道有 2xx 但没有明确终态时禁止跨渠道重发，无工具维持原行为；明确拒绝的 429 是否保留切换应单独按供应商契约确认。代价是部分空流请求会直接失败。计数证明请求发生重发，不证明工具已重复执行。 |
+| 迁移补验 | 保留未知条目的跨平台用例已存在；本轮新增旧根仅含可迁移内容的完整收尾用例。 | `go test -count=1 -p 1 ./internal/appdata -run 'TestEnsureAssistantHomePortable' -v` 退出 0（macOS）；目标字节一致，旧空根已消失，重复运行稳定。Windows 真机未验证，不改清理策略。 |
+
+- 本机候选：`bin/review2-macos-arm64/cursor-byok`，版本注入 `2.4.0`，`production` 标记，Mach-O arm64，`codesign --verify --strict` 退出 0，SHA-256 `c189ad8345f756933c36ee9757878eeb366369afb154f7bccd20246b91d71253`。只生成二进制，不修改已有安装包，不启动、不安装、不发布。
+- Go 全量验收：首次 `go test -count=1 -p 1 ./...` 遇到 `internal/app` 链接磁盘空间不足；空间恢复后原命令复跑退出 0，38 个测试包通过。`go vet -p 1 ./...` 和 `cursor-tab-server`、`tools/cursor-cli-model-pool`、`tools/log-analyzer` 的 `go test -count=1 -p 1 ./...` 均退出 0。运行日志位于 `/tmp/cursor-byok-review2.8MKT0g/`；同一候选独立复跑 `yarn test` 退出 0、17 个入口全部执行。
+- 请求日志的首次竞态检查发现测试夹具修改全局 `time.Local` 会与异步清理冲突。改为每个日志存储实例使用自己的时区，测试不再写全局时区。修订后请求日志普通全包及竞态全包分别退出 0（`/tmp/cursor-byok-r15-fix-normal.log`、`/tmp/cursor-byok-r15-fix-race.log`），生产二进制已用修订后的源码重建。
+- 逐包竞态验收命令为 `go test -race -count=1 -timeout=15m -p 1`；appdata、bridge、gateway、模型、配置、forwarder 六包退出 0，其中 forwarder 446.017s。请求日志修订后退出 0；随后 app、backend、bridge、gateway、requestlog 普通全包复测及根模块 `go vet` 退出 0（`rebuild.status` 与 `post-r15-*.log`）。
+- 尚未验收：Windows 原生迁移、真实桌面端保存与发送路径、其他目标平台、远端工作流、日俄母语复核。R17 残留的协议与并发边界不因用例通过而视为消除。
+
+#### 第二轮评审后的收口（R17）
+
+- 修前/修后证据：修前定向 4 个用例退出码 1（`/tmp/r17_red2.log`）：`TestR17BrokerGenerationNotReusedAfterRemoveIfIdle`（重建流复用了代号 0）、`TestR17CancelSideEffectsDoNotLeakIntoNewGeneration`（新代 pending completion 被旧代污染）、`TestR17SupersededRunCommandFailsSequenceAndRetryExecutesOnce`（被跨代丢弃的 run 命令仍被确认为成功）、`TestR17BrokerNewGenerationResetsTurnFieldsAndIsolatesPendingTools`（仅带 `message_id` 的回执在旧代仍保留同编号时匹配了新代 pending）。修后同组定向用例退出码 0（`/tmp/r17_green2.log`）。
+- 本轮实现：① broker 级单调代号：`ActiveStream.Generation` 不再在流删除后从 0 重来，`StreamBroker.nextGeneration` 单调分配，`OpenStream` 与换代重置都经 `allocateGenerationLocked`/`reserveGenerationLocked`；回归来源是旧流删掉后用同一 `requestID` 重建时，旧 bound 取消意图能命中新流。② `handleCancelIntent` 改为代次租约：锁内采集本代快照，锁外写回前逐项校验代次，覆盖中断输出、取消条目、pending checkpoint 清理、pending provider completion、provider 终态、`TurnPhaseCanceled` 和 model_call final；历史追加走 `appendConversationEntriesAtGeneration`，保持按条目顺序稳定追加（前缀缓存规范）。③ 被跨代丢弃的 `run` 命令改返回 `errStreamCommandSuperseded`，BidiAppend 的 settle 走 `Fail` 回滚而不是 `Commit`，重传仍能只执行一次；`exec_result`/`interaction_result` 保持静默忽略语义不变。④ 仅带 `message_id` 的旧 exec 回执不再匹配新代同编号 pending（旧代仍有记录或已回收墓碑时保守忽略；带 `exec_id` 不受影响）。⑤ 测试加强：generation 断言改为相对基线；固定 sleep 改为信号/actor 屏障；旧 provider 取消回调在回调内获取 `stream.mu` 以暴露锁内回调死锁；墓碑上界改用真实数字 interaction ID 验证最旧淘汰、最新保留。
+- 全包回归与修复：修后定向通过后，forwarder 全包先出现回归失败 `TestRegressionConcurrentRunsWithPrecreatedStreamsDoNotKillEachOther`（`bidi_stage_repro_test.go:276`，`req-b 命令未按 FIFO 入队：[run]`，日志 `/tmp/cursor-byok-review2.8MKT0g/round3-forwarder.log`）。根因是该测试手工构造的 `streamCommandEnvelope` 未填 `generation`，零值被新代次校验判为跨代丢弃；同时夹具以 `turnSeq=1` 预创建占位流，而 run 以 `turnSeq=0` 打开会触发换代。修复只补 `generation: currentStreamGeneration(stream)` 并新增 `seedReproStreamWithTurn` 把夹具对齐生产的 `turnSeq=0`，未放宽代次校验、未改断言。修复后定向单测退出码 0、forwarder 全包退出码 0、`go vet ./internal/backend/forwarder` 退出码 0（日志 `/tmp/cursor-byok-r3-fXLdoC/logs-fix/`：`single-test.log`、`full-test.log`、`vet.log`）。
+- 根模块复验：`go test -count=1 -p 1 ./...` 退出码 0（38 个可见包全 ok、无失败、无 ENOSPC，日志 `/tmp/cursor-byok-review2.8MKT0g/full-root.log`）；`go vet -p 1 ./...` 退出码 0（`/tmp/cursor-byok-review2.8MKT0g/full-vet.log` 为空）。
+- 竞态复验：`GOFLAGS=-mod=readonly go test -race -count=1 -p 1 -timeout=15m ./internal/backend/forwarder ./internal/requestlog` 退出码 0，`ok cursor/internal/backend/forwarder 435.717s`、`ok cursor/internal/requestlog 62.276s`，日志 `/tmp/cursor-byok-review2.8MKT0g/race-final.log`，无 ENOSPC。
+- 原生二进制重建：构建方式取自 `build/darwin/Taskfile.yml`（版本来自 `go run ./scripts/release version -config ./build/config.yml`，输出 2.4.0），实际命令 `GOFLAGS=-mod=readonly go build -tags production -trimpath -buildvcs=false -ldflags="-w -s -X cursor/internal/buildinfo.Version=2.4.0" -o bin/review2-macos-arm64/cursor-byok .`；`CGO_ENABLED=1`、`MACOSX_DEPLOYMENT_TARGET=10.15`，`go version go1.26.1 darwin/arm64`，构建退出码 0、约 6 秒，日志 `/tmp/cursor-byok-review2.8MKT0g/r17-native-build.log`。新产物为 Mach-O 64-bit arm64，65684370 字节（约 62.6 MiB），SHA-256 `32ef28702f2bbae359566651fd7f698c92311f794c93f91f031578ecabaf8f74`；旧产物 SHA-256 `c189ad8345f756933c36ee9757878eeb366369afb154f7bccd20246b91d71253`（65651250 字节）。主程序不解析命令行参数、直接启动 GUI，因此未用 `--version` 启动；版本确认方式为检查注入值与二进制内 `strings -a` 可见的 `v2.4.0`。`codesign --verify --strict` 退出码 0、无输出；`codesign -dv` 显示 `Signature=adhoc`、`flags=0x20002(adhoc,linker-signed)`，即链接器 ad-hoc 签名，不是开发者证书签名，也不是未签名。构建前可用磁盘 1.6 GiB、构建后 1.4 GiB，全程无 ENOSPC。
+- R17 残余风险（本轮未解决，不得写成已消除）：
+  - `handleProviderEvent` 及 exec/metadata 等长 handler 只在入口校验代次，进入 handler 后若发生换代仍可能写入新代（与 provider token 校验后的窗口同源）；本轮未构造该交错的测试。严重性中，取决于窗口命中。
+  - 取消落盘是两次独立 append（中断输出、取消控制条目），换代恰好发生在两次之间会留下“旧轮已写中断输出、缺取消元数据”；旧条目仍在换代前落盘，不污染新轮顺序。
+  - 撤销代号只在同一 `request_id` 内保证不复用；对象内 `Generation++` 的数值可能与其他流的代号重合，当前所有比较都绑定同一流对象，不产生错误匹配，但未来若按代号跨流关联需修改。
+  - 仅带 `message_id` 且新轮合法复用同编号的旧回执会被保守忽略。
+  - 墓碑每条 exec 记录可能占两个 key，128 上限实际保留的旧工具数少于 128，超出后最迟到的回执返回 not found 而非静默成功（有界性代价）。
+  - `TestR17SupersededRunCommandFailsSequenceAndRetryExecutesOnce` 的 hook 位于 actor 两次校验之后，实际命中 `handleRunIntent` 入口校验分支；actor 出队即丢弃走 `supersededCommandResult` 的分支未直接覆盖（两条路径最终同为 Fail）。
+  - `TestR17CancelSideEffectsDoNotLeakIntoNewGeneration` 设 `store=nil`，未覆盖真实 `AppendEntries` 持久化分支。
+
 ### 全项目审查缺陷修复验证（R01–R10）
 
 工作区基于 `194a446`；修复现随 v2.4.0 提交（见下方「v2.4.0 提交与 macOS 构建」）。以下结果均来自临时用户目录、公开入口的本地模拟或浏览器中的内存接口。独立评审覆盖 R01–R04；发现的取消后重复落盘、代次结算、原生截断用量和续写状态复用问题已修正并复测。

@@ -279,12 +279,29 @@ type Service struct {
 	// runPersistedTestHook 仅由测试注入，用于在 run 越过落盘点之后制造确定性失败，
 	// 覆盖“落盘后失败”的记账与安全恢复；生产路径恒为 nil，不影响行为。
 	runPersistedTestHook atomic.Pointer[runPersistedTestHookFunc]
+	// cancelAfterSnapshotTestHook 仅由测试注入，用于在取消快照采集之后注入换代，
+	// 验证锁外副作用按代次保护；生产路径恒为 nil。
+	cancelAfterSnapshotTestHook atomic.Pointer[cancelAfterSnapshotTestHookFunc]
 }
 
 type actorCommandTestHookFunc func(*ActiveStream, streamCommand)
 
 // runPersistedTestHookFunc 在用户回合落盘之后、启动 run 之前被调用；返回错误即模拟落盘后失败。
 type runPersistedTestHookFunc func() error
+
+// cancelAfterSnapshotTestHookFunc 在取消 handler 采集本代快照之后、执行锁外副作用之前被调用。
+type cancelAfterSnapshotTestHookFunc func(*ActiveStream)
+
+func (service *Service) setCancelAfterSnapshotTestHook(hook cancelAfterSnapshotTestHookFunc) {
+	if service == nil {
+		return
+	}
+	if hook == nil {
+		service.cancelAfterSnapshotTestHook.Store(nil)
+		return
+	}
+	service.cancelAfterSnapshotTestHook.Store(&hook)
+}
 
 func (service *Service) setActorCommandTestHook(hook actorCommandTestHookFunc) {
 	if service == nil {
@@ -920,6 +937,9 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 
 // handleRunIntent 处理 run/prewarm 类 intent，负责建会话、写 turn 和拉起 provider。
 func (service *Service) handleRunIntent(intent InboundIntent) error {
+	if stream, ok := service.broker.Get(intent.RequestID); ok && stream != nil && !streamIntentGenerationMatches(stream, intent) {
+		return errStreamCommandSuperseded
+	}
 	intent.UserMessage = normalizeUserMessageForStorage(intent.UserMessage)
 	conversation, effectiveMode, turnSeq, initialEntries, err := service.bootstrapRuntimeConversation(intent)
 	if err != nil {
@@ -1018,15 +1038,15 @@ func (service *Service) startPersistedRun(intent InboundIntent, conversation *Co
 	stream.ManualCompaction = intent.ManualCompaction
 	stream.PendingProviderAction = providerActionNone
 	stream.PendingCompaction = nil
-	stream.PendingExecs = make(map[string]runtimecore.PendingExec)
-	stream.PendingInteractions = make(map[string]runtimecore.PendingInteraction)
+	// PendingExecs / PendingInteractions 按 generation 保留并隔离：
+	// 新一代不会清空旧工具记录，也不会把旧代工具回执匹配进新轮。
 	stream.RecentCompletedExecs = make(map[uint32]time.Time)
 	stream.BackgroundShells = make(map[string]*BackgroundShellState)
 	stream.BackgroundShellsByMessageID = make(map[uint32]string)
 	stream.BackgroundShellsByExecID = make(map[string]string)
 	stream.TimerTokens = make(map[string]uint64)
-	stream.CurrentProviderToken = 0
-	stream.CurrentCompactionToken = 0
+	// CurrentProviderToken / CurrentCompactionToken 在同一流内保持单调递增，
+	// 新代次不得归零，否则上一代迟到事件可能与新一代 token 重合。
 	stream.OverflowRecoveryAttempted = false
 	stream.ProviderAccumulatedText = ""
 	stream.ProviderAccumulatedReasoning = ""
@@ -1124,6 +1144,114 @@ func (service *Service) snapshotVisibleTurns(conversation *ConversationFile) ([]
 	return cloneByteSlices(state.GetTurns()), nil
 }
 
+type cancelIntentSnapshot struct {
+	turnSeq        int64
+	requestID      string
+	conversationID string
+	hasCheckpoint  bool
+	replayActivity bool
+
+	modelCallID                    string
+	providerPass                   int
+	text                           string
+	rawReasoning                   string
+	reasoningSignature             string
+	reasoningSignatureSource       string
+	reasoningItemID                string
+	reasoningStatus                string
+	reasoningSummary               []byte
+	reasoningOrigin                modeladapter.ReasoningOrigin
+	continuationIndex              int
+	continuationMismatch           bool
+	continuationRemainderText      string
+	continuationRemainderReasoning string
+	pendingExecs                   []runtimecore.PendingExec
+}
+
+func snapshotCancelIntentLocked(stream *ActiveStream, fallbackRequestID string, fallbackConversationID string) cancelIntentSnapshot {
+	snap := cancelIntentSnapshot{
+		turnSeq:                        stream.TurnSeq,
+		requestID:                      firstNonEmpty(strings.TrimSpace(stream.RequestID), strings.TrimSpace(fallbackRequestID)),
+		conversationID:                 firstNonEmpty(strings.TrimSpace(stream.ConversationID), strings.TrimSpace(fallbackConversationID)),
+		hasCheckpoint:                  stream.CheckpointConversation != nil,
+		replayActivity:                 checkpointTurnHasReplayActivityLocked(stream),
+		modelCallID:                    strings.TrimSpace(stream.CurrentModelCallID),
+		providerPass:                   stream.ProviderPassCount,
+		text:                           stream.ProviderAccumulatedText,
+		rawReasoning:                   stream.ProviderAccumulatedReasoning,
+		reasoningSignature:             stream.ProviderAccumulatedReasoningSignature,
+		reasoningSignatureSource:       stream.ProviderAccumulatedReasoningSignatureSource,
+		reasoningItemID:                stream.ProviderAccumulatedReasoningItemID,
+		reasoningStatus:                stream.ProviderAccumulatedReasoningStatus,
+		reasoningSummary:               append([]byte(nil), stream.ProviderAccumulatedReasoningSummary...),
+		reasoningOrigin:                stream.ProviderAccumulatedReasoningOrigin,
+		continuationIndex:              stream.ContinuationIndex,
+		continuationMismatch:           stream.ContinuationOverlapMismatch,
+		continuationRemainderText:      stream.ContinuationRemainderText,
+		continuationRemainderReasoning: stream.ContinuationRemainderReasoning,
+	}
+	for key, pending := range stream.PendingExecs {
+		if pendingExecIsCurrentLocked(stream, key) {
+			snap.pendingExecs = append(snap.pendingExecs, pending)
+		}
+	}
+	return snap
+}
+
+func checkpointTurnHasReplayActivityLocked(stream *ActiveStream) bool {
+	if stream == nil || stream.CheckpointConversation == nil {
+		return false
+	}
+	for _, entry := range stream.CheckpointConversation.Entries {
+		if entry.TurnSeq == stream.TurnSeq && isCanceledTurnActivityEntry(entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildInterruptedProviderOutputEntry(snap cancelIntentSnapshot) (HistoryEntry, bool) {
+	reasoning := snap.rawReasoning
+	reasoningSignature := snap.reasoningSignature
+	reasoningSignatureSource := snap.reasoningSignatureSource
+	reasoningItemID := snap.reasoningItemID
+	reasoningStatus := snap.reasoningStatus
+	reasoningSummary := snap.reasoningSummary
+	// 取消落盘必须与正常收尾共用同一份续写去重规则：只保留子输出与父前缀去重后的剩余内容，
+	// 尚未匹配或失配时抑制子输出，避免把父文重复写入历史。
+	text := continuationFlushText(snap.continuationIndex, snap.continuationMismatch, snap.text, snap.continuationRemainderText)
+	reasoning = continuationFlushText(snap.continuationIndex, snap.continuationMismatch, reasoning, snap.continuationRemainderReasoning)
+	if strings.TrimSpace(reasoning) == "" && strings.TrimSpace(snap.rawReasoning) != "" {
+		// 明文推理被续写规则抑制时，对应签名/条目元数据一并抑制，避免留下孤立签名条目。
+		reasoningSignature = ""
+		reasoningSignatureSource = ""
+		reasoningItemID = ""
+		reasoningStatus = ""
+		reasoningSummary = nil
+	}
+	if strings.TrimSpace(text) == "" && !hasReplayableReasoningPayload(reasoning, reasoningSignature, reasoningSignatureSource) {
+		return HistoryEntry{}, false
+	}
+	key := interruptedProviderOutputIdempotencyKey(snap.turnSeq, snap.requestID, snap.modelCallID, snap.providerPass)
+	return overlayHistoryReasoningOrigin(HistoryEntry{
+		TurnSeq:        snap.turnSeq,
+		RequestID:      snap.requestID,
+		ModelCallID:    snap.modelCallID,
+		IdempotencyKey: key,
+		Role:           "assistant",
+		Kind:           "assistant_text",
+		Payload: newAssistantTextPayload(
+			text,
+			reasoning,
+			reasoningSignature,
+			reasoningSignatureSource,
+			reasoningItemID,
+			reasoningStatus,
+			reasoningSummary,
+		),
+	}, snap.reasoningOrigin), true
+}
+
 // handleCancelIntent 处理取消请求，并向客户端发送执行桥 abort。
 func (service *Service) handleCancelIntent(intent InboundIntent) error {
 	stream, ok := service.broker.Get(intent.RequestID)
@@ -1131,49 +1259,67 @@ func (service *Service) handleCancelIntent(intent InboundIntent) error {
 		return fmt.Errorf("request is not active: %s", intent.RequestID)
 	}
 	stream.mu.Lock()
-	terminal := isTerminalStreamStatus(stream.Status)
-	stream.mu.Unlock()
-	if terminal {
+	if !streamGenerationMatchesIntentLocked(stream, intent) {
+		stream.mu.Unlock()
 		return nil
 	}
-	hasCheckpoint := checkpointConversationInitialized(stream)
-	if hasCheckpoint {
-		preservedInterruptedOutput, err := service.persistInterruptedProviderOutput(stream)
-		if err != nil {
-			return err
+	if isTerminalStreamStatus(stream.Status) {
+		stream.mu.Unlock()
+		return nil
+	}
+	snap := snapshotCancelIntentLocked(stream, intent.RequestID, intent.ConversationID)
+	stream.mu.Unlock()
+	if hook := service.cancelAfterSnapshotTestHook.Load(); hook != nil {
+		(*hook)(stream)
+	}
+	if snap.hasCheckpoint {
+		interruptedEntry, hasInterruptedOutput := buildInterruptedProviderOutputEntry(snap)
+		if hasInterruptedOutput {
+			_, applied, err := service.appendConversationEntriesAtGeneration(stream, snap.conversationID, []HistoryEntry{interruptedEntry}, intent.streamGeneration, intent.streamGenerationBound)
+			if err != nil {
+				return err
+			}
+			if !applied {
+				return nil
+			}
 		}
 		cancelReason := firstNonEmpty(intent.CancelReason, "user aborted")
 		replayPolicy := cancelReplayPolicyForReason(cancelReason)
-		if preservedInterruptedOutput || checkpointTurnHasReplayActivity(stream) {
+		if hasInterruptedOutput || snap.replayActivity {
 			replayPolicy = cancelReplayPolicyKeepInterrupted
 		}
-		cancelEntry := newMetadataEntry(stream.TurnSeq, intent.RequestID, "control", map[string]any{
+		cancelEntry := newMetadataEntry(snap.turnSeq, snap.requestID, "control", map[string]any{
 			"status":        "canceled",
 			"reason":        cancelReason,
 			"replay_policy": replayPolicy,
 		})
-		cancelEntry.IdempotencyKey = cancelMetadataIdempotencyKey(stream.TurnSeq, intent.RequestID)
-		_, err = service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{cancelEntry})
+		cancelEntry.IdempotencyKey = cancelMetadataIdempotencyKey(snap.turnSeq, snap.requestID)
+		_, applied, err := service.appendConversationEntriesAtGeneration(stream, snap.conversationID, []HistoryEntry{cancelEntry}, intent.streamGeneration, intent.streamGenerationBound)
 		if err != nil {
 			return err
 		}
+		if !applied {
+			return nil
+		}
 	}
-	stream.mu.Lock()
-	pendingExecs := make([]runtimecore.PendingExec, 0, len(stream.PendingExecs))
-	for _, pending := range stream.PendingExecs {
-		pendingExecs = append(pendingExecs, pending)
-	}
-	stream.mu.Unlock()
-	for _, pending := range pendingExecs {
-		_ = service.broker.Publish(intent.RequestID, StreamEvent{
+	for _, pending := range snap.pendingExecs {
+		_ = service.broker.publishForGeneration(intent.RequestID, intent.streamGeneration, intent.streamGenerationBound, StreamEvent{
 			Message: buildExecAbortMessage(pending),
 		})
 	}
-	if hasCheckpoint {
-		service.discardPendingCheckpoint(stream, "checkpoint superseded by cancellation")
+	if snap.hasCheckpoint {
+		if !service.discardPendingCheckpointAtGeneration(stream, "checkpoint superseded by cancellation", intent.streamGeneration, intent.streamGenerationBound) {
+			return nil
+		}
 	}
-	clearPendingProviderCompletion(stream)
+	if !clearPendingProviderCompletionAtGeneration(stream, intent.streamGeneration, intent.streamGenerationBound) {
+		return nil
+	}
 	stream.mu.Lock()
+	if !streamGenerationMatchesIntentLocked(stream, intent) {
+		stream.mu.Unlock()
+		return nil
+	}
 	stream.PendingProviderAction = providerActionNone
 	stream.ProviderStreamStats.FinishedAt = time.Now().UTC()
 	if !stream.ProviderStreamStats.StartedAt.IsZero() {
@@ -1185,10 +1331,16 @@ func (service *Service) handleCancelIntent(intent InboundIntent) error {
 	applyProviderStreamDiagnostics(&stream.ProviderStreamStats, stream.ProviderStreamDiagnostics, context.Canceled, len(stream.ConfirmedCheckpointBlobs) > 0)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
-	service.recordProviderTerminal(stream)
-	service.setTurnPhase(stream, TurnPhaseCanceled)
-	cancelErr := service.broker.Cancel(intent.RequestID, firstNonEmpty(intent.CancelReason, "[canceled] User aborted request"))
-	service.recordModelCallFinal(stream, "canceled")
+	if !service.recordProviderTerminalAtGeneration(stream, intent.streamGeneration, intent.streamGenerationBound) {
+		return nil
+	}
+	if !service.setTurnPhaseAtGeneration(stream, TurnPhaseCanceled, intent.streamGeneration, intent.streamGenerationBound) {
+		return nil
+	}
+	cancelErr := service.broker.cancelForGeneration(intent.RequestID, intent.streamGeneration, intent.streamGenerationBound, firstNonEmpty(intent.CancelReason, "[canceled] User aborted request"))
+	if !service.recordModelCallFinalAtGeneration(stream, "canceled", intent.streamGeneration, intent.streamGenerationBound) {
+		return cancelErr
+	}
 	return cancelErr
 }
 
@@ -1198,15 +1350,7 @@ func checkpointTurnHasReplayActivity(stream *ActiveStream) bool {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	if stream.CheckpointConversation == nil {
-		return false
-	}
-	for _, entry := range stream.CheckpointConversation.Entries {
-		if entry.TurnSeq == stream.TurnSeq && isCanceledTurnActivityEntry(entry) {
-			return true
-		}
-	}
-	return false
+	return checkpointTurnHasReplayActivityLocked(stream)
 }
 
 // persistInterruptedProviderOutput commits the current provider pass before cancellation.
@@ -1216,42 +1360,13 @@ func (service *Service) persistInterruptedProviderOutput(stream *ActiveStream) (
 		return false, nil
 	}
 	stream.mu.Lock()
-	turnSeq := stream.TurnSeq
-	requestID := strings.TrimSpace(stream.RequestID)
-	modelCallID := strings.TrimSpace(stream.CurrentModelCallID)
-	providerPass := stream.ProviderPassCount
-	text := stream.ProviderAccumulatedText
-	reasoning := stream.ProviderAccumulatedReasoning
-	reasoningSignature := stream.ProviderAccumulatedReasoningSignature
-	reasoningSignatureSource := stream.ProviderAccumulatedReasoningSignatureSource
-	reasoningItemID := stream.ProviderAccumulatedReasoningItemID
-	reasoningStatus := stream.ProviderAccumulatedReasoningStatus
-	reasoningSummary := append([]byte(nil), stream.ProviderAccumulatedReasoningSummary...)
-	reasoningOrigin := stream.ProviderAccumulatedReasoningOrigin
+	snap := snapshotCancelIntentLocked(stream, stream.RequestID, stream.ConversationID)
 	stream.mu.Unlock()
-	if strings.TrimSpace(text) == "" && !hasReplayableReasoningPayload(reasoning, reasoningSignature, reasoningSignatureSource) {
+	entry, ok := buildInterruptedProviderOutputEntry(snap)
+	if !ok {
 		return false, nil
 	}
-	key := interruptedProviderOutputIdempotencyKey(turnSeq, requestID, modelCallID, providerPass)
-	_, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-		overlayHistoryReasoningOrigin(HistoryEntry{
-			TurnSeq:        turnSeq,
-			RequestID:      requestID,
-			ModelCallID:    modelCallID,
-			IdempotencyKey: key,
-			Role:           "assistant",
-			Kind:           "assistant_text",
-			Payload: newAssistantTextPayload(
-				text,
-				reasoning,
-				reasoningSignature,
-				reasoningSignatureSource,
-				reasoningItemID,
-				reasoningStatus,
-				reasoningSummary,
-			),
-		}, reasoningOrigin),
-	})
+	_, err := service.appendConversationEntries(stream, snap.conversationID, []HistoryEntry{entry})
 	return true, err
 }
 
@@ -1286,6 +1401,9 @@ func (service *Service) handleExecResult(intent InboundIntent) error {
 		}
 		return fmt.Errorf("request is not active: %s", intent.RequestID)
 	}
+	if !streamIntentGenerationMatches(stream, intent) {
+		return nil
+	}
 	if isSubagentExecClientMessage(intent.ExecClientMessage) && isTerminalIntentStream(stream) {
 		if handled, err := service.recoverLateSubagentResult(intent); handled || err != nil {
 			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), pendingExecDisposition(handled))
@@ -1306,6 +1424,10 @@ func (service *Service) handleExecResult(intent InboundIntent) error {
 		}
 	}
 	if !found {
+		if stalePendingExecExists(intent.ExecClientMessage, stream) {
+			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), "ignored_stale_generation")
+			return nil
+		}
 		if handled, err := service.recoverLateSubagentResult(intent); handled || err != nil {
 			service.observePendingExecObservation(stream, "result", execClientMessageKind(intent.ExecClientMessage), pendingExecDisposition(handled))
 			return err
@@ -1440,11 +1562,18 @@ func (service *Service) handleExecControl(intent InboundIntent) error {
 		}
 		return fmt.Errorf("request is not active: %s", intent.RequestID)
 	}
+	if !streamIntentGenerationMatches(stream, intent) {
+		return nil
+	}
 	if intent.ExecClientControlMessage == nil {
 		return fmt.Errorf("exec client control message is required")
 	}
 	pending, found := selectPendingExecByControl(intent.ExecClientControlMessage, stream)
 	if !found {
+		if messageID, ok := execControlMessageID(intent.ExecClientControlMessage); ok && stalePendingExecControlExists(messageID, stream) {
+			service.observePendingExecObservation(stream, "control", execClientControlKind(intent.ExecClientControlMessage), "ignored_stale_generation")
+			return nil
+		}
 		if shouldIgnoreMissingExecControl(intent.ExecClientControlMessage, stream) {
 			service.observePendingExecObservation(stream, "control", execClientControlKind(intent.ExecClientControlMessage), "ignored_stale_control")
 			return nil
@@ -1557,7 +1686,7 @@ func markExecTransportClosed(stream *ActiveStream, pending runtimecore.PendingEx
 	}
 	stream.mu.Lock()
 	current, ok := stream.PendingExecs[pending.ExecID]
-	if ok {
+	if ok && pendingExecIsCurrentLocked(stream, pending.ExecID) {
 		now := time.Now().UTC()
 		current.StreamState = "transport_closed"
 		current.LastShellActivityAt = now
@@ -1571,10 +1700,14 @@ func snapshotPendingExec(stream *ActiveStream, execID string) (runtimecore.Pendi
 	if stream == nil || strings.TrimSpace(execID) == "" {
 		return runtimecore.PendingExec{}, false
 	}
+	key := strings.TrimSpace(execID)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	item, ok := stream.PendingExecs[strings.TrimSpace(execID)]
-	return item, ok
+	item, ok := stream.PendingExecs[key]
+	if !ok || !pendingExecIsCurrentLocked(stream, key) {
+		return runtimecore.PendingExec{}, false
+	}
+	return item, true
 }
 
 func (service *Service) scheduleNonStreamingExecRecovery(requestID string, pending runtimecore.PendingExec) {
@@ -1680,6 +1813,9 @@ func (service *Service) handleMetadataIntent(intent InboundIntent) error {
 		if intent.HasExplicitMode || intent.StartsRun {
 			return fmt.Errorf("metadata intent requires active request context: %s", intent.RequestID)
 		}
+		return nil
+	}
+	if !streamIntentGenerationMatches(stream, intent) {
 		return nil
 	}
 	backgroundShellToolCallID, backgroundShellActionWasNew := observeBackgroundShellAction(stream, intent.ClientMessage)
@@ -2356,12 +2492,12 @@ func (service *Service) handleToolInvocation(stream *ActiveStream, invocation ru
 		}
 		stream.mu.Lock()
 		pendingExec.ProviderPass = stream.ProviderPassCount
-		stream.PendingExecs[pendingExec.ExecID] = pendingExec
+		registerPendingExecLocked(stream, pendingExec)
 		stream.mu.Unlock()
 		service.scheduleShellForegroundRecovery(stream.RequestID, pendingExec)
 		removePendingExec := func() {
 			stream.mu.Lock()
-			delete(stream.PendingExecs, pendingExec.ExecID)
+			removePendingExecLocked(stream, pendingExec.ExecID)
 			stream.mu.Unlock()
 		}
 		if err := ensureLoopActive(); err != nil {
@@ -2758,7 +2894,179 @@ func pendingBridgeCount(stream *ActiveStream) int {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	return len(stream.PendingExecs) + len(stream.PendingInteractions)
+	return currentPendingExecCountLocked(stream) + currentPendingInteractionCountLocked(stream)
+}
+
+func pendingExecGenerationLocked(stream *ActiveStream, key string) uint64 {
+	if stream == nil {
+		return 0
+	}
+	if stream.PendingExecGenerations != nil {
+		if generation, ok := stream.PendingExecGenerations[key]; ok {
+			return generation
+		}
+	}
+	return stream.Generation
+}
+
+func pendingExecIsCurrentLocked(stream *ActiveStream, key string) bool {
+	return stream != nil && pendingExecGenerationLocked(stream, key) == stream.Generation
+}
+
+func pendingExecIDTombstoneKey(execID string) string {
+	return "exec:" + strings.TrimSpace(execID)
+}
+
+func pendingExecMessageTombstoneKey(messageID uint32) string {
+	return fmt.Sprintf("msg:%d", messageID)
+}
+
+func pendingInteractionTombstoneKey(interactionID string) string {
+	return "interaction:" + strings.TrimSpace(interactionID)
+}
+
+func pendingInteractionGenerationLocked(stream *ActiveStream, key string) uint64 {
+	if stream == nil {
+		return 0
+	}
+	if stream.PendingInteractionGenerations != nil {
+		if generation, ok := stream.PendingInteractionGenerations[key]; ok {
+			return generation
+		}
+	}
+	return stream.Generation
+}
+
+func pendingInteractionIsCurrentLocked(stream *ActiveStream, key string) bool {
+	return stream != nil && pendingInteractionGenerationLocked(stream, key) == stream.Generation
+}
+
+func currentPendingExecCountLocked(stream *ActiveStream) int {
+	if stream == nil {
+		return 0
+	}
+	count := 0
+	for key := range stream.PendingExecs {
+		if pendingExecIsCurrentLocked(stream, key) {
+			count++
+		}
+	}
+	return count
+}
+
+func currentPendingInteractionCountLocked(stream *ActiveStream) int {
+	if stream == nil {
+		return 0
+	}
+	count := 0
+	for key := range stream.PendingInteractions {
+		if pendingInteractionIsCurrentLocked(stream, key) {
+			count++
+		}
+	}
+	return count
+}
+
+func registerPendingExecLocked(stream *ActiveStream, pending runtimecore.PendingExec) {
+	if stream == nil {
+		return
+	}
+	if stream.PendingExecs == nil {
+		stream.PendingExecs = make(map[string]runtimecore.PendingExec)
+	}
+	if stream.PendingExecGenerations == nil {
+		stream.PendingExecGenerations = make(map[string]uint64)
+	}
+	stream.PendingExecs[pending.ExecID] = pending
+	stream.PendingExecGenerations[pending.ExecID] = stream.Generation
+}
+
+func removePendingExecLocked(stream *ActiveStream, execID string) {
+	if stream == nil {
+		return
+	}
+	delete(stream.PendingExecs, execID)
+	delete(stream.PendingExecGenerations, execID)
+}
+
+func registerPendingInteractionLocked(stream *ActiveStream, pending runtimecore.PendingInteraction) {
+	if stream == nil {
+		return
+	}
+	if stream.PendingInteractions == nil {
+		stream.PendingInteractions = make(map[string]runtimecore.PendingInteraction)
+	}
+	if stream.PendingInteractionGenerations == nil {
+		stream.PendingInteractionGenerations = make(map[string]uint64)
+	}
+	stream.PendingInteractions[pending.InteractionID] = pending
+	stream.PendingInteractionGenerations[pending.InteractionID] = stream.Generation
+}
+
+func removePendingInteractionLocked(stream *ActiveStream, interactionID string) {
+	if stream == nil {
+		return
+	}
+	delete(stream.PendingInteractions, interactionID)
+	delete(stream.PendingInteractionGenerations, interactionID)
+}
+
+func stalePendingExecExists(message *agentv1.ExecClientMessage, stream *ActiveStream) bool {
+	if message == nil || stream == nil {
+		return false
+	}
+	execID := strings.TrimSpace(message.GetExecId())
+	messageID := message.GetId()
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	for key, pending := range stream.PendingExecs {
+		if pendingExecIsCurrentLocked(stream, key) {
+			continue
+		}
+		if execID != "" && (strings.TrimSpace(key) == execID || strings.TrimSpace(pending.ExecID) == execID) {
+			return true
+		}
+		if messageID != 0 && pending.MessageID == messageID {
+			return true
+		}
+	}
+	if execID != "" && stream.RetiredPendingExecTombstones.contains(pendingExecIDTombstoneKey(execID)) {
+		return true
+	}
+	if messageID != 0 && stream.RetiredPendingExecTombstones.contains(pendingExecMessageTombstoneKey(messageID)) {
+		return true
+	}
+	return false
+}
+
+func stalePendingExecControlExists(messageID uint32, stream *ActiveStream) bool {
+	if messageID == 0 || stream == nil {
+		return false
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	for key, pending := range stream.PendingExecs {
+		if pendingExecIsCurrentLocked(stream, key) {
+			continue
+		}
+		if pending.MessageID == messageID {
+			return true
+		}
+	}
+	return stream.RetiredPendingExecTombstones.contains(pendingExecMessageTombstoneKey(messageID))
+}
+
+func stalePendingInteractionExists(message *agentv1.InteractionResponse, stream *ActiveStream) bool {
+	if message == nil || stream == nil {
+		return false
+	}
+	interactionID := fmt.Sprintf("%d", message.GetId())
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if _, ok := stream.PendingInteractions[interactionID]; ok && !pendingInteractionIsCurrentLocked(stream, interactionID) {
+		return true
+	}
+	return stream.RetiredPendingInteractionTombstones.contains(pendingInteractionTombstoneKey(interactionID))
 }
 
 func (service *Service) finishDeferredTurnAfterInteraction(stream *ActiveStream, pending runtimecore.PendingInteraction) error {
@@ -3847,16 +4155,37 @@ func currentStreamMode(stream *ActiveStream) agentv1.AgentMode {
 	return stream.Mode
 }
 
-// selectPendingExec 按 exec_id 或 message_id 在当前流里查找挂起执行桥。
+// selectPendingExec 按 exec_id 或 message_id 在当前代次挂起执行桥中查找。
 func selectPendingExec(execID string, messageID uint32, stream *ActiveStream) (runtimecore.PendingExec, bool) {
+	if stream == nil {
+		return runtimecore.PendingExec{}, false
+	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	if item, ok := stream.PendingExecs[strings.TrimSpace(execID)]; ok {
+	normalizedID := strings.TrimSpace(execID)
+	if normalizedID != "" {
+		item, ok := stream.PendingExecs[normalizedID]
+		if !ok || !pendingExecIsCurrentLocked(stream, normalizedID) {
+			return runtimecore.PendingExec{}, false
+		}
 		return item, true
 	}
 	if messageID != 0 {
-		for _, item := range stream.PendingExecs {
-			if item.MessageID == messageID {
+		// 只有 message_id 的回执无法携带代次；若旧代仍保留同编号记录或该编号已回收为墓碑，
+		// 不能把它匹配到新代复用的同编号 pending，否则旧回执会误命中新轮工具。
+		if stream.RetiredPendingExecTombstones.contains(pendingExecMessageTombstoneKey(messageID)) {
+			return runtimecore.PendingExec{}, false
+		}
+		for key, item := range stream.PendingExecs {
+			if item.MessageID != messageID {
+				continue
+			}
+			if !pendingExecIsCurrentLocked(stream, key) {
+				return runtimecore.PendingExec{}, false
+			}
+		}
+		for key, item := range stream.PendingExecs {
+			if pendingExecIsCurrentLocked(stream, key) && item.MessageID == messageID {
 				return item, true
 			}
 		}
@@ -3872,7 +4201,10 @@ func selectPendingInteraction(message *agentv1.InteractionResponse, stream *Acti
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	item, ok := stream.PendingInteractions[interactionID]
-	return item, ok
+	if !ok || !pendingInteractionIsCurrentLocked(stream, interactionID) {
+		return runtimecore.PendingInteraction{}, false
+	}
+	return item, true
 }
 
 // selectPendingExecByControl 根据控制消息的桥消息 ID 查找挂起执行桥。
@@ -4101,7 +4433,7 @@ func markExecCompleted(stream *ActiveStream, pending runtimecore.PendingExec) {
 	cutoff := now.Add(-completedExecRetention)
 
 	stream.mu.Lock()
-	delete(stream.PendingExecs, pending.ExecID)
+	removePendingExecLocked(stream, pending.ExecID)
 	if pending.MessageID != 0 {
 		if stream.RecentCompletedExecs == nil {
 			stream.RecentCompletedExecs = make(map[uint32]time.Time)

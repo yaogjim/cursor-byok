@@ -103,7 +103,7 @@ func snapshotPendingExecWithStatus(stream *ActiveStream, execID string) (runtime
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	item, ok := stream.PendingExecs[strings.TrimSpace(execID)]
-	if !ok {
+	if !ok || !pendingExecIsCurrentLocked(stream, strings.TrimSpace(execID)) {
 		return runtimecore.PendingExec{}, stream.Status, false
 	}
 	return item, stream.Status, true
@@ -115,12 +115,13 @@ func markShellRecoveryScheduled(stream *ActiveStream, execID string) (runtimecor
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	current, ok := stream.PendingExecs[strings.TrimSpace(execID)]
-	if !ok || strings.TrimSpace(current.ExecKind) != "shell" || current.ShellRecoveryScheduled {
+	key := strings.TrimSpace(execID)
+	current, ok := stream.PendingExecs[key]
+	if !ok || !pendingExecIsCurrentLocked(stream, key) || strings.TrimSpace(current.ExecKind) != "shell" || current.ShellRecoveryScheduled {
 		return current, false
 	}
 	current.ShellRecoveryScheduled = true
-	stream.PendingExecs[strings.TrimSpace(execID)] = current
+	registerPendingExecLocked(stream, current)
 	stream.UpdatedAt = time.Now().UTC()
 	return current, true
 }

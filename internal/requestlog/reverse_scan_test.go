@@ -33,7 +33,7 @@ func seedRealAppendOrder(tb testing.TB, store *Store, base time.Time, total int)
 	if err := os.MkdirAll(store.Dir(), 0o700); err != nil {
 		tb.Fatalf("create shard dir: %v", err)
 	}
-	path := filepath.Join(store.Dir(), shardName(base))
+	path := filepath.Join(store.Dir(), shardName(base, store.loc))
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		tb.Fatalf("open shard: %v", err)

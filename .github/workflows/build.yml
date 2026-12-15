@@ -24,8 +24,11 @@ env:
   PROTOC_GEN_CONNECT_GO_VERSION: v1.19.1
 
 jobs:
-  macos:
-    name: macOS 安装包
+  # macOS 拆成两个并行 job：arm64 产出 tar.gz + DMG，amd64 只产出 tar.gz。
+  # amd64 在 Apple Silicon runner 上只能交叉编译，独占约 13 分钟；并行后总时长由
+  # 「两份串行」变成「取二者较慢者」，同时不再生成 amd64 DMG。
+  macos-arm64:
+    name: macOS arm64 安装包
     runs-on: macos-15
     steps:
       - name: 检出代码
@@ -35,7 +38,22 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          # setup-go 自带的缓存只覆盖模块下载。编译缓存交给下面的显式 go-build 缓存，
+          # 避免两者争用同一个缓存条目。
+          cache: false
+
+      - name: 恢复 Go 编译缓存
+        id: gocache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/go-build
+          # 键含架构与构建参数文件：不同架构的编译产物不能混用，
+          # 参数文件变化则重建，避免命中陈旧条目。
+          key: gocache-${{ runner.os }}-arm64-${{ hashFiles('go.sum') }}-${{ hashFiles('build/Taskfile.yml', 'build/darwin/Taskfile.yml') }}-${{ github.run_id }}
+          restore-keys: |
+            gocache-${{ runner.os }}-arm64-${{ hashFiles('go.sum') }}-${{ hashFiles('build/Taskfile.yml', 'build/darwin/Taskfile.yml') }}-
+            gocache-${{ runner.os }}-arm64-${{ hashFiles('go.sum') }}-
+            gocache-${{ runner.os }}-arm64-
 
       - name: 安装 Node
         uses: actions/setup-node@v4
@@ -57,13 +75,70 @@ jobs:
       - name: 生成 proto 代码
         run: wails3 task common:generate:proto
 
-      - name: 构建 macOS 发布资产（tar.gz + DMG）
-        run: wails3 task release:prepare:macos
+      - name: 构建 macOS arm64 发布资产（tar.gz + DMG）
+        run: wails3 task release:prepare:macos:arm64
 
-      - name: 上传 macOS 产物
+      - name: 上传 macOS arm64 产物
         uses: actions/upload-artifact@v4
         with:
-          name: macos-assets
+          name: macos-arm64-assets
+          path: bin/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-amd64:
+    name: macOS amd64 归档
+    runs-on: macos-15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 恢复 Go 编译缓存
+        id: gocache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/go-build
+          key: gocache-${{ runner.os }}-amd64-${{ hashFiles('go.sum') }}-${{ hashFiles('build/Taskfile.yml', 'build/darwin/Taskfile.yml') }}-${{ github.run_id }}
+          restore-keys: |
+            gocache-${{ runner.os }}-amd64-${{ hashFiles('go.sum') }}-${{ hashFiles('build/Taskfile.yml', 'build/darwin/Taskfile.yml') }}-
+            gocache-${{ runner.os }}-amd64-${{ hashFiles('go.sum') }}-
+            gocache-${{ runner.os }}-amd64-
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+
+      - name: 安装构建工具链
+        run: |
+          set -euo pipefail
+          npm install --global "yarn@${YARN_VERSION}"
+          brew install protobuf
+          go install "github.com/wailsapp/wails/v3/cmd/wails3@${WAILS_VERSION}"
+          go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
+          go install "connectrpc.com/connect/cmd/protoc-gen-connect-go@${PROTOC_GEN_CONNECT_GO_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
+
+      - name: 生成 proto 代码
+        run: wails3 task common:generate:proto
+
+      # GOARCH 由 release:prepare:macos:amd64 经由 build/darwin/Taskfile.yml 内部设置，
+      # 不在此处全局导出，否则上面 go install 出的工具链也会被编译成 amd64。
+      - name: 构建 macOS amd64 发布资产（tar.gz）
+        run: wails3 task release:prepare:macos:amd64
+
+      - name: 上传 macOS amd64 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-amd64-assets
           path: bin/release/
           if-no-files-found: error
           retention-days: 7
@@ -213,7 +288,8 @@ jobs:
     name: 发布 GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
-      - macos
+      - macos-arm64
+      - macos-amd64
       - windows
       - linux
     runs-on: ubuntu-24.04
@@ -227,7 +303,16 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: 恢复 Go 编译缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ hashFiles('build/Taskfile.yml') }}-${{ github.run_id }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ hashFiles('build/Taskfile.yml') }}-
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
 
       - name: 校验 tag 与 build/config.yml 版本一致
         id: meta
