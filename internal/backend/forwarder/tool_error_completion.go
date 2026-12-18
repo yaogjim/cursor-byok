@@ -47,8 +47,21 @@ func recoverableToolInvocationCause(err error) (error, bool) {
 	return recoverable.cause, true
 }
 
+// completePreDispatchToolError 保留给旧测试的兼容包装器。
 func (service *Service) completePreDispatchToolError(
 	stream *ActiveStream,
+	invocation runtimecore.ToolInvocation,
+	startedToolCall *agentv1.ToolCall,
+	startedHistoryAppended bool,
+	startedEmitted bool,
+	cause error,
+) error {
+	return service.completePreDispatchToolErrorAtSource(stream, handlerSourceForStream(stream), invocation, startedToolCall, startedHistoryAppended, startedEmitted, cause)
+}
+
+func (service *Service) completePreDispatchToolErrorAtSource(
+	stream *ActiveStream,
+	source streamSource,
 	invocation runtimecore.ToolInvocation,
 	startedToolCall *agentv1.ToolCall,
 	startedHistoryAppended bool,
@@ -58,8 +71,15 @@ func (service *Service) completePreDispatchToolError(
 	if stream == nil || cause == nil {
 		return cause
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 	if strings.TrimSpace(invocation.CallID) == "" {
 		return cause
+	}
+	requestID, conversationID, turnSeq, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
 	}
 	if startedToolCall == nil {
 		startedToolCall = buildStartedToolCall(invocation)
@@ -69,33 +89,33 @@ func (service *Service) completePreDispatchToolError(
 		if err != nil {
 			return err
 		}
-		if _, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-			overlayHistoryReasoningOrigin(withHistoryModelCallID(newToolCallEntryWithProviderMetadata(stream.TurnSeq, stream.RequestID, invocation.CallID, invocation.ToolName, invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, invocation.ReasoningProviderItemID, invocation.ReasoningProviderStatus, invocation.ReasoningProviderSummary, invocation.ProviderItemID, invocation.ProviderCallID, invocation.ProviderStatus, toolCallPayload), invocation.ModelCallID), activeStreamReasoningOrigin(stream)),
+		if _, err := service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
+			overlayHistoryReasoningOrigin(withHistoryModelCallID(newToolCallEntryWithProviderMetadata(turnSeq, requestID, invocation.CallID, invocation.ToolName, invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, invocation.ReasoningProviderItemID, invocation.ReasoningProviderStatus, invocation.ReasoningProviderSummary, invocation.ProviderItemID, invocation.ProviderCallID, invocation.ProviderStatus, toolCallPayload), invocation.ModelCallID), activeStreamReasoningOrigin(stream)),
 		}); err != nil {
 			return err
 		}
 	}
 	if !startedEmitted {
-		if err := service.broker.Publish(stream.RequestID, StreamEvent{
+		if err := service.broker.publishAtSource(stream, source, StreamEvent{
 			Message: buildToolCallStartedMessage(invocation.CallID, invocation.ModelCallID, startedToolCall),
 		}); err != nil {
 			return err
 		}
 	}
 	resultText := formatPreDispatchToolError(invocation, cause)
-	if err := service.appendToolResultWithEvidence(stream, invocation.CallID, strings.TrimSpace(invocation.ToolName), invocation.ArgsJSON, resultText, invocation.ReasoningContent, nil, invocation.ModelCallID, executionEvidenceHintFailed, ""); err != nil {
+	if err := service.appendToolResultWithEvidenceAtSource(stream, source, invocation.CallID, strings.TrimSpace(invocation.ToolName), invocation.ArgsJSON, resultText, invocation.ReasoningContent, nil, invocation.ModelCallID, executionEvidenceHintFailed, ""); err != nil {
 		return err
 	}
-	if err := service.publishToolCallCompleted(stream.RequestID, invocation.CallID, invocation.ModelCallID, nil); err != nil {
+	if err := service.publishToolCallCompletedAtSource(stream, source, invocation.CallID, invocation.ModelCallID, nil); err != nil {
 		return err
 	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, invocation.ModelCallID); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, invocation.ModelCallID); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.reconcileStream(stream)
+	return service.reconcileStreamAtSource(stream, source)
 }
 
 func formatPreDispatchToolError(invocation runtimecore.ToolInvocation, cause error) string {

@@ -406,6 +406,13 @@ func TestImportedStructuredFailuresStopRequestWithoutWrites(t *testing.T) {
 
 func assertImportedHistoryFailureThroughBidiAppend(t *testing.T, state *agentv1.ConversationStateStructure, blobs []*agentv1.PreFetchedBlob, wantError string) {
 	t.Helper()
+	assertImportedHistoryFailureThroughBidiAppendWithSetup(t, state, blobs, wantError, nil)
+}
+
+// assertImportedHistoryFailureThroughBidiAppendWithSetup 与上者相同，并允许在请求发出前
+// 为服务准备本地内容存储等依赖（例如损坏的本机 Blob）。
+func assertImportedHistoryFailureThroughBidiAppendWithSetup(t *testing.T, state *agentv1.ConversationStateStructure, blobs []*agentv1.PreFetchedBlob, wantError string, setup func(*Service)) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	store := NewConversationFileStore(t.TempDir())
 	const conversationID = "native-tool-failure-conversation"
@@ -434,6 +441,9 @@ func assertImportedHistoryFailureThroughBidiAppend(t *testing.T, state *agentv1.
 	projector := NewHistoryProjector()
 	service := newServiceWithDependencies(store, projector,
 		NewPromptCompiler(projector, NewToolCatalog(), NewReminderInjector(), nil), gateway, NewStreamBroker())
+	if setup != nil {
+		setup(service)
+	}
 	const requestID = "native-tool-failure-request"
 	t.Cleanup(func() {
 		cleanupBidiAppendRequest(t, service, requestID, "清理失败请求", "失败请求的消息处理器未结束")

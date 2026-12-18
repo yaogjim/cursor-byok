@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"cursor/gen/agentv1"
 	runtimecore "cursor/internal/backend/agent/core"
 )
 
@@ -186,22 +187,173 @@ func (service *Service) recoverSubagentTerminalPrepared(record *SubagentRunRecor
 	return nil
 }
 
-// recoverLateSubagentResult 仅保存已派发子任务的迟到终态，不启动模型、不重派工具、
-// 不改变父请求的取消状态。只有稳定执行桥身份匹配时才接管结果。
-func (service *Service) recoverLateSubagentResult(intent InboundIntent) (bool, error) {
-	msg := intent.ExecClientMessage
-	if service.subagentRuns == nil || service.store == nil || msg == nil || (msg.GetSubagentResult() == nil && msg.GetForceBackgroundSubagentResult() == nil) {
+func isRecoverableSubagentResultMessage(msg *agentv1.ExecClientMessage) bool {
+	return msg != nil && (msg.GetSubagentResult() != nil || msg.GetForceBackgroundSubagentResult() != nil)
+}
+
+// subagentRecoverySnapshot 固定一次恢复尝试所依据的 live stream 对象、来源代次与可信会话。
+// 恢复过程中即使同 request 换代，也只能用该快照与原 durable record 判定旧 dispatch，
+// 不能重新读取新代流字段来匹配旧任务。
+type subagentRecoverySnapshot struct {
+	stream         *ActiveStream
+	source         streamSource
+	requestID      string
+	conversationID string
+}
+
+// captureSubagentRecoverySelectionSnapshotLocked 在首次目标选择持有 stream.mu 时固定
+// 可观测对象、来源代次与可信会话；与 actor 内 at-source 快照不同，这里不检查当前
+// actor 命令来源（前台 dispatch 尚未成为 actor 命令），只要求对象未 Detached 且
+// 来源代次与锁内当前代次一致。
+func captureSubagentRecoverySelectionSnapshotLocked(stream *ActiveStream, source streamSource, intent InboundIntent) (subagentRecoverySnapshot, error) {
+	snapshot := subagentRecoverySnapshot{
+		requestID:      strings.TrimSpace(intent.RequestID),
+		conversationID: strings.TrimSpace(intent.ConversationID),
+	}
+	if stream == nil {
+		return snapshot, nil
+	}
+	if !source.bound || stream.Detached || sourceRejectsLocked(stream, source) {
+		return snapshot, errStreamSourceSuperseded
+	}
+	streamConversationID := strings.TrimSpace(stream.ConversationID)
+	if snapshot.conversationID != "" && snapshot.conversationID != streamConversationID {
+		return snapshot, fmt.Errorf("subagent result conversation mismatch")
+	}
+	snapshot.stream = stream
+	snapshot.source = source
+	snapshot.conversationID = streamConversationID
+	return snapshot, nil
+}
+
+// subagentRecoveryIntentSnapshot 是首次选择没有可用注册流时的固定恢复身份：
+// 保持既有 request/conversation 匹配合同，不再查询 broker 的替代流。
+func subagentRecoveryIntentSnapshot(intent InboundIntent) subagentRecoverySnapshot {
+	return subagentRecoverySnapshot{
+		requestID:      strings.TrimSpace(intent.RequestID),
+		conversationID: strings.TrimSpace(intent.ConversationID),
+	}
+}
+
+// recoverLateSubagentResultFromSelection 使用首次目标选择已固定的对象/来源/可信会话执行
+// 迟到恢复；没有可观测注册流时使用 intent 的既有 request 匹配合同，不二次 broker lookup。
+func (service *Service) recoverLateSubagentResultFromSelection(intent InboundIntent, target streamIntentTarget) (bool, error) {
+	if service == nil || service.subagentRuns == nil || service.store == nil || !isRecoverableSubagentResultMessage(intent.ExecClientMessage) {
 		return false, nil
 	}
-	conversationID := strings.TrimSpace(intent.ConversationID)
-	stream, _ := service.broker.Get(intent.RequestID)
-	if stream != nil {
-		if conversationID != "" && conversationID != stream.ConversationID {
-			return false, fmt.Errorf("subagent result conversation mismatch")
+	if target.recoveryCaptured {
+		if target.recoveryErr != nil {
+			return false, target.recoveryErr
 		}
-		conversationID = stream.ConversationID
+		return service.recoverLateSubagentResultWithSnapshot(intent, target.recoverySnapshot)
 	}
-	record, err := service.subagentRuns.FindDispatch(msg.GetExecId(), msg.GetId(), intent.RequestID, conversationID)
+	return service.recoverLateSubagentResultWithSnapshot(intent, subagentRecoveryIntentSnapshot(intent))
+}
+
+// recoverBoundLateSubagentResult 为已绑定 actor expected/source 的 exec_result handler
+// 提供首次选择可信快照上的精确迟到恢复：不重查 broker，不采用替代流，不改 FindDispatch 合同。
+func (service *Service) recoverBoundLateSubagentResult(intent InboundIntent) (bool, error) {
+	if service == nil || service.subagentRuns == nil || service.store == nil || !isRecoverableSubagentResultMessage(intent.ExecClientMessage) {
+		return false, nil
+	}
+	if intent.execRecoveryCaptured {
+		if intent.execRecoveryErr != nil {
+			return false, intent.execRecoveryErr
+		}
+		return service.recoverLateSubagentResultWithSnapshot(intent, intent.execRecoverySnapshot)
+	}
+	// 兼容不含首次选择快照的绑定调用：只按 intent 身份精确恢复，不重查 broker。
+	return service.recoverLateSubagentResultWithSnapshot(intent, subagentRecoveryIntentSnapshot(intent))
+}
+
+// buildSubagentRecoverySnapshotLocked 要求调用方在 stream 非空时持有 stream.mu。
+func buildSubagentRecoverySnapshotLocked(stream *ActiveStream, source streamSource, intent InboundIntent) (subagentRecoverySnapshot, error) {
+	snapshot := subagentRecoverySnapshot{
+		requestID:      strings.TrimSpace(intent.RequestID),
+		conversationID: strings.TrimSpace(intent.ConversationID),
+	}
+	if stream == nil {
+		return snapshot, nil
+	}
+	if !source.bound {
+		return snapshot, errStreamSourceSuperseded
+	}
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return snapshot, errStreamSourceSuperseded
+	}
+	streamConversationID := strings.TrimSpace(stream.ConversationID)
+	if snapshot.conversationID != "" && snapshot.conversationID != streamConversationID {
+		return snapshot, fmt.Errorf("subagent result conversation mismatch")
+	}
+	snapshot.stream = stream
+	snapshot.source = source
+	snapshot.conversationID = streamConversationID
+	return snapshot, nil
+}
+
+func (service *Service) captureSubagentRecoverySnapshot(stream *ActiveStream, source streamSource, intent InboundIntent) (subagentRecoverySnapshot, error) {
+	if stream == nil {
+		return buildSubagentRecoverySnapshotLocked(nil, streamSource{}, intent)
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return buildSubagentRecoverySnapshotLocked(stream, source, intent)
+}
+
+// recoverLateSubagentResult 保留旧调用入口的兼容路径：开始时只取一次当前流快照，
+// 后续身份匹配与镜像刷新都使用同一快照，不在恢复中途重新取新会话。
+// broker.Get 放锁后到流锁前，旧对象可能被合法 RemoveIfIdle 置为 Detached；
+// 此时按无活跃流降级，仅用原 intent request/会话继续精确 durable 恢复，
+// 不重新查询 broker 的 replacement，也不刷新已退役或替代流镜像。
+func (service *Service) recoverLateSubagentResult(intent InboundIntent) (bool, error) {
+	if service == nil || service.subagentRuns == nil || service.store == nil || !isRecoverableSubagentResultMessage(intent.ExecClientMessage) {
+		return false, nil
+	}
+	var stream *ActiveStream
+	if service.broker != nil {
+		stream, _ = service.broker.Get(intent.RequestID)
+	}
+	if stream == nil {
+		return service.recoverLateSubagentResultWithSnapshot(intent, subagentRecoveryIntentSnapshot(intent))
+	}
+	service.notifyCommandStage(commandStageSubagentRecoveryLegacyAfterLookup, stream)
+	lockedStream := stream
+	var selected *ActiveStream
+	var source streamSource
+	lockedStream.mu.Lock()
+	if !lockedStream.Detached {
+		selected = lockedStream
+		source = boundStreamSource(lockedStream.Generation)
+	}
+	snapshot, err := buildSubagentRecoverySnapshotLocked(selected, source, intent)
+	lockedStream.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return service.recoverLateSubagentResultWithSnapshot(intent, snapshot)
+}
+
+// recoverLateSubagentResultAtSource 由已持有 expected stream 与来源代次的调用方使用：
+// 在流锁内复核来源后固定可信会话与对象快照，再执行 durable 恢复。
+func (service *Service) recoverLateSubagentResultAtSource(stream *ActiveStream, source streamSource, intent InboundIntent) (bool, error) {
+	if service == nil || service.subagentRuns == nil || service.store == nil || !isRecoverableSubagentResultMessage(intent.ExecClientMessage) {
+		return false, nil
+	}
+	snapshot, err := service.captureSubagentRecoverySnapshot(stream, source, intent)
+	if err != nil {
+		return false, err
+	}
+	return service.recoverLateSubagentResultWithSnapshot(intent, snapshot)
+}
+
+// recoverLateSubagentResult 仅保存已派发子任务的迟到终态，不启动模型、不重派工具、
+// 不改变父请求的取消状态。只有稳定执行桥身份匹配时才接管结果。
+func (service *Service) recoverLateSubagentResultWithSnapshot(intent InboundIntent, snapshot subagentRecoverySnapshot) (bool, error) {
+	msg := intent.ExecClientMessage
+	if service.subagentRuns == nil || service.store == nil || !isRecoverableSubagentResultMessage(msg) {
+		return false, nil
+	}
+	record, err := service.subagentRuns.FindDispatch(msg.GetExecId(), msg.GetId(), snapshot.requestID, snapshot.conversationID)
 	if err != nil || record == nil {
 		return false, err
 	}
@@ -263,21 +415,42 @@ func (service *Service) recoverLateSubagentResult(intent InboundIntent) (bool, e
 			return true, err
 		}
 	}
-	// 新请求中回传旧任务结果时，同步其 checkpoint 内存；后续 replay 可读到已落盘结果。
-	// 与正常追加保持一致的 stream -> conversation 锁顺序，避免旧快照覆盖更新。
-	if stream != nil && !isTerminalIntentStream(stream) {
-		stream.mu.Lock()
-		conversation, loadErr := service.store.LoadConversation(conversationID)
-		if loadErr == nil && conversation != nil {
-			stream.CheckpointConversation = conversation
-			rebuildStreamExecutionEvidenceLocked(stream)
-		}
-		stream.mu.Unlock()
-		if loadErr != nil {
-			return true, loadErr
-		}
+	if snapshot.stream != nil {
+		service.notifyCommandStage(commandStageSubagentRecoveryCommitted, snapshot.stream)
+	}
+	if err := service.refreshSubagentRecoveryCheckpoint(snapshot); err != nil {
+		return true, err
 	}
 	return true, nil
+}
+
+// refreshSubagentRecoveryCheckpoint 在 durable 父历史提交成功后刷新活跃流镜像。
+// 刷新前必须在同一流锁内复核捕获的 expected/source/conversation；已换代或删除则只跳过
+// 镜像刷新，不撤销已经合法保存的旧结果，也不触碰新代执行状态。
+func (service *Service) refreshSubagentRecoveryCheckpoint(snapshot subagentRecoverySnapshot) error {
+	stream := snapshot.stream
+	if stream == nil || service.store == nil {
+		return nil
+	}
+	stream.mu.Lock()
+	if !snapshot.source.bound ||
+		sourceRejectsLocked(stream, snapshot.source) ||
+		stream.commandSupersededLocked() ||
+		strings.TrimSpace(stream.ConversationID) != snapshot.conversationID ||
+		isTerminalIntentStreamLocked(stream) {
+		stream.mu.Unlock()
+		return nil
+	}
+	conversation, loadErr := service.store.LoadConversation(snapshot.conversationID)
+	if loadErr == nil && conversation != nil {
+		stream.CheckpointConversation = conversation
+		rebuildStreamExecutionEvidenceLocked(stream)
+	}
+	stream.mu.Unlock()
+	if loadErr != nil {
+		return loadErr
+	}
+	return nil
 }
 
 // prepareRecoveredSubagentTerminal 只重试 durable prepare 的版本竞争，不重放执行桥或工具。

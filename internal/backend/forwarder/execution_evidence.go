@@ -827,11 +827,18 @@ func rebuildStreamExecutionEvidenceLocked(stream *ActiveStream) {
 }
 
 func rebuildStreamExecutionEvidence(stream *ActiveStream) {
+	rebuildStreamExecutionEvidenceAtSource(stream, handlerSourceForStream(stream))
+}
+
+func rebuildStreamExecutionEvidenceAtSource(stream *ActiveStream, source streamSource) {
 	if stream == nil {
 		return
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if sourceRejectsLocked(stream, source) {
+		return
+	}
 	rebuildStreamExecutionEvidenceLocked(stream)
 }
 

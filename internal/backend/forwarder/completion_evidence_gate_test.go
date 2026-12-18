@@ -1139,20 +1139,39 @@ func testCompletionGateStream(t *testing.T, userText string) (*Service, *ActiveS
 
 func cloneCompletionGateStream(t *testing.T, service *Service, original *ActiveStream, conversation *ConversationFile) *ActiveStream {
 	t.Helper()
+	requestID := strings.TrimSpace(original.RequestID)
+	broker := service.broker
+	broker.mu.Lock()
+	original.mu.Lock()
+	if requestID == "" || broker.streams[requestID] != original {
+		original.mu.Unlock()
+		broker.mu.Unlock()
+		t.Fatalf("original stream is not registered under its RequestID %q", requestID)
+	}
+	conversationID := original.ConversationID
+	turnSeq := original.TurnSeq
+	modelID := original.ModelID
+	modelName := original.ModelName
+	mode := original.Mode
+	latestUserText := original.LatestUserText
+	broker.detachAndDeleteLocked(original)
+	original.mu.Unlock()
+	broker.mu.Unlock()
 	restart, err := service.broker.OpenStream(
-		"request-restart-1", original.ConversationID, original.TurnSeq, original.ModelID, original.ModelName,
-		original.Mode, original.LatestUserText,
+		requestID, conversationID, turnSeq, modelID, modelName, mode, latestUserText,
 	)
 	if err != nil {
 		t.Fatalf("OpenStream() error = %v", err)
+	}
+	if restart == original {
+		t.Fatal("restart stream reused detached original object")
 	}
 	if err := service.replaceCheckpointConversation(restart, conversation); err != nil {
 		t.Fatalf("replaceCheckpointConversation() error = %v", err)
 	}
 	restart.mu.Lock()
-	restart.LatestUserText = original.LatestUserText
+	restart.LatestUserText = latestUserText
 	restart.CurrentModelCallID = "model-call-restart"
-	restart.RequestID = original.RequestID
 	restart.Status = StreamStatusStreaming
 	restart.mu.Unlock()
 	t.Cleanup(func() {

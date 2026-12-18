@@ -371,6 +371,63 @@ func TestCompactionSummaryRecordsSafeLifecycle(t *testing.T) {
 	}
 }
 
+func TestCompactionSummaryStaleSourceLogsSkipAndUseFixedIdentity(t *testing.T) {
+	harness := newR17Harness(t)
+	const (
+		requestID         = "req-r17-compaction-log"
+		oldConversationID = "conv-r17-compaction-log-old"
+		newConversationID = "conv-r17-compaction-log-new"
+	)
+	stream, oldGeneration := openR17SourceStream(t, harness, requestID, oldConversationID)
+	capture := &debugRecorderTestCapture{}
+	harness.service.debug = newDebugRecorder(t.TempDir(), harness.service.broker, debugRecorderTestConfig("basic"), capture)
+	t.Cleanup(harness.service.debug.Close)
+	if !beginActorCommand(stream, oldGeneration) {
+		t.Fatal("beginActorCommand(old generation) = false")
+	}
+	t.Cleanup(func() { endActorCommand(stream) })
+	if _, err := harness.service.broker.OpenStream(
+		requestID, newConversationID, 2, "model", "model-name",
+		agentv1.AgentMode_AGENT_MODE_AGENT, "second turn",
+	); err != nil {
+		t.Fatalf("OpenStream(new generation) error = %v", err)
+	}
+
+	plan := &PendingCompaction{Trigger: "auto"}
+	staleSource := boundStreamSource(oldGeneration)
+	harness.service.recordCompactionSummaryAttemptAtSource(context.Background(), stream, staleSource, plan, "call-old", "failed", 12, errors.New("stale failure"))
+	harness.service.recordCompactionSummaryFallbackAtSource(context.Background(), stream, staleSource, "call-old", "stale_fallback")
+	harness.service.recordCompactionDecisionAtSource(stream, staleSource, compactionDiagnosticEventBlocked, map[string]any{"compaction_sequence": 1})
+	currentSource := boundStreamSource(currentStreamGeneration(stream))
+	harness.service.recordCompactionSummaryAttemptAtSource(context.Background(), stream, currentSource, plan, "call-new", "failed", 12, errStreamSourceSuperseded)
+	if len(capture.captures) != 0 {
+		t.Fatalf("stale/superseded compaction summary logs = %d, want 0: %+v", len(capture.captures), capture.captures)
+	}
+
+	harness.service.recordCompactionSummaryFallbackAtSource(context.Background(), stream, currentSource, "call-new", "summary_input_budget")
+	if len(capture.captures) != 1 {
+		t.Fatalf("current compaction summary logs = %d, want 1", len(capture.captures))
+	}
+	if capture.captures[0].Event.Event != "compaction_summary_fallback" {
+		t.Fatalf("event = %q, want compaction_summary_fallback", capture.captures[0].Event.Event)
+	}
+	correlation := capture.correlations[len(capture.correlations)-1]
+	if correlation.CursorRequestID != requestID || correlation.ConversationID != newConversationID {
+		t.Fatalf("correlation = %+v, want fixed current identity request=%s conversation=%s", correlation, requestID, newConversationID)
+	}
+	harness.service.recordCompactionDecisionAtSource(stream, currentSource, compactionDiagnosticEventApplied, map[string]any{"compaction_sequence": 1})
+	if len(capture.captures) != 2 {
+		t.Fatalf("current compaction decision logs = %d, want 2", len(capture.captures))
+	}
+	if capture.captures[1].Event.Event != compactionDiagnosticEventApplied {
+		t.Fatalf("event = %q, want %s", capture.captures[1].Event.Event, compactionDiagnosticEventApplied)
+	}
+	correlation = capture.correlations[len(capture.correlations)-1]
+	if correlation.CursorRequestID != requestID || correlation.ConversationID != newConversationID {
+		t.Fatalf("decision correlation = %+v, want fixed current identity request=%s conversation=%s", correlation, requestID, newConversationID)
+	}
+}
+
 func TestCompactionFailureDoesNotPersistProviderResponseBody(t *testing.T) {
 	secret := "provider response contains sk-secret and user prompt"
 	entry := newCompactionFailedEntry(nil, providerTerminalError{cause: &modeladapter.HTTPStatusError{

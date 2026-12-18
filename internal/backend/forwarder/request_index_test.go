@@ -1,10 +1,12 @@
 package forwarder
 
 import (
+	"errors"
 	"os"
 	"testing"
 	"time"
 
+	"cursor/gen/agentv1"
 	"cursor/internal/requestlog"
 )
 
@@ -150,5 +152,82 @@ func TestRecordTurnUsageSnapshotSurvivesIndexFailure(t *testing.T) {
 
 	if err := service.recordTurnUsageSnapshot(stream, "conversation-1", 1, "request-1", "model-call-1", "completed", usageForRequestIndex(), "", false); err != nil {
 		t.Fatalf("index failure must not fail the main path, got %v", err)
+	}
+}
+
+// R17：旧来源代次的 usage/索引/会话快照必须被拒绝，当前代次正常写入。
+func TestR17StaleSourceUsageAndRequestIndexRejected(t *testing.T) {
+	harness := newR17Harness(t)
+	harness.service.requestIndex = requestlog.NewStore(harness.historyDir, requestIndexRetention)
+	const (
+		requestID         = "req-r17-usage-source"
+		oldConversationID = "conv-r17-usage-old"
+		newConversationID = "conv-r17-usage-new"
+	)
+	if _, err := harness.store.CreateConversation(oldConversationID, agentv1.AgentMode_AGENT_MODE_AGENT, "", "", oldConversationID); err != nil {
+		t.Fatalf("CreateConversation(old) error = %v", err)
+	}
+	if _, err := harness.store.CreateConversation(newConversationID, agentv1.AgentMode_AGENT_MODE_AGENT, "", "", newConversationID); err != nil {
+		t.Fatalf("CreateConversation(new) error = %v", err)
+	}
+	stream, oldGeneration := openR17SourceStream(t, harness, requestID, oldConversationID)
+	oldConversation, err := harness.store.LoadConversation(oldConversationID)
+	if err != nil || oldConversation == nil {
+		t.Fatalf("LoadConversation(old) error = %v record=%v", err, oldConversation)
+	}
+	stream.mu.Lock()
+	stream.CheckpointConversation = oldConversation
+	stream.mu.Unlock()
+
+	supersedeStream(t, harness, stream, requestID, newConversationID, oldGeneration)
+	newConversation, err := harness.store.LoadConversation(newConversationID)
+	if err != nil || newConversation == nil {
+		t.Fatalf("LoadConversation(new) error = %v record=%v", err, newConversation)
+	}
+	stream.mu.Lock()
+	stream.CheckpointConversation = newConversation
+	stream.CurrentProviderPurpose = purposeChat
+	stream.mu.Unlock()
+
+	usage := usageForRequestIndex()
+	staleSource := boundStreamSource(oldGeneration)
+	err = harness.service.recordTurnUsageSnapshotAtSource(stream, staleSource, newConversationID, 2, requestID, "call-old", "completed", usage, "", false)
+	if !errors.Is(err, errStreamSourceSuperseded) {
+		t.Fatalf("stale recordTurnUsageSnapshotAtSource() error = %v, want errStreamSourceSuperseded", err)
+	}
+	if _, found, lookupErr := harness.service.usageStore.LookupEvent(usageEventID(requestID, "call-old")); lookupErr != nil || found {
+		t.Fatalf("stale usage event lookup found=%v err=%v, want absent", found, lookupErr)
+	}
+	if rows := listRequestIndex(t, harness.historyDir); rows.Total != 0 {
+		t.Fatalf("stale request index rows = %d, want 0", rows.Total)
+	}
+	if reloaded, loadErr := harness.reopenStore().LoadConversation(newConversationID); loadErr != nil || reloaded == nil {
+		t.Fatalf("LoadConversation(new) after stale error = %v record=%v", loadErr, reloaded)
+	} else if reloaded.LastProviderCall != nil {
+		t.Fatalf("stale usage polluted new conversation metadata: %+v", reloaded.LastProviderCall)
+	}
+
+	currentSource := boundStreamSource(currentStreamGeneration(stream))
+	if err := harness.service.recordTurnUsageSnapshotAtSource(stream, currentSource, newConversationID, 2, requestID, "call-new", "completed", usage, "", false); err != nil {
+		t.Fatalf("current recordTurnUsageSnapshotAtSource() error = %v", err)
+	}
+	event, found, lookupErr := harness.service.usageStore.LookupEvent(usageEventID(requestID, "call-new"))
+	if lookupErr != nil || !found {
+		t.Fatalf("current usage event lookup found=%v err=%v, want present", found, lookupErr)
+	}
+	if event.InputTokens != usage.InputTokens || event.OutputTokens != usage.OutputTokens {
+		t.Fatalf("current usage event tokens = %d/%d, want %d/%d", event.InputTokens, event.OutputTokens, usage.InputTokens, usage.OutputTokens)
+	}
+	rows := listRequestIndex(t, harness.historyDir)
+	if rows.Total != 1 {
+		t.Fatalf("current request index rows = %d, want 1", rows.Total)
+	}
+	if row := rows.Items[0]; row.ModelCallID != "call-new" || row.ConversationID != newConversationID {
+		t.Fatalf("current request index row identity = %q/%q, want call-new/%s", row.ModelCallID, row.ConversationID, newConversationID)
+	}
+	if reloaded, loadErr := harness.reopenStore().LoadConversation(newConversationID); loadErr != nil || reloaded == nil {
+		t.Fatalf("LoadConversation(new) after current error = %v record=%v", loadErr, reloaded)
+	} else if reloaded.LastProviderCall == nil || reloaded.LastProviderCall.ModelCallID != "call-new" {
+		t.Fatalf("current usage did not update conversation metadata: %+v", reloaded.LastProviderCall)
 	}
 }

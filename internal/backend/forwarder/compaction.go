@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,6 +43,62 @@ const (
 	compactionOverflowTerminalCode     = "context_overflow_after_compaction"
 	compactionSummaryUserMessage       = "现在上下文已满，触发了压缩对话。请把我们到目前为止的对话历史整理成一个 Markdown 表格返回给我。你的回复会直接作为后续对话的压缩内容，请只保留继续协作必需的事实、约束、决定、文件路径、命令、报错、结果和待办。不要调用工具，不要输出表格外说明。"
 )
+
+// compactionSummaryPreAppendTestHook 仅供测试在摘要请求历史提交前注入换代交错；生产路径恒为空。
+var compactionSummaryPreAppendTestHook atomic.Pointer[func(*ActiveStream)]
+
+// compactionSummaryPostCommitTestHook 仅供测试在摘要请求历史提交成功后、启动摘要任务前注入取消交错；生产路径恒为空。
+var compactionSummaryPostCommitTestHook atomic.Pointer[func(*ActiveStream)]
+
+// compactionSummaryBeforeProviderTestHook 仅供测试在摘要 runner 已启动但调用外部 provider 前注入取消/换代交错；生产路径恒为空。
+var compactionSummaryBeforeProviderTestHook atomic.Pointer[func(*ActiveStream)]
+
+// compactionSummaryRunnerFinishedTestHook 仅供测试在摘要 runner 返回前同步观测结束；生产路径恒为空。
+var compactionSummaryRunnerFinishedTestHook atomic.Pointer[func(*ActiveStream)]
+
+// compactionStartFailureCleanupTestHook 仅供测试在摘要提交存储失败后、失败认领清理前注入同代/跨代交错；生产路径恒为空。
+var compactionStartFailureCleanupTestHook atomic.Pointer[func(*ActiveStream)]
+
+// compactionStartSettledError 表示摘要启动的普通存储错误已由启动 helper 收口处理，
+// 或原 plan 已失效而明确无需收口；不代表客户端已收到终态事件。保留原 IO 因果，阻止通用失败分支二次失败。
+type compactionStartSettledError struct {
+	cause error
+}
+
+func (err *compactionStartSettledError) Error() string {
+	if err == nil || err.cause == nil {
+		return "compaction start settled error"
+	}
+	return err.cause.Error()
+}
+
+func (err *compactionStartSettledError) Unwrap() error {
+	if err == nil {
+		return nil
+	}
+	return err.cause
+}
+
+func isCompactionStartSettledError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var target *compactionStartSettledError
+	return errors.As(err, &target)
+}
+
+func newCompactionFailureClaimedSettledError() error {
+	return &compactionStartSettledError{cause: errors.New("compaction failure already claimed")}
+}
+
+func isTerminalTurnPhase(phase TurnPhase) bool {
+	switch phase {
+	case TurnPhaseCanceled, TurnPhaseCompleted, TurnPhaseFailed:
+		return true
+	default:
+		return false
+	}
+}
 
 type compactionPlan struct {
 	Trigger                   string
@@ -82,7 +139,7 @@ type compactionCandidateTurn struct {
 	EstimatedTokens int64
 }
 
-func (service *Service) maybeCompactBeforeProvider(stream *ActiveStream, conversation *ConversationFile, compiled CompiledConversation) (bool, error) {
+func (service *Service) maybeCompactBeforeProvider(stream *ActiveStream, source streamSource, conversation *ConversationFile, compiled CompiledConversation) (bool, error) {
 	if service == nil || stream == nil || conversation == nil {
 		return false, nil
 	}
@@ -93,7 +150,7 @@ func (service *Service) maybeCompactBeforeProvider(stream *ActiveStream, convers
 	}
 	if plan == nil {
 		if manual {
-			return true, service.finishManualCompactionNoop(stream)
+			return true, service.finishManualCompactionNoopAtSource(stream, source)
 		}
 		return false, nil
 	}
@@ -115,11 +172,17 @@ func (service *Service) buildManualCompactionPlan(stream *ActiveStream, conversa
 	if stream == nil || conversation == nil {
 		return nil, nil
 	}
+	stream.mu.Lock()
+	conversationID := stream.ConversationID
+	turnSeq := stream.TurnSeq
+	requestID := strings.TrimSpace(stream.RequestID)
+	latestUserText := strings.TrimSpace(stream.LatestUserText)
+	stream.mu.Unlock()
 	contextWindowSize := compactionContextWindowSize(conversation)
 	if contextWindowSize <= 0 {
 		return nil, nil
 	}
-	contextTokens, err := service.resolveCompactionBaselineTokens(stream.ConversationID, compiled, conversation)
+	contextTokens, err := service.resolveCompactionBaselineTokens(conversationID, compiled, conversation)
 	if err != nil {
 		return nil, err
 	}
@@ -140,9 +203,9 @@ func (service *Service) buildManualCompactionPlan(stream *ActiveStream, conversa
 		IsFirstCompaction:         len(compactionSummaryTexts(conversation)) == 0,
 		ExistingSummary:           existingConversationSummaryText(conversation),
 		ManualInstruction:         strings.TrimSpace(manualInstruction),
-		CurrentTurnSeq:            stream.TurnSeq,
-		CurrentRequestID:          strings.TrimSpace(stream.RequestID),
-		CurrentUserText:           strings.TrimSpace(stream.LatestUserText),
+		CurrentTurnSeq:            turnSeq,
+		CurrentRequestID:          requestID,
+		CurrentUserText:           latestUserText,
 		PreserveCurrentTurnInputs: false,
 	}
 	return service.buildLegacyCompactionPlan(base, conversation, true, 0)
@@ -187,6 +250,11 @@ func (service *Service) buildAutoCompactionPlanWithForce(stream *ActiveStream, c
 	if contextWindowSize > 0 && contextTokens > 0 {
 		usagePercent = float64(contextTokens) / float64(contextWindowSize)
 	}
+	stream.mu.Lock()
+	turnSeq := stream.TurnSeq
+	requestID := strings.TrimSpace(stream.RequestID)
+	latestUserText := strings.TrimSpace(stream.LatestUserText)
+	stream.mu.Unlock()
 	base := &compactionPlan{
 		Trigger:                   "auto",
 		ContextTokens:             contextTokens,
@@ -198,9 +266,9 @@ func (service *Service) buildAutoCompactionPlanWithForce(stream *ActiveStream, c
 		MessageCount:              clampInt64ToInt32(int64(len(compiled.Messages))),
 		IsFirstCompaction:         len(compactionSummaryTexts(conversation)) == 0,
 		ExistingSummary:           existingConversationSummaryText(conversation),
-		CurrentTurnSeq:            stream.TurnSeq,
-		CurrentRequestID:          strings.TrimSpace(stream.RequestID),
-		CurrentUserText:           strings.TrimSpace(stream.LatestUserText),
+		CurrentTurnSeq:            turnSeq,
+		CurrentRequestID:          requestID,
+		CurrentUserText:           latestUserText,
 		PreserveCurrentTurnInputs: true,
 	}
 	plan, err := service.buildAutoCompactionPlanFromHistory(base, conversation)
@@ -214,7 +282,7 @@ func (service *Service) buildAutoCompactionPlanWithForce(stream *ActiveStream, c
 		if compactionCurrentInputTokens(conversation.Entries, base.CurrentTurnSeq, base.CurrentRequestID) > budgetTokens {
 			fields["blocked_reason"] = "current_input_exceeds_budget"
 		}
-		service.recordCompactionDecision(stream, compactionDiagnosticEventBlocked, fields)
+		service.recordCompactionDecisionAtSource(stream, actorCommandSource(stream), compactionDiagnosticEventBlocked, fields)
 		return nil, compactionTerminalError{
 			code: compactionOverflowTerminalCode,
 			message: fmt.Sprintf(
@@ -327,97 +395,351 @@ func (service *Service) beginPendingCompaction(stream *ActiveStream, plan *compa
 	if service == nil || stream == nil || plan == nil {
 		return nil
 	}
+	source := handlerSourceForStream(stream)
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		return newCompactionFailureClaimedSettledError()
+	}
 	diagnosticConversation := cloneConversationFile(stream.CheckpointConversation)
+	requestID := stream.RequestID
+	conversationID := stream.ConversationID
+	hookIdentity := preCompactHookIdentity{
+		ConversationID:     stream.ConversationID,
+		ModelID:            stream.ModelID,
+		CurrentModelCallID: stream.CurrentModelCallID,
+	}
 	stream.mu.Unlock()
-	service.recordCompactionDecision(stream, compactionDiagnosticEventPlanned, compactionPlanDiagnosticFields(diagnosticConversation, newPendingCompaction(plan)))
-	request := buildPreCompactHookRequest(stream, plan)
+	service.recordCompactionDecisionAtSource(stream, source, compactionDiagnosticEventPlanned, compactionPlanDiagnosticFields(diagnosticConversation, newPendingCompaction(plan)))
+	request := buildPreCompactHookRequestFromSnapshot(hookIdentity, plan)
 	serverMessage, pendingExec, err := service.execBridge.OpenExecuteHook(request, "execute_hook_pre_compact")
 	if err != nil {
 		return err
 	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		return newCompactionFailureClaimedSettledError()
+	}
 	pendingExec.ModelCallID = strings.TrimSpace(stream.CurrentModelCallID)
 	pendingExec.ProviderPass = stream.ProviderPassCount
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return err
+	}
 	stream.PendingCompaction = newPendingCompaction(plan)
 	stream.PendingProviderAction = providerActionNone
-	registerPendingExecLocked(stream, pendingExec)
 	stream.Phase = TurnPhaseCompacting
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{
+	if err := publishBrokerEventAtSource(service.broker, stream, source, requestID, StreamEvent{
 		Message: buildSummaryStartedMessage(),
 	}); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return publishBrokerEventAtSource(service.broker, stream, source, requestID, StreamEvent{Message: serverMessage})
 }
 
+// publishBrokerEventAtSource 归并到 broker 的来源感知写入边界：不再先检查再按 request_id 发布。
+func publishBrokerEventAtSource(broker *StreamBroker, stream *ActiveStream, source streamSource, requestID string, event StreamEvent) error {
+	return broker.publishAtSource(stream, source, event)
+}
+
+// handlePreCompactTerminal 保留旧签名（直接调用 handler 的测试使用），内部一次性捕获来源。
 func (service *Service) handlePreCompactTerminal(stream *ActiveStream, sourcePass int, hookMessage string) error {
+	return service.handlePreCompactTerminalAtSource(stream, handlerSourceForStream(stream), sourcePass, hookMessage)
+}
+
+func (service *Service) handlePreCompactTerminalAtSource(stream *ActiveStream, source streamSource, sourcePass int, hookMessage string) error {
 	if service == nil || stream == nil {
 		return nil
 	}
 	_ = sourcePass
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		return newCompactionFailureClaimedSettledError()
+	}
 	if stream.PendingCompaction == nil {
 		stream.mu.Unlock()
 		if strings.TrimSpace(hookMessage) != "" {
-			if err := service.publishSummaryCompleted(stream, hookMessage); err != nil {
+			if err := service.publishSummaryCompleted(stream, source, hookMessage); err != nil {
 				return err
 			}
 		}
-		return service.requestProviderAction(stream, providerActionResume)
+		return service.requestProviderActionAtSource(stream, source, providerActionResume)
 	}
-	plan := clonePendingCompaction(stream.PendingCompaction)
-	plan.HookMessage = strings.TrimSpace(hookMessage)
-	stream.PendingCompaction = plan
+	// 在同一把流锁内固定原 plan 指针、token 与来源，再克隆本地 plan；不能改写
+	// stream.PendingCompaction 指针来承载本地 hook guidance，否则原 plan 身份丢失。
+	expectedPlan := stream.PendingCompaction
+	expectedToken := stream.CurrentCompactionToken
+	localPlan := clonePendingCompaction(expectedPlan)
+	localPlan.HookMessage = strings.TrimSpace(hookMessage)
 	stream.mu.Unlock()
-	return service.startPendingCompactionSummary(stream, plan)
+	return service.startPendingCompactionSummaryAtSource(stream, source, expectedPlan, expectedToken, localPlan)
 }
 
 func (service *Service) startPendingCompactionSummary(stream *ActiveStream, plan *PendingCompaction) error {
 	if service == nil || stream == nil || plan == nil {
 		return nil
 	}
+	stream.mu.Lock()
+	source := handlerSourceLocked(stream)
+	if !source.bound {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		return newCompactionFailureClaimedSettledError()
+	}
+	expectedPlan := stream.PendingCompaction
+	if expectedPlan == nil {
+		stream.mu.Unlock()
+		return nil
+	}
+	expectedToken := stream.CurrentCompactionToken
+	localPlan := clonePendingCompaction(expectedPlan)
+	if localPlan.HookMessage == "" && strings.TrimSpace(plan.HookMessage) != "" {
+		localPlan.HookMessage = strings.TrimSpace(plan.HookMessage)
+	}
+	stream.mu.Unlock()
+	return service.startPendingCompactionSummaryAtSource(stream, source, expectedPlan, expectedToken, localPlan)
+}
+
+func (service *Service) startPendingCompactionSummaryAtSource(stream *ActiveStream, compactionSource streamSource, expectedPlan *PendingCompaction, expectedToken uint64, plan *PendingCompaction) error {
+	if service == nil || stream == nil || plan == nil {
+		return nil
+	}
+	if !compactionSource.bound {
+		return errStreamSourceSuperseded
+	}
+	// 局部凭据直到提交成功后才写入流；本地 plan 携带本次摘要 ID 参与提交，流字段只在 onCommit 更新。
 	summaryModelCallID := uuid.NewString()
+	plan.SummaryModelCallID = summaryModelCallID
 	ctx, cancel := context.WithCancel(context.Background())
 	stream.mu.Lock()
-	if stream.Status == StreamStatusCanceled || stream.Status == StreamStatusCompleted || stream.Status == StreamStatusFailed {
+	if sourceRejectsLocked(stream, compactionSource) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		cancel()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		cancel()
+		return newCompactionFailureClaimedSettledError()
+	}
+	if expectedPlan == nil || stream.PendingCompaction != expectedPlan || stream.CurrentCompactionToken != expectedToken ||
+		strings.TrimSpace(expectedPlan.SummaryModelCallID) != "" {
+		stream.mu.Unlock()
+		cancel()
+		return nil
+	}
+	if isTerminalStreamStatus(stream.Status) || isTerminalTurnPhase(stream.Phase) {
+		// 同代已取消/完成的原 plan 不再可能启动摘要，清掉残留 pending 保持既有取消语义。
 		stream.PendingCompaction = nil
 		stream.mu.Unlock()
 		cancel()
 		return nil
 	}
-	stream.CurrentCompactionToken++
-	token := stream.CurrentCompactionToken
-	stream.CurrentModelCallID = summaryModelCallID
-	stream.ProviderActive = true
-	stream.ProviderCancel = cancel
-	stream.PendingProviderAction = providerActionNone
-	stream.PendingCompaction.SummaryModelCallID = summaryModelCallID
-	plan.SummaryModelCallID = summaryModelCallID
-	stream.Phase = TurnPhaseCompacting
-	stream.UpdatedAt = time.Now().UTC()
+	conversationID := stream.ConversationID
 	stream.mu.Unlock()
-	if _, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-		newCompactionRequestEntry(plan),
-	}); err != nil {
-		cancel()
-		return err
+	if hook := compactionSummaryPreAppendTestHook.Load(); hook != nil {
+		(*hook)(stream)
 	}
-	go service.runPendingCompaction(stream, token, clonePendingCompaction(plan), summaryModelCallID, ctx)
+	var token uint64
+	_, applied, commitErr := service.commitConversationEntries(
+		stream,
+		conversationID,
+		[]HistoryEntry{newCompactionRequestEntry(plan)},
+		compactionSource.generation,
+		true,
+		nil,
+		func() {
+			stream.CurrentCompactionToken++
+			token = stream.CurrentCompactionToken
+			stream.CurrentModelCallID = summaryModelCallID
+			stream.ProviderActive = true
+			stream.ProviderCancel = cancel
+			stream.PendingProviderAction = providerActionNone
+			stream.PendingCompaction.SummaryModelCallID = summaryModelCallID
+			plan.SummaryModelCallID = summaryModelCallID
+			stream.Phase = TurnPhaseCompacting
+			stream.UpdatedAt = time.Now().UTC()
+		},
+		func() (bool, error) {
+			if sourceRejectsLocked(stream, compactionSource) || stream.commandSupersededLocked() {
+				return false, nil
+			}
+			if stream.CompactionStartFailureClaimed {
+				return false, nil
+			}
+			if expectedPlan == nil || stream.PendingCompaction != expectedPlan || stream.CurrentCompactionToken != expectedToken ||
+				strings.TrimSpace(expectedPlan.SummaryModelCallID) != "" ||
+				isTerminalStreamStatus(stream.Status) || isTerminalTurnPhase(stream.Phase) {
+				return false, nil
+			}
+			return true, nil
+		},
+	)
+	if commitErr != nil {
+		if hook := compactionStartFailureCleanupTestHook.Load(); hook != nil {
+			(*hook)(stream)
+		}
+		return service.settleCompactionSummaryStartFailureAtSource(stream, compactionSource, expectedPlan, expectedToken, summaryModelCallID, cancel, commitErr)
+	}
+	if !applied {
+		stream.mu.Lock()
+		superseded := sourceRejectsLocked(stream, compactionSource) || stream.commandSupersededLocked()
+		claimed := stream.CompactionStartFailureClaimed
+		if !superseded && !claimed && expectedPlan != nil &&
+			stream.PendingCompaction == expectedPlan && stream.CurrentCompactionToken == expectedToken &&
+			strings.TrimSpace(expectedPlan.SummaryModelCallID) == "" &&
+			(isTerminalStreamStatus(stream.Status) || isTerminalTurnPhase(stream.Phase)) {
+			// 同代在 pre-append 窗口被取消/完成：仅清本代原 plan，不触碰替换 plan 或新代。
+			stream.PendingCompaction = nil
+		}
+		stream.mu.Unlock()
+		cancel()
+		if superseded {
+			return errStreamSourceSuperseded
+		}
+		if claimed {
+			return newCompactionFailureClaimedSettledError()
+		}
+		return nil
+	}
+	if hook := compactionSummaryPostCommitTestHook.Load(); hook != nil {
+		(*hook)(stream)
+	}
+	// 真正启动 goroutine 前再次固定来源、plan/token、当前 model call 与局部 ctx。
+	stream.mu.Lock()
+	if sourceRejectsLocked(stream, compactionSource) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		cancel()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		cancel()
+		return newCompactionFailureClaimedSettledError()
+	}
+	if ctx.Err() != nil || isTerminalStreamStatus(stream.Status) || isTerminalTurnPhase(stream.Phase) ||
+		stream.CurrentCompactionToken != token ||
+		strings.TrimSpace(stream.CurrentModelCallID) != summaryModelCallID ||
+		stream.PendingCompaction != expectedPlan {
+		stream.mu.Unlock()
+		cancel()
+		return nil
+	}
+	stream.mu.Unlock()
+	go service.runPendingCompaction(stream, compactionSource, token, clonePendingCompaction(plan), summaryModelCallID, ctx)
 	return nil
 }
 
-func (service *Service) runPendingCompaction(stream *ActiveStream, token uint64, plan *PendingCompaction, modelCallID string, ctx context.Context) {
+// settleCompactionSummaryStartFailureAtSource 仅对仍属本次的普通存储错误认领失败收口；
+// 已换代返回裸 superseded，同代已取消/plan 已替换不清理也不 fail，但保留原 IO 因果。
+func (service *Service) settleCompactionSummaryStartFailureAtSource(stream *ActiveStream, compactionSource streamSource, expectedPlan *PendingCompaction, expectedToken uint64, summaryModelCallID string, cancel context.CancelFunc, cause error) error {
+	if cause == nil {
+		cause = errors.New("compaction summary request commit failed")
+	}
+	if cancel != nil {
+		// 先复核并决定是否认领，锁外再取消局部 ctx，避免持锁回调取消函数。
+	}
+	if stream == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return &compactionStartSettledError{cause: cause}
+	}
+	if !compactionSource.bound {
+		if cancel != nil {
+			cancel()
+		}
+		return errStreamSourceSuperseded
+	}
+	stream.mu.Lock()
+	if sourceRejectsLocked(stream, compactionSource) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return newCompactionFailureClaimedSettledError()
+	}
+	if isTerminalStreamStatus(stream.Status) || isTerminalTurnPhase(stream.Phase) ||
+		expectedPlan == nil || stream.PendingCompaction != expectedPlan ||
+		stream.CurrentCompactionToken != expectedToken ||
+		strings.TrimSpace(expectedPlan.SummaryModelCallID) != "" {
+		stream.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return &compactionStartSettledError{cause: cause}
+	}
+	// 同一流锁内认领并清理本 plan；之后锁外完成既有失败 checkpoint/end 链路。
+	stream.CompactionStartFailureClaimed = true
+	stream.PendingCompaction = nil
+	if stream.ProviderActive && (stream.CurrentModelCallID == summaryModelCallID || stream.ProviderCancel != nil) {
+		stream.ProviderActive = false
+		stream.ProviderCancel = nil
+	}
+	if stream.PendingProviderAction != providerActionNone {
+		stream.PendingProviderAction = providerActionNone
+	}
+	stream.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	failErr := service.failStreamAtSource(stream, compactionSource, "unknown", cause)
+	if errors.Is(failErr, errStreamSourceSuperseded) {
+		return errStreamSourceSuperseded
+	}
+	return &compactionStartSettledError{cause: cause}
+}
+
+func (service *Service) runPendingCompaction(stream *ActiveStream, source streamSource, token uint64, plan *PendingCompaction, modelCallID string, ctx context.Context) {
 	if service == nil || stream == nil || plan == nil {
 		return
 	}
-	summaryText, err := service.generateCompactionSummary(ctx, stream, plan, modelCallID)
-	if interrupted := providerLoopInterruptErr(ctx, stream, plan.SummaryModelCallID); interrupted != nil {
+	defer func() {
+		if hook := compactionSummaryRunnerFinishedTestHook.Load(); hook != nil {
+			(*hook)(stream)
+		}
+	}()
+	summaryText, err := service.generateCompactionSummaryAtSource(ctx, stream, source, plan, modelCallID)
+	if interrupted := providerLoopInterruptErrAtSource(ctx, stream, plan.SummaryModelCallID, source); interrupted != nil {
 		err = interrupted
 	}
 	fallbackReason := compactionSummaryFallbackReason(err)
@@ -426,32 +748,50 @@ func (service *Service) runPendingCompaction(stream *ActiveStream, token uint64,
 	}
 	summaryText, err = resolveCompactionSummaryResult(plan, summaryText, err)
 	if err == nil && fallbackReason != "" {
-		service.recordCompactionSummaryFallback(ctx, stream, plan.SummaryModelCallID, fallbackReason)
+		service.recordCompactionSummaryFallbackAtSource(ctx, stream, source, plan.SummaryModelCallID, fallbackReason)
 	}
+	// 压缩事件的处理失败由 actor 在命令作用域内终止本代流（settleActorCommandError）。
 	if postErr := service.postStreamCommandWait(stream, streamCommand{
-		Kind: streamCommandCompactionEvent,
+		Kind:   streamCommandCompactionEvent,
+		source: source,
 		Compaction: &streamCompactionEvent{
 			Token:       token,
 			Plan:        clonePendingCompaction(plan),
 			SummaryText: strings.TrimSpace(summaryText),
 			Err:         err,
 		},
-	}); postErr != nil && !errors.Is(postErr, errProviderLoopInterrupted) {
-		log.Printf("forwarder compaction completion post failed request_id=%s token=%d err=%v", strings.TrimSpace(stream.RequestID), token, postErr)
-		_ = service.failStreamIfNonTerminal(stream, "unknown", postErr)
+	}); postErr != nil && !errors.Is(postErr, errProviderLoopInterrupted) && !errors.Is(postErr, errStreamSourceSuperseded) {
+		if requestID, _, ok := streamSourceIdentitySnapshot(stream, source); ok {
+			log.Printf("forwarder compaction completion post failed request_id=%s token=%d err=%v", strings.TrimSpace(requestID), token, postErr)
+		}
 	}
 }
 
 func (service *Service) handleCompactionEvent(stream *ActiveStream, payload *streamCompactionEvent) error {
+	return service.handleCompactionEventAtSource(stream, handlerSourceForStream(stream), payload)
+}
+
+func (service *Service) handleCompactionEventAtSource(stream *ActiveStream, source streamSource, payload *streamCompactionEvent) error {
 	if service == nil || stream == nil || payload == nil {
 		return nil
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	if stream.CurrentCompactionToken != payload.Token {
 		stream.mu.Unlock()
 		return nil
 	}
 	status := stream.Status
+	requestID := stream.RequestID
+	conversationID := stream.ConversationID
+	turnSeq := stream.TurnSeq
+	modelCallID := stream.CurrentModelCallID
 	stream.ProviderActive = false
 	stream.ProviderCancel = nil
 	stream.PendingProviderAction = providerActionNone
@@ -463,105 +803,123 @@ func (service *Service) handleCompactionEvent(stream *ActiveStream, payload *str
 	}
 	if payload.Err != nil {
 		fields := map[string]any{"phase": "compaction", "blocked_reason": "summary_failed"}
-		service.recordCompactionDecision(stream, compactionDiagnosticEventBlocked, fields)
-		if _, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
+		service.recordCompactionDecisionAtSource(stream, source, compactionDiagnosticEventBlocked, fields)
+		if _, _, err := service.appendConversationEntriesAtGeneration(stream, conversationID, []HistoryEntry{
 			newCompactionFailedEntry(payload.Plan, payload.Err),
-		}); err != nil {
+		}, source.generation, true); err != nil {
 			return err
 		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", payload.Err)
+		return service.failStreamAtSource(stream, source, "unknown", payload.Err)
 	}
 	if payload.Plan == nil {
 		return fmt.Errorf("pending compaction plan is missing")
 	}
-	if err := service.applyCompactionPlan(stream, stream.ConversationID, payload.Plan, payload.SummaryText); err != nil {
+	if err := service.applyCompactionPlan(stream, conversationID, payload.Plan, payload.SummaryText); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
+		return service.failStreamAtSource(stream, source, "unknown", err)
 	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, stream.CurrentModelCallID); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, modelCallID); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
+		return service.failStreamAtSource(stream, source, "unknown", err)
 	}
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{
+	if err := service.broker.publishAtSource(stream, source, StreamEvent{
 		Message: buildSummaryMessage(payload.SummaryText),
 	}); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
+		return service.failStreamAtSource(stream, source, "unknown", err)
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
+		return service.failStreamAtSource(stream, source, "unknown", err)
 	}
-	if err := service.publishSummaryCompleted(stream, firstNonEmpty(payload.Plan.HookMessage, "Conversation context compacted.")); err != nil {
+	if err := service.publishSummaryCompleted(stream, source, firstNonEmpty(payload.Plan.HookMessage, "Conversation context compacted.")); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
+		return service.failStreamAtSource(stream, source, "unknown", err)
 	}
 	if payload.Plan.Trigger == "manual" {
-		if err := service.completeManualCompactionTurn(stream); err != nil {
-			return service.failStream(stream, "unknown", err)
+		if err := service.completeManualCompactionTurn(stream, source); err != nil {
+			if errors.Is(err, errStreamSourceSuperseded) {
+				return err
+			}
+			return service.failStreamAtSource(stream, source, "unknown", err)
 		}
-		completion := manualCompactionTurnCompletion(stream)
-		return service.publishCheckpointWithCompletion(stream.RequestID, stream.ConversationID, &completion)
+		completion := manualCompactionTurnCompletionFor(requestID, conversationID, turnSeq)
+		return service.publishCheckpointWithCompletionAtSource(stream, source, conversationID, &completion)
 	}
-	return service.requestProviderAction(stream, providerActionResume)
-}
-
-func (service *Service) finishCompactionWithError(stream *ActiveStream, cancel context.CancelFunc, err error) {
-	if cancel != nil {
-		cancel()
-	}
-	if stream == nil {
-		return
-	}
-	stream.mu.Lock()
-	stream.ProviderActive = false
-	stream.ProviderCancel = nil
-	stream.PendingCompaction = nil
-	stream.UpdatedAt = time.Now().UTC()
-	stream.mu.Unlock()
-	terminalCode := "unknown"
-	var coded interface{ TerminalCode() string }
-	if errors.As(err, &coded) && strings.TrimSpace(coded.TerminalCode()) != "" {
-		terminalCode = strings.TrimSpace(coded.TerminalCode())
-	}
-	_ = service.failStream(stream, terminalCode, err)
+	return service.requestProviderActionAtSource(stream, source, providerActionResume)
 }
 
 func (service *Service) finishManualCompactionNoop(stream *ActiveStream) error {
 	if service == nil || stream == nil {
 		return nil
 	}
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{
+	return service.finishManualCompactionNoopAtSource(stream, handlerSourceForStream(stream))
+}
+
+func (service *Service) finishManualCompactionNoopAtSource(stream *ActiveStream, source streamSource) error {
+	if service == nil || stream == nil {
+		return nil
+	}
+	if !source.bound || failIfSourceSuperseded(stream, source) != nil {
+		return errStreamSourceSuperseded
+	}
+	stream.mu.Lock()
+	requestID, conversationID, turnSeq := stream.RequestID, stream.ConversationID, stream.TurnSeq
+	stream.mu.Unlock()
+	requestID = strings.TrimSpace(requestID)
+	conversationID = strings.TrimSpace(conversationID)
+	if err := service.broker.publishAtSource(stream, source, StreamEvent{
 		Message: buildSummaryStartedMessage(),
 	}); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	if err := service.publishSummaryCompleted(stream, "Nothing to compact."); err != nil {
+	if err := service.publishSummaryCompleted(stream, source, "Nothing to compact."); err != nil {
 		return err
 	}
-	if err := service.completeManualCompactionTurn(stream); err != nil {
+	if err := service.completeManualCompactionTurn(stream, source); err != nil {
 		return err
 	}
-	completion := manualCompactionTurnCompletion(stream)
-	return service.publishCheckpointWithCompletion(stream.RequestID, stream.ConversationID, &completion)
+	completion := manualCompactionTurnCompletionFor(requestID, conversationID, turnSeq)
+	return service.publishCheckpointWithCompletionAtSource(stream, source, conversationID, &completion)
 }
 
-func (service *Service) completeManualCompactionTurn(stream *ActiveStream) error {
+func (service *Service) completeManualCompactionTurn(stream *ActiveStream, source streamSource) error {
 	if service == nil || stream == nil {
 		return nil
 	}
-	requestID := strings.TrimSpace(stream.RequestID)
-	conversationID := strings.TrimSpace(stream.ConversationID)
-	turnSeq := stream.TurnSeq
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
+	requestID, conversationID, turnSeq, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
+	requestID = strings.TrimSpace(requestID)
+	conversationID = strings.TrimSpace(conversationID)
 	modelCallID := "turn:" + requestID
 	if conversationID == "" {
 		return nil
 	}
-	if _, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{
+	if _, err := service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
 		newMetadataEntry(turnSeq, requestID, "turn_completed", map[string]any{
 			"model_call_id": modelCallID,
 			"provider_call": false,
@@ -569,47 +927,52 @@ func (service *Service) completeManualCompactionTurn(stream *ActiveStream) error
 	}); err != nil {
 		return err
 	}
-	if err := service.syncSummaryCarryForward(conversationID, requestID, modelCallID); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, modelCallID); err != nil {
 		return err
 	}
 	return nil
 }
 
-func manualCompactionTurnCompletion(stream *ActiveStream) pendingTurnCompletion {
-	if stream == nil {
-		return pendingTurnCompletion{}
-	}
+func manualCompactionTurnCompletionFor(requestID string, conversationID string, turnSeq int64) pendingTurnCompletion {
 	return pendingTurnCompletion{
-		ConversationID: strings.TrimSpace(stream.ConversationID),
-		RequestID:      strings.TrimSpace(stream.RequestID),
-		TurnSeq:        stream.TurnSeq,
-		ModelCallID:    "turn:" + strings.TrimSpace(stream.RequestID),
+		ConversationID: strings.TrimSpace(conversationID),
+		RequestID:      strings.TrimSpace(requestID),
+		TurnSeq:        turnSeq,
+		ModelCallID:    "turn:" + strings.TrimSpace(requestID),
 	}
 }
 
-func (service *Service) publishSummaryCompleted(stream *ActiveStream, hookMessage string) error {
+func (service *Service) publishSummaryCompleted(stream *ActiveStream, source streamSource, hookMessage string) error {
 	if service == nil || stream == nil {
 		return nil
 	}
+	if !source.bound || failIfSourceSuperseded(stream, source) != nil {
+		return errStreamSourceSuperseded
+	}
+	stream.mu.Lock()
+	requestID, conversationID, turnSeq, modelCallID := stream.RequestID, stream.ConversationID, stream.TurnSeq, stream.CurrentModelCallID
+	stream.mu.Unlock()
+	requestID = strings.TrimSpace(requestID)
+	conversationID = strings.TrimSpace(conversationID)
 	thought := strings.TrimSpace(hookMessage)
 	if thought == "" {
 		thought = defaultSummaryCompletedThought
 	}
-	if strings.TrimSpace(stream.ConversationID) != "" {
-		if _, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-			newMetadataEntry(stream.TurnSeq, stream.RequestID, "thought_annotation", map[string]any{
+	if conversationID != "" {
+		if _, _, err := service.appendConversationEntriesAtGeneration(stream, conversationID, []HistoryEntry{
+			newMetadataEntry(turnSeq, requestID, "thought_annotation", map[string]any{
 				"kind":    "summary_completed",
 				"thought": thought,
 			}),
-		}); err != nil {
+		}, source.generation, true); err != nil {
 			return err
 		}
-		if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, stream.CurrentModelCallID); err != nil {
+		if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, modelCallID); err != nil {
 			return err
 		}
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{
-		Message: buildSummaryCompletedMessage(stream.RequestID),
+	return service.broker.publishAtSource(stream, source, StreamEvent{
+		Message: buildSummaryCompletedMessage(requestID),
 	})
 }
 
@@ -620,11 +983,14 @@ func (service *Service) applyCompactionPlan(stream *ActiveStream, conversationID
 	fields := map[string]any{"phase": "compaction"}
 	blockedReason := "commit_failed"
 	defer func() {
+		if errors.Is(resultErr, errStreamSourceSuperseded) {
+			return
+		}
 		if resultErr != nil {
 			fields["blocked_reason"] = blockedReason
-			service.recordCompactionDecision(stream, compactionDiagnosticEventBlocked, fields)
+			service.recordCompactionDecisionAtSource(stream, actorCommandSource(stream), compactionDiagnosticEventBlocked, fields)
 		} else {
-			service.recordCompactionDecision(stream, compactionDiagnosticEventApplied, fields)
+			service.recordCompactionDecisionAtSource(stream, actorCommandSource(stream), compactionDiagnosticEventApplied, fields)
 		}
 	}()
 	candidateConversation, err := service.snapshotCompactionCandidate(stream, conversationID)
@@ -641,7 +1007,16 @@ func (service *Service) applyCompactionPlan(stream *ActiveStream, conversationID
 	if plan.PreserveCurrentTurnInputs {
 		latestUserText = plan.CurrentUserText
 	}
-	recompiled, err := service.compiler.Compile(candidateConversation, stream.Mode, latestUserText, stream.ModelName)
+	stream.mu.Lock()
+	if stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		blockedReason = "superseded"
+		return errStreamSourceSuperseded
+	}
+	mode := stream.Mode
+	modelName := stream.ModelName
+	stream.mu.Unlock()
+	recompiled, err := service.compiler.Compile(candidateConversation, mode, latestUserText, modelName)
 	if err != nil {
 		blockedReason = "compile_failed"
 		return err
@@ -661,6 +1036,13 @@ func (service *Service) applyCompactionPlan(stream *ActiveStream, conversationID
 	}
 	compactionEntries := append([]HistoryEntry(nil), candidateConversation.Entries[originalEntryCount:]...)
 	if service.store != nil {
+		// 代次校验、落盘与内存镜像更新在同一个 stream.mu 临界区内完成，
+		// 旧命令的压缩结果不得写入换代后的历史。
+		stream.mu.Lock()
+		if stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		persisted, _, err := service.store.AppendEntriesWithUpdate(conversationID, resetEntrySequences(compactionEntries), func(item *ConversationFile) error {
 			if item == nil || len(item.Entries) != originalEntryCount+len(compactionEntries) {
 				return fmt.Errorf("compaction history changed before commit")
@@ -673,9 +1055,9 @@ func (service *Service) applyCompactionPlan(stream *ActiveStream, conversationID
 			return nil
 		})
 		if err != nil {
+			stream.mu.Unlock()
 			return err
 		}
-		stream.mu.Lock()
 		stream.CheckpointConversation = persisted
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
@@ -1021,10 +1403,32 @@ func parseManualCompactionDirective(latestUserText string) (string, bool) {
 	}
 }
 
+type preCompactHookIdentity struct {
+	ConversationID     string
+	ModelID            string
+	CurrentModelCallID string
+}
+
 func buildPreCompactHookRequest(stream *ActiveStream, plan *compactionPlan) *agentv1.ExecuteHookRequest {
 	if stream == nil || plan == nil {
 		return nil
 	}
+	stream.mu.Lock()
+	identity := preCompactHookIdentity{
+		ConversationID:     stream.ConversationID,
+		ModelID:            stream.ModelID,
+		CurrentModelCallID: stream.CurrentModelCallID,
+	}
+	stream.mu.Unlock()
+	return buildPreCompactHookRequestFromSnapshot(identity, plan)
+}
+
+func buildPreCompactHookRequestFromSnapshot(identity preCompactHookIdentity, plan *compactionPlan) *agentv1.ExecuteHookRequest {
+	if plan == nil {
+		return nil
+	}
+	conversationID := identity.ConversationID
+	modelID := identity.ModelID
 	query := &agentv1.PreCompactRequestQuery{
 		Trigger:             strings.TrimSpace(plan.Trigger),
 		ContextUsagePercent: plan.ContextUsagePercent,
@@ -1033,10 +1437,10 @@ func buildPreCompactHookRequest(stream *ActiveStream, plan *compactionPlan) *age
 		MessageCount:        plan.MessageCount,
 		MessagesToCompact:   plan.MessagesToCompact,
 		IsFirstCompaction:   plan.IsFirstCompaction,
-		ConversationId:      &stream.ConversationID,
-		Model:               &stream.ModelID,
+		ConversationId:      &conversationID,
+		Model:               &modelID,
 	}
-	if generationID := strings.TrimSpace(stream.CurrentModelCallID); generationID != "" {
+	if generationID := strings.TrimSpace(identity.CurrentModelCallID); generationID != "" {
 		query.GenerationId = &generationID
 	}
 	return &agentv1.ExecuteHookRequest{
@@ -2243,10 +2647,16 @@ func (service *Service) buildCompactionSummaryMessages(plan *PendingCompaction) 
 }
 
 func (service *Service) generateCompactionSummary(ctx context.Context, stream *ActiveStream, plan *PendingCompaction, modelCallID string) (string, error) {
+	return service.generateCompactionSummaryAtSource(ctx, stream, streamSource{}, plan, modelCallID)
+}
+
+// generateCompactionSummaryAtSource 在异步压缩任务中沿用启动时捕获的来源代次，
+// 避免换代后旧摘要任务继续驱动 provider 或向新轮写入 usage。
+func (service *Service) generateCompactionSummaryAtSource(ctx context.Context, stream *ActiveStream, source streamSource, plan *PendingCompaction, modelCallID string) (string, error) {
 	if service == nil || stream == nil || plan == nil {
 		return "", nil
 	}
-	if err := providerLoopInterruptErr(ctx, stream, modelCallID); err != nil {
+	if err := providerLoopInterruptErrAtSource(ctx, stream, modelCallID, source); err != nil {
 		return "", err
 	}
 	messages, useFallback, err := service.prepareCompactionSummaryMessages(plan)
@@ -2254,14 +2664,14 @@ func (service *Service) generateCompactionSummary(ctx context.Context, stream *A
 		return "", err
 	}
 	if useFallback || len(messages) == 0 {
-		service.recordCompactionSummaryFallback(ctx, stream, modelCallID, "summary_input_budget")
+		service.recordCompactionSummaryFallbackAtSource(ctx, stream, source, modelCallID, "summary_input_budget")
 		return buildFallbackCompactionSummary(plan), nil
 	}
-	if err := providerLoopInterruptErr(ctx, stream, modelCallID); err != nil {
+	if err := providerLoopInterruptErrAtSource(ctx, stream, modelCallID, source); err != nil {
 		return "", err
 	}
-	text, err := service.generateCompactionSummaryAttempt(ctx, stream, plan, modelCallID, messages, compactionSummaryOutputMaxTokens)
-	if interrupted := providerLoopInterruptErr(ctx, stream, modelCallID); interrupted != nil {
+	text, err := service.generateCompactionSummaryAttemptAtSource(ctx, stream, source, plan, modelCallID, messages, compactionSummaryOutputMaxTokens)
+	if interrupted := providerLoopInterruptErrAtSource(ctx, stream, modelCallID, source); interrupted != nil {
 		return "", interrupted
 	}
 	if !isCompactionSummaryOutputLimit(err) {
@@ -2274,56 +2684,88 @@ func (service *Service) generateCompactionSummary(ctx context.Context, stream *A
 	if available := compactionBudgetTokens(plan.ContextWindowSize) - estimateModelMessagesTokens(messages); available < retryMaxTokens {
 		retryMaxTokens = available
 	}
-	if retryMaxTokens <= compactionSummaryOutputMaxTokens {
-		log.Printf("forwarder compaction summary fallback request_id=%s model_call_id=%s reason=output_limit_budget", stream.RequestID, modelCallID)
-		return "", err
-	}
-	retryCallID := uuid.NewString()
 	stream.mu.Lock()
-	// 在切换调用标识前再次检查取消与替换，避免恢复已终止的会话。
-	if isTerminalStreamStatus(stream.Status) || stream.CurrentModelCallID != modelCallID || (ctx != nil && ctx.Err() != nil) {
+	requestID := stream.RequestID
+	budgetInsufficient := retryMaxTokens <= compactionSummaryOutputMaxTokens
+	interrupted := isTerminalStreamStatus(stream.Status) || stream.CurrentModelCallID != modelCallID || sourceRejectsLocked(stream, source) || (ctx != nil && ctx.Err() != nil)
+	if interrupted {
 		stream.mu.Unlock()
 		return "", errProviderLoopInterrupted
 	}
+	if budgetInsufficient {
+		stream.mu.Unlock()
+		log.Printf("forwarder compaction summary fallback request_id=%s model_call_id=%s reason=output_limit_budget", requestID, modelCallID)
+		return "", err
+	}
+	retryCallID := uuid.NewString()
+	// 在切换调用标识前再次检查取消、换代与替换，避免恢复已终止或已被取代的会话。
 	stream.CurrentModelCallID = retryCallID
 	if stream.PendingCompaction != nil {
 		stream.PendingCompaction.SummaryModelCallID = retryCallID
 	}
 	stream.mu.Unlock()
 	plan.SummaryModelCallID = retryCallID
-	log.Printf("forwarder compaction summary retry request_id=%s model_call_id=%s max_tokens=%d reason=output_limit", stream.RequestID, retryCallID, retryMaxTokens)
-	text, err = service.generateCompactionSummaryAttempt(ctx, stream, plan, retryCallID, messages, int(retryMaxTokens))
-	if interrupted := providerLoopInterruptErr(ctx, stream, retryCallID); interrupted != nil {
+	log.Printf("forwarder compaction summary retry request_id=%s model_call_id=%s max_tokens=%d reason=output_limit", requestID, retryCallID, retryMaxTokens)
+	text, err = service.generateCompactionSummaryAttemptAtSource(ctx, stream, source, plan, retryCallID, messages, int(retryMaxTokens))
+	if interrupted := providerLoopInterruptErrAtSource(ctx, stream, retryCallID, source); interrupted != nil {
 		return "", interrupted
 	}
 	if isCompactionSummaryOutputLimit(err) {
-		log.Printf("forwarder compaction summary fallback request_id=%s model_call_id=%s reason=output_limit_exhausted", stream.RequestID, retryCallID)
+		log.Printf("forwarder compaction summary fallback request_id=%s model_call_id=%s reason=output_limit_exhausted", requestID, retryCallID)
 	}
 	return text, err
 }
 
 func (service *Service) generateCompactionSummaryAttempt(ctx context.Context, stream *ActiveStream, plan *PendingCompaction, modelCallID string, messages []modeladapter.Message, maxTokens int) (summary string, resultErr error) {
+	return service.generateCompactionSummaryAttemptAtSource(ctx, stream, streamSource{}, plan, modelCallID, messages, maxTokens)
+}
+
+func (service *Service) generateCompactionSummaryAttemptAtSource(ctx context.Context, stream *ActiveStream, source streamSource, plan *PendingCompaction, modelCallID string, messages []modeladapter.Message, maxTokens int) (summary string, resultErr error) {
 	started := time.Now()
-	service.recordCompactionSummaryAttempt(ctx, stream, plan, modelCallID, "started", 0, nil)
+	service.recordCompactionSummaryAttemptAtSource(ctx, stream, source, plan, modelCallID, "started", 0, nil)
 	defer func() {
 		status := "completed"
 		if resultErr != nil {
 			status = "failed"
-			if errors.Is(resultErr, errProviderLoopInterrupted) || errors.Is(resultErr, context.Canceled) {
+			if errors.Is(resultErr, errProviderLoopInterrupted) || errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, errStreamSourceSuperseded) {
 				status = "canceled"
 			}
 		}
-		service.recordCompactionSummaryAttempt(ctx, stream, plan, modelCallID, status, time.Since(started).Milliseconds(), resultErr)
+		service.recordCompactionSummaryAttemptAtSource(ctx, stream, source, plan, modelCallID, status, time.Since(started).Milliseconds(), resultErr)
 	}()
+	if hook := compactionSummaryBeforeProviderTestHook.Load(); hook != nil {
+		(*hook)(stream)
+	}
+	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return "", errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed || (ctx != nil && ctx.Err() != nil) ||
+		isTerminalStreamStatus(stream.Status) || isTerminalTurnPhase(stream.Phase) {
+		stream.mu.Unlock()
+		return "", errProviderLoopInterrupted
+	}
+	expectedModelCallID := strings.TrimSpace(modelCallID)
+	currentModelCallID := strings.TrimSpace(stream.CurrentModelCallID)
+	if expectedModelCallID != "" && currentModelCallID != "" && currentModelCallID != expectedModelCallID {
+		stream.mu.Unlock()
+		return "", errProviderLoopInterrupted
+	}
+	requestID := stream.RequestID
+	conversationID := stream.ConversationID
+	turnSeq := stream.TurnSeq
+	modelID := stream.ModelID
+	stream.mu.Unlock()
 	accumulated := ""
 	usage := turnUsageSnapshot{}
 	var outputLimitErr error
 	err := service.provider.StartStream(ctx, ProviderRequest{
-		RequestID:      stream.RequestID,
-		ConversationID: stream.ConversationID,
-		RunID:          stream.RequestID,
+		RequestID:      requestID,
+		ConversationID: conversationID,
+		RunID:          requestID,
 		ModelCallID:    modelCallID,
-		ModelID:        stream.ModelID,
+		ModelID:        modelID,
 		Purpose:        purposeSummary,
 		ThinkingEffort: "disabled",
 		Mode:           agentv1.AgentMode_AGENT_MODE_AGENT,
@@ -2335,7 +2777,7 @@ func (service *Service) generateCompactionSummaryAttempt(ctx context.Context, st
 		Observer:           service.recorder,
 		ArtifactPaths:      &modeladapter.LLMArtifactPaths{},
 	}, func(event modeladapter.ModelEvent) error {
-		if err := providerLoopInterruptErr(ctx, stream, modelCallID); err != nil {
+		if err := providerLoopInterruptErrAtSource(ctx, stream, modelCallID, source); err != nil {
 			return err
 		}
 		switch event.Kind {
@@ -2378,23 +2820,13 @@ func (service *Service) generateCompactionSummaryAttempt(ctx context.Context, st
 	}
 	if err != nil {
 		if !errors.Is(err, errProviderLoopInterrupted) {
-			stream.mu.Lock()
-			conversationID := stream.ConversationID
-			requestID := stream.RequestID
-			turnSeq := stream.TurnSeq
-			stream.mu.Unlock()
-			if usageErr := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "provider_error", usage, safeProviderTerminalMessage(err), false); usageErr != nil {
+			if usageErr := service.recordTurnUsageSnapshotAtSource(stream, source, conversationID, turnSeq, requestID, modelCallID, "provider_error", usage, safeProviderTerminalMessage(err), false); usageErr != nil {
 				return "", fmt.Errorf("record compaction provider error usage: %w", usageErr)
 			}
 		}
 		return "", err
 	}
-	stream.mu.Lock()
-	conversationID := stream.ConversationID
-	requestID := stream.RequestID
-	turnSeq := stream.TurnSeq
-	stream.mu.Unlock()
-	if err := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "completed", usage, "", false); err != nil {
+	if err := service.recordTurnUsageSnapshotAtSource(stream, source, conversationID, turnSeq, requestID, modelCallID, "completed", usage, "", false); err != nil {
 		return "", fmt.Errorf("record compaction provider usage: %w", err)
 	}
 	return strings.TrimSpace(accumulated), nil
@@ -2402,6 +2834,17 @@ func (service *Service) generateCompactionSummaryAttempt(ctx context.Context, st
 
 // 摘要单独标记阶段与结果，仅保留关联和状态元数据，不记录输入、摘要或上游错误正文。
 func (service *Service) recordCompactionSummaryAttempt(ctx context.Context, stream *ActiveStream, plan *PendingCompaction, modelCallID, status string, durationMS int64, err error) {
+	service.recordCompactionSummaryAttemptAtSource(ctx, stream, streamSource{}, plan, modelCallID, status, durationMS, err)
+}
+
+func (service *Service) recordCompactionSummaryAttemptAtSource(ctx context.Context, stream *ActiveStream, source streamSource, plan *PendingCompaction, modelCallID, status string, durationMS int64, err error) {
+	if service == nil || service.debug == nil || errors.Is(err, errStreamSourceSuperseded) {
+		return
+	}
+	requestID, conversationID, ok := streamSourceIdentitySnapshot(stream, source)
+	if !ok {
+		return
+	}
 	fields := map[string]any{
 		"model_call_id": modelCallID, "phase": "compaction_summary", "status": status,
 		"reason": plan.Trigger, "duration_ms": durationMS,
@@ -2414,11 +2857,22 @@ func (service *Service) recordCompactionSummaryAttempt(ctx context.Context, stre
 			fields["http_status"] = httpErr.StatusCode
 		}
 	}
-	service.debug.LogRuntime(ctx, stream.RequestID, stream.ConversationID, "compaction_summary_"+status, fields)
+	service.debug.LogRuntime(ctx, requestID, conversationID, "compaction_summary_"+status, fields)
 }
 
 func (service *Service) recordCompactionSummaryFallback(ctx context.Context, stream *ActiveStream, modelCallID, reason string) {
-	service.debug.LogRuntime(ctx, stream.RequestID, stream.ConversationID, "compaction_summary_fallback", map[string]any{
+	service.recordCompactionSummaryFallbackAtSource(ctx, stream, streamSource{}, modelCallID, reason)
+}
+
+func (service *Service) recordCompactionSummaryFallbackAtSource(ctx context.Context, stream *ActiveStream, source streamSource, modelCallID, reason string) {
+	if service == nil || service.debug == nil {
+		return
+	}
+	requestID, conversationID, ok := streamSourceIdentitySnapshot(stream, source)
+	if !ok {
+		return
+	}
+	service.debug.LogRuntime(ctx, requestID, conversationID, "compaction_summary_fallback", map[string]any{
 		"model_call_id": modelCallID, "phase": "compaction_summary", "status": "degraded",
 		"reason": reason,
 	})

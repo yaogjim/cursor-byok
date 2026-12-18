@@ -10,7 +10,6 @@ import (
 	neturl "net/url"
 	"regexp"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -45,8 +44,8 @@ type InteractionBridge interface {
 
 // Bridge 实现 MVP 阶段的交互桥。
 type Bridge struct {
-	// nextID 生成交互消息编号。
-	nextID atomic.Uint32
+	// messageIDs 生成交互消息编号，内部不回绕，耗尽时显式失败。
+	messageIDs runtimecore.MessageIDAllocator
 	// httpClient 负责执行 web search 等需要外网的操作。
 	httpClient *http.Client
 	// webFetch 是 WebFetch 专用出站依赖；零值使用默认 DNS/拨号/代理解析。
@@ -166,13 +165,9 @@ func (bridge *Bridge) ApplyInteractionResponse(msg *agentv1.InteractionResponse,
 	}
 }
 
-// nextMessageID 返回下一个交互消息编号。
-func (bridge *Bridge) nextMessageID() uint32 {
-	current := bridge.nextID.Add(1)
-	if current == 0 {
-		current = bridge.nextID.Add(1)
-	}
-	return current
+// nextMessageID 返回下一个交互消息编号：严格递增、非零、不回绕；耗尽时显式失败。
+func (bridge *Bridge) nextMessageID() (uint32, error) {
+	return bridge.messageIDs.Next()
 }
 
 // openAskQuestion 构造 AskQuestion 交互查询。
@@ -181,7 +176,10 @@ func (bridge *Bridge) openAskQuestion(toolCall runtimecore.ToolInvocation) (*age
 	if err := json.Unmarshal(toolCall.ArgsJSON, &args); err != nil {
 		return nil, runtimecore.PendingInteraction{}, fmt.Errorf("decode AskQuestion args failed: %w", err)
 	}
-	messageID := bridge.nextMessageID()
+	messageID, err := bridge.nextMessageID()
+	if err != nil {
+		return nil, runtimecore.PendingInteraction{}, err
+	}
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_InteractionQuery{
 			InteractionQuery: &agentv1.InteractionQuery{
@@ -209,7 +207,10 @@ func (bridge *Bridge) openCreatePlan(toolCall runtimecore.ToolInvocation) (*agen
 	if err != nil {
 		return nil, runtimecore.PendingInteraction{}, fmt.Errorf("decode CreatePlan args failed: %w", err)
 	}
-	messageID := bridge.nextMessageID()
+	messageID, err := bridge.nextMessageID()
+	if err != nil {
+		return nil, runtimecore.PendingInteraction{}, err
+	}
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_InteractionQuery{
 			InteractionQuery: &agentv1.InteractionQuery{
@@ -239,7 +240,10 @@ func (bridge *Bridge) openWebSearch(toolCall runtimecore.ToolInvocation) (*agent
 	if err := json.Unmarshal(toolCall.ArgsJSON, &input); err != nil {
 		return nil, runtimecore.PendingInteraction{}, fmt.Errorf("decode WebSearch args failed: %w", err)
 	}
-	messageID := bridge.nextMessageID()
+	messageID, err := bridge.nextMessageID()
+	if err != nil {
+		return nil, runtimecore.PendingInteraction{}, err
+	}
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_InteractionQuery{
 			InteractionQuery: &agentv1.InteractionQuery{
@@ -271,7 +275,10 @@ func (bridge *Bridge) openWebFetch(toolCall runtimecore.ToolInvocation) (*agentv
 	if err := json.Unmarshal(toolCall.ArgsJSON, &input); err != nil {
 		return nil, runtimecore.PendingInteraction{}, fmt.Errorf("decode WebFetch args failed: %w", err)
 	}
-	messageID := bridge.nextMessageID()
+	messageID, err := bridge.nextMessageID()
+	if err != nil {
+		return nil, runtimecore.PendingInteraction{}, err
+	}
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_InteractionQuery{
 			InteractionQuery: &agentv1.InteractionQuery{
@@ -309,7 +316,10 @@ func (bridge *Bridge) openSwitchMode(toolCall runtimecore.ToolInvocation) (*agen
 		return nil, runtimecore.PendingInteraction{}, err
 	}
 	args.ToolCallId = toolCall.CallID
-	messageID := bridge.nextMessageID()
+	messageID, err := bridge.nextMessageID()
+	if err != nil {
+		return nil, runtimecore.PendingInteraction{}, err
+	}
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_InteractionQuery{
 			InteractionQuery: &agentv1.InteractionQuery{

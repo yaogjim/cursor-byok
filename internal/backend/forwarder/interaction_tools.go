@@ -1,19 +1,32 @@
 package forwarder
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"cursor/gen/agentv1"
 	runtimecore "cursor/internal/backend/agent/core"
+
+	"google.golang.org/protobuf/proto"
 )
 
+// handleInteractionToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleInteractionToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleInteractionToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleInteractionToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	if service == nil || stream == nil {
 		return fmt.Errorf("active stream is required")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
 	}
 	serverMessage, pendingInteraction, err := service.interactionBridge.OpenQuery(invocation)
 	if err != nil {
@@ -28,22 +41,33 @@ func (service *Service) handleInteractionToolInvocation(stream *ActiveStream, in
 	}
 
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	pendingInteraction.ProviderPass = stream.ProviderPassCount
-	registerPendingInteractionLocked(stream, pendingInteraction)
+	// 登记前复核编号冲突：与现存记录、墓碑或区间摘要重合时在发布前失败，不覆盖旧记录。
+	if err := reservePendingInteractionLocked(stream, pendingInteraction); err != nil {
+		stream.mu.Unlock()
+		return newRecoverableToolInvocationError(err)
+	}
+	conversationID := stream.ConversationID
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 
 	removePending := func() {
 		stream.mu.Lock()
-		removePendingInteractionLocked(stream, pendingInteraction.InteractionID)
-		stream.UpdatedAt = time.Now().UTC()
+		if !sourceRejectsLocked(stream, source) && !stream.commandSupersededLocked() {
+			removePendingInteractionLocked(stream, pendingInteraction.InteractionID)
+			stream.UpdatedAt = time.Now().UTC()
+		}
 		stream.mu.Unlock()
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		removePending()
 		return err
 	}
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage}); err != nil {
+	if err := service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage}); err != nil {
 		removePending()
 		return err
 	}
@@ -58,74 +82,411 @@ func (service *Service) handleInteractionResult(intent InboundIntent) error {
 	if !streamIntentGenerationMatches(stream, intent) {
 		return nil
 	}
+	source := intentStreamSource(intent, stream)
+	if !source.bound || failIfSourceSuperseded(stream, source) != nil {
+		return errStreamSourceSuperseded
+	}
 	if intent.InteractionResponse == nil {
 		return fmt.Errorf("interaction response is required")
 	}
-	pending, found := selectPendingInteraction(intent.InteractionResponse, stream)
+	receipt := classifyInteractionReceipt(stream, intent.InteractionResponse.GetId())
+	pending, found := receipt.Pending, receipt.Verdict == receiptCurrent
 	if !found {
-		if stalePendingInteractionExists(intent.InteractionResponse, stream) {
+		switch receipt.Verdict {
+		case receiptRetired:
+			return nil
+		case receiptAmbiguous:
+			// 同号既有当前项又有旧证据：无法判断属于哪一轮，不修改任何待处理项。
+			logReceiptIdentity(stream, "interaction_response", receipt.Verdict, receipt.Reason, "", intent.InteractionResponse.GetId())
 			return nil
 		}
+		logReceiptIdentity(stream, "interaction_response", receipt.Verdict, receipt.Reason, "", intent.InteractionResponse.GetId())
 		return fmt.Errorf("pending interaction not found")
+	}
+	service.notifyCommandStage(commandStageInteractionPendingSelected, stream)
+	if err := failIfSourceSuperseded(stream, source); err != nil {
+		return err
+	}
+	if strings.TrimSpace(pending.InteractionKind) == "switch_mode" {
+		return service.handleSwitchModeInteractionResult(intent, stream, source, pending)
 	}
 	result, err := service.interactionBridge.ApplyInteractionResponse(intent.InteractionResponse, pending)
 	if err != nil {
 		return err
 	}
-	markInteractionCompleted(stream, pending)
+	if !markInteractionCompletedAtSource(stream, source, pending) {
+		return errStreamSourceSuperseded
+	}
+	requestID, conversationID, turnSeq, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	toolName := strings.TrimSpace(deriveToolNameFromPendingInteraction(pending))
 	if result.ToolCall != nil {
 		applySwitchModeMetadata(stream, result.ToolCall)
-		if err := service.appendToolResult(stream, result.ToolCallID, toolName, pending.ArgsJSON, result.ToolResultPayload, pending.ReasoningContent, result.ToolCall, pending.ModelCallID); err != nil {
+		if err := service.appendToolResultAtSource(stream, source, result.ToolCallID, toolName, pending.ArgsJSON, result.ToolResultPayload, pending.ReasoningContent, result.ToolCall, pending.ModelCallID); err != nil {
 			return err
 		}
 	} else if strings.TrimSpace(result.ToolResultPayload) != "" {
-		if err := service.appendToolResult(stream, pending.ToolCallID, toolName, pending.ArgsJSON, result.ToolResultPayload, pending.ReasoningContent, nil, pending.ModelCallID); err != nil {
+		if err := service.appendToolResultAtSource(stream, source, pending.ToolCallID, toolName, pending.ArgsJSON, result.ToolResultPayload, pending.ReasoningContent, nil, pending.ModelCallID); err != nil {
 			return err
 		}
 	}
-	if err := service.publishToolCallCompleted(intent.RequestID, result.ToolCallID, pending.ModelCallID, result.ToolCall); err != nil {
+	if err := service.publishToolCallCompletedAtSource(stream, source, result.ToolCallID, pending.ModelCallID, result.ToolCall); err != nil {
 		return err
 	}
-	if err := service.applyApprovedSwitchMode(stream, stream.ConversationID, result.ToolCall); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, pending.ModelCallID); err != nil {
 		return err
 	}
-	if switchToolCall := result.ToolCall.GetSwitchModeToolCall(); switchToolCall != nil && switchToolCall.GetResult().GetSuccess() != nil {
-		targetMode, err := switchModeTarget(switchToolCall.GetArgs())
-		if err != nil {
-			return err
-		}
-		modeEntry, err := newModeMetadataEntry(stream.TurnSeq, intent.RequestID, targetMode, true, ModeSourceSwitchModeTool)
-		if err != nil {
-			return err
-		}
-		if _, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-			modeEntry,
-			newModeChangePromptContextEntry(stream.TurnSeq, intent.RequestID, targetMode),
-		}); err != nil {
-			return err
-		}
-	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, intent.RequestID, pending.ModelCallID); err != nil {
-		return err
-	}
-	if err := service.publishCheckpoint(intent.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
 	if !shouldAutoResumeAfterInteraction(pending) {
 		rememberPendingProviderCompletion(stream, pendingTurnCompletion{
-			ConversationID: stream.ConversationID,
-			RequestID:      stream.RequestID,
-			TurnSeq:        stream.TurnSeq,
+			ConversationID: conversationID,
+			RequestID:      requestID,
+			TurnSeq:        turnSeq,
 			ModelCallID:    pending.ModelCallID,
 			ProviderPass:   pending.ProviderPass,
 			Disposition:    completionDispositionCompleteAfterExternal,
 		})
 	}
-	return service.reconcileStream(stream)
+	return service.reconcileStreamAtSource(stream, source)
 }
 
+// switchModePendingIdentityFrom 提取 pending 的完整身份，用于判断仍是同一 pending。
+func switchModePendingIdentityFrom(pending runtimecore.PendingInteraction) switchModePendingIdentity {
+	return switchModePendingIdentity{
+		InteractionID:            pending.InteractionID,
+		ProviderPass:             pending.ProviderPass,
+		ModelCallID:              pending.ModelCallID,
+		ToolCallID:               pending.ToolCallID,
+		ArgsJSON:                 string(pending.ArgsJSON),
+		InteractionKind:          pending.InteractionKind,
+		ReasoningContent:         pending.ReasoningContent,
+		ReasoningSignature:       pending.ReasoningSignature,
+		ReasoningSignatureSource: pending.ReasoningSignatureSource,
+		OpenedAt:                 pending.OpenedAt,
+	}
+}
+
+func cloneSwitchModeHistoryEntries(entries []HistoryEntry) []HistoryEntry {
+	if entries == nil {
+		return nil
+	}
+	cloned := make([]HistoryEntry, len(entries))
+	for index, entry := range entries {
+		cloned[index] = entry
+		if entry.Payload != nil {
+			cloned[index].Payload = append(json.RawMessage(nil), entry.Payload...)
+		}
+	}
+	return cloned
+}
+
+func cloneSwitchModeToolCall(toolCall *agentv1.ToolCall) *agentv1.ToolCall {
+	if toolCall == nil {
+		return nil
+	}
+	cloned, ok := proto.Clone(toolCall).(*agentv1.ToolCall)
+	if !ok {
+		return nil
+	}
+	return cloned
+}
+
+func clonePendingSwitchModeCommit(commit pendingSwitchModeCommit) pendingSwitchModeCommit {
+	commit.Entries = cloneSwitchModeHistoryEntries(commit.Entries)
+	commit.ToolCall = cloneSwitchModeToolCall(commit.ToolCall)
+	return commit
+}
+
+// switchModeCommitBaseKey 按设计约定计算稳定基础键：
+// "switch-mode:" + SHA-256(JSON 数组 [conversationID, requestID, turnSeq, interactionID, toolCallID, modelCallID])。
+func switchModeCommitBaseKey(conversationID string, requestID string, turnSeq int64, interactionID string, toolCallID string, modelCallID string) string {
+	payload, _ := json.Marshal([]any{conversationID, requestID, turnSeq, interactionID, toolCallID, modelCallID})
+	sum := sha256.Sum256(payload)
+	return "switch-mode:" + hex.EncodeToString(sum[:])
+}
+
+// parseSwitchModeInteractionResponse 严格校验 SwitchMode 响应结构；无效结构不修改任何状态。
+func parseSwitchModeInteractionResponse(response *agentv1.InteractionResponse) (approved bool, err error) {
+	if response == nil {
+		return false, fmt.Errorf("interaction response is required")
+	}
+	switchResponse := response.GetSwitchModeRequestResponse()
+	if switchResponse == nil {
+		return false, fmt.Errorf("invalid switch mode response: switch mode payload is required")
+	}
+	switch item := switchResponse.GetResult().(type) {
+	case *agentv1.SwitchModeRequestResponse_Approved_:
+		if item == nil || item.Approved == nil {
+			return false, fmt.Errorf("invalid switch mode response: approved payload is required")
+		}
+		return true, nil
+	case *agentv1.SwitchModeRequestResponse_Rejected_:
+		if item == nil || item.Rejected == nil {
+			return false, fmt.Errorf("invalid switch mode response: rejected payload is required")
+		}
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid switch mode response: approved or rejected is required")
+	}
+}
+
+// prepareSwitchModeCommit 在 stream.mu 内复核来源与同一 pending，读取或固定整批提交内容。
+// 返回错误时不修改内存或磁盘状态；冲突重传不会覆盖已固定的 prepared batch。
+func (service *Service) prepareSwitchModeCommit(stream *ActiveStream, source streamSource, pending runtimecore.PendingInteraction, approved bool, targetMode agentv1.AgentMode, targetAlias string, resultText string, resultToolCall *agentv1.ToolCall) (pendingSwitchModeCommit, error) {
+	if stream == nil || !source.bound {
+		return pendingSwitchModeCommit{}, errStreamSourceSuperseded
+	}
+	identity := switchModePendingIdentityFrom(pending)
+	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return pendingSwitchModeCommit{}, errStreamSourceSuperseded
+	}
+	current, ok := stream.PendingInteractions[pending.InteractionID]
+	if !ok || !pendingInteractionIsCurrentLocked(stream, pending.InteractionID) || switchModePendingIdentityFrom(current) != identity {
+		stream.mu.Unlock()
+		return pendingSwitchModeCommit{}, fmt.Errorf("pending interaction not found")
+	}
+	requestID := stream.RequestID
+	conversationID := stream.ConversationID
+	turnSeq := stream.TurnSeq
+	originalMode := stream.Mode
+	if normalized, err := validateSupportedActiveMode(originalMode); err == nil {
+		originalMode = normalized
+	}
+	if existing, ok := stream.PendingSwitchModeCommits[pending.InteractionID]; ok {
+		if existing.Generation != stream.Generation ||
+			existing.ConversationID != conversationID ||
+			existing.RequestID != requestID ||
+			existing.TurnSeq != turnSeq ||
+			existing.Identity != identity ||
+			existing.Approved != approved ||
+			existing.TargetMode != targetMode ||
+			existing.ResultText != resultText {
+			stream.mu.Unlock()
+			return pendingSwitchModeCommit{}, fmt.Errorf("switch mode response conflict: retransmitted response differs from prepared commit")
+		}
+		prepared := clonePendingSwitchModeCommit(existing)
+		stream.mu.Unlock()
+		return prepared, nil
+	}
+	baseKey := switchModeCommitBaseKey(conversationID, requestID, turnSeq, pending.InteractionID, pending.ToolCallID, pending.ModelCallID)
+	toolCall := cloneSwitchModeToolCall(resultToolCall)
+	if toolCall == nil {
+		stream.mu.Unlock()
+		return pendingSwitchModeCommit{}, fmt.Errorf("switch mode response tool call is missing")
+	}
+	applySwitchModeMetadataFromMode(toolCall, originalMode)
+	entries, err := buildToolResultHistoryEntries(turnSeq, requestID, pending.ToolCallID, deriveToolNameFromPendingInteraction(current), current.ArgsJSON, resultText, current.ReasoningContent, toolCall, pending.ModelCallID, "", "")
+	if err != nil {
+		stream.mu.Unlock()
+		return pendingSwitchModeCommit{}, err
+	}
+	for index := range entries {
+		switch index {
+		case 0:
+			entries[index].IdempotencyKey = baseKey + ":result"
+		case 1:
+			entries[index].IdempotencyKey = baseKey + ":evidence"
+		default:
+			entries[index].IdempotencyKey = fmt.Sprintf("%s:evidence:%d", baseKey, index)
+		}
+	}
+	if approved {
+		modeEntry, err := newModeMetadataEntry(turnSeq, requestID, targetMode, true, ModeSourceSwitchModeTool)
+		if err != nil {
+			stream.mu.Unlock()
+			return pendingSwitchModeCommit{}, err
+		}
+		modeEntry.IdempotencyKey = baseKey + ":mode"
+		promptEntry := newModeChangePromptContextEntry(turnSeq, requestID, targetMode)
+		promptEntry.IdempotencyKey = baseKey + ":prompt"
+		entries = append(entries, modeEntry, promptEntry)
+	}
+	prepared := pendingSwitchModeCommit{
+		Generation:     stream.Generation,
+		ConversationID: conversationID,
+		RequestID:      requestID,
+		TurnSeq:        turnSeq,
+		Approved:       approved,
+		TargetMode:     targetMode,
+		TargetAlias:    targetAlias,
+		OriginalMode:   originalMode,
+		ResultText:     resultText,
+		ToolCallID:     pending.ToolCallID,
+		ModelCallID:    pending.ModelCallID,
+		Identity:       identity,
+		Entries:        cloneSwitchModeHistoryEntries(entries),
+		ToolCall:       cloneSwitchModeToolCall(toolCall),
+	}
+	if stream.PendingSwitchModeCommits == nil {
+		stream.PendingSwitchModeCommits = make(map[string]pendingSwitchModeCommit)
+	}
+	stream.PendingSwitchModeCommits[pending.InteractionID] = clonePendingSwitchModeCommit(prepared)
+	stream.mu.Unlock()
+	return clonePendingSwitchModeCommit(prepared), nil
+}
+
+// handleSwitchModeInteractionResult 是 SwitchMode 成功/拒绝响应的专用提交分支：
+// 验证响应 → 固定 prepared batch → 单次提交（onCommit 才更新内存 Mode 并移除 pending）→ 解锁后一次完成发布。
+func (service *Service) handleSwitchModeInteractionResult(intent InboundIntent, stream *ActiveStream, source streamSource, pending runtimecore.PendingInteraction) error {
+	approved, err := parseSwitchModeInteractionResponse(intent.InteractionResponse)
+	if err != nil {
+		return err
+	}
+	var args agentv1.SwitchModeArgs
+	if err := json.Unmarshal(pending.ArgsJSON, &args); err != nil {
+		return fmt.Errorf("decode switch mode args failed: %w", err)
+	}
+	targetMode, err := switchModeTarget(&args)
+	if err != nil {
+		return err
+	}
+	targetAlias, err := modeAlias(targetMode)
+	if err != nil {
+		return err
+	}
+	result, err := service.interactionBridge.ApplyInteractionResponse(intent.InteractionResponse, pending)
+	if err != nil {
+		return err
+	}
+	if result.ToolCall == nil {
+		return fmt.Errorf("switch mode response tool call is missing")
+	}
+	resultText := strings.TrimSpace(result.ToolResultPayload)
+	prepared, err := service.prepareSwitchModeCommit(stream, source, pending, approved, targetMode, targetAlias, resultText, result.ToolCall)
+	if err != nil {
+		return err
+	}
+	interactionID := pending.InteractionID
+	entries := cloneSwitchModeHistoryEntries(prepared.Entries)
+	var update func(*ConversationFile) error
+	if prepared.Approved {
+		targetAliasValue := prepared.TargetAlias
+		update = func(item *ConversationFile) error {
+			if item != nil {
+				item.Mode = targetAliasValue
+			}
+			return nil
+		}
+	}
+	onCommit := func() {
+		if prepared.Approved {
+			stream.Mode = prepared.TargetMode
+		}
+		removePendingInteractionLocked(stream, interactionID)
+		delete(stream.PendingSwitchModeCommits, interactionID)
+		stream.UpdatedAt = time.Now().UTC()
+		rebuildStreamExecutionEvidenceLocked(stream)
+	}
+	precondition := func() (bool, error) {
+		if stream.Detached || sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			return false, nil
+		}
+		current, ok := stream.PendingInteractions[interactionID]
+		if !ok || !pendingInteractionIsCurrentLocked(stream, interactionID) {
+			return false, nil
+		}
+		if switchModePendingIdentityFrom(current) != prepared.Identity {
+			return false, nil
+		}
+		stored, ok := stream.PendingSwitchModeCommits[interactionID]
+		if !ok {
+			return false, nil
+		}
+		if stored.Generation != prepared.Generation ||
+			stored.ConversationID != prepared.ConversationID ||
+			stored.RequestID != prepared.RequestID ||
+			stored.TurnSeq != prepared.TurnSeq ||
+			stored.Approved != prepared.Approved ||
+			stored.TargetMode != prepared.TargetMode ||
+			stored.ResultText != prepared.ResultText ||
+			stored.Identity != prepared.Identity {
+			return false, nil
+		}
+		if stream.ConversationID != prepared.ConversationID || stream.RequestID != prepared.RequestID || stream.TurnSeq != prepared.TurnSeq {
+			return false, nil
+		}
+		return true, nil
+	}
+	_, applied, err := service.commitConversationEntries(stream, prepared.ConversationID, entries, prepared.Generation, true, update, onCommit, precondition)
+	if err != nil {
+		return err
+	}
+	if !applied {
+		return errStreamSourceSuperseded
+	}
+	if err := service.publishToolCallCompletedAtSource(stream, source, prepared.ToolCallID, prepared.ModelCallID, cloneSwitchModeToolCall(prepared.ToolCall)); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
+		return service.failSwitchModeCommitAfterFailure(stream, source, prepared, err)
+	}
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, prepared.RequestID, prepared.ModelCallID); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
+		return service.failSwitchModeCommitAfterFailure(stream, source, prepared, err)
+	}
+	if err := service.publishCheckpointAtSource(stream, source, prepared.ConversationID); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
+		return service.failSwitchModeCommitAfterFailure(stream, source, prepared, err)
+	}
+	if !shouldAutoResumeAfterInteraction(pending) {
+		if err := failIfSourceSuperseded(stream, source); err != nil {
+			return err
+		}
+		rememberPendingProviderCompletion(stream, pendingTurnCompletion{
+			ConversationID: prepared.ConversationID,
+			RequestID:      prepared.RequestID,
+			TurnSeq:        prepared.TurnSeq,
+			ModelCallID:    prepared.ModelCallID,
+			ProviderPass:   pending.ProviderPass,
+			Disposition:    completionDispositionCompleteAfterExternal,
+		})
+	}
+	if err := service.reconcileStreamAtSource(stream, source); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
+		return service.failSwitchModeCommitAfterFailure(stream, source, prepared, err)
+	}
+	return nil
+}
+
+// failSwitchModeCommitAfterFailure 处理提交成功后的非 superseded 下游错误：
+// 不回滚已提交 Mode/结果，按原 source 转入唯一失败终态；收口自身失败且非 superseded 时
+// 以 broker.failAtSource 直接终止同来源作兜底，并返回原始错误。
+func (service *Service) failSwitchModeCommitAfterFailure(stream *ActiveStream, source streamSource, prepared pendingSwitchModeCommit, cause error) error {
+	if cause == nil || errors.Is(cause, errStreamSourceSuperseded) {
+		return cause
+	}
+	if failureErr := service.failStreamIfNonTerminalAtSource(stream, source, "unknown", cause); failureErr != nil && !errors.Is(failureErr, errStreamSourceSuperseded) {
+		if service.broker != nil {
+			_ = service.broker.failAtSource(stream, source, StreamEvent{
+				End:                  true,
+				TerminalErrorCode:    "unknown",
+				TerminalErrorMessage: strings.TrimSpace(cause.Error()),
+				TerminalModelCallID:  prepared.ModelCallID,
+				TerminalRequestID:    prepared.RequestID,
+			})
+		}
+	}
+	return cause
+}
+
+// applyApprovedSwitchMode 保留给旧测试的兼容包装器。
 func (service *Service) applyApprovedSwitchMode(stream *ActiveStream, conversationID string, toolCall *agentv1.ToolCall) error {
+	return service.applyApprovedSwitchModeAtSource(stream, handlerSourceForStream(stream), conversationID, toolCall)
+}
+
+func (service *Service) applyApprovedSwitchModeAtSource(stream *ActiveStream, source streamSource, conversationID string, toolCall *agentv1.ToolCall) error {
 	switchToolCall := toolCall.GetSwitchModeToolCall()
 	if switchToolCall == nil || switchToolCall.GetResult().GetSuccess() == nil {
 		return nil
@@ -138,11 +499,18 @@ func (service *Service) applyApprovedSwitchMode(stream *ActiveStream, conversati
 	if err != nil {
 		return err
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	stream.Mode = targetMode
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
-	_, err = service.updateConversationMetaAndCheckpoint(stream, conversationID, func(item *ConversationFile) error {
+	_, err = service.updateConversationMetaAndCheckpointAtSource(stream, source, conversationID, func(item *ConversationFile) error {
 		if item == nil {
 			return nil
 		}
@@ -153,6 +521,10 @@ func (service *Service) applyApprovedSwitchMode(stream *ActiveStream, conversati
 }
 
 func applySwitchModeMetadata(stream *ActiveStream, toolCall *agentv1.ToolCall) {
+	applySwitchModeMetadataFromMode(toolCall, currentStreamMode(stream))
+}
+
+func applySwitchModeMetadataFromMode(toolCall *agentv1.ToolCall, fromMode agentv1.AgentMode) {
 	switchToolCall := toolCall.GetSwitchModeToolCall()
 	if switchToolCall == nil {
 		return
@@ -161,7 +533,7 @@ func applySwitchModeMetadata(stream *ActiveStream, toolCall *agentv1.ToolCall) {
 	if success == nil {
 		return
 	}
-	if fromAlias, err := modeAlias(currentStreamMode(stream)); err == nil {
+	if fromAlias, err := modeAlias(fromMode); err == nil {
 		success.FromModeId = fromAlias
 	}
 }
@@ -173,14 +545,27 @@ func switchModeTarget(args *agentv1.SwitchModeArgs) (agentv1.AgentMode, error) {
 	return parseTargetModeID(args.GetTargetModeId())
 }
 
-func markInteractionCompleted(stream *ActiveStream, pending runtimecore.PendingInteraction) {
+// markInteractionCompleted 保留给旧测试的兼容包装器。
+func markInteractionCompleted(stream *ActiveStream, pending runtimecore.PendingInteraction) bool {
+	return markInteractionCompletedAtSource(stream, handlerSourceForStream(stream), pending)
+}
+
+// markInteractionCompletedAtSource 移除已完成的待处理交互；返回 false 表示命令来源已被换代取代，未做任何改动。
+func markInteractionCompletedAtSource(stream *ActiveStream, source streamSource, pending runtimecore.PendingInteraction) bool {
 	if stream == nil {
-		return
+		return true
+	}
+	if !source.bound {
+		return false
 	}
 	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return false
+	}
 	removePendingInteractionLocked(stream, pending.InteractionID)
 	stream.UpdatedAt = time.Now().UTC()
-	stream.mu.Unlock()
+	return true
 }
 
 func deriveToolNameFromPendingInteraction(pending runtimecore.PendingInteraction) string {
@@ -234,44 +619,62 @@ func isImmediateNativeTool(name string) bool {
 	}
 }
 
+// handleImmediateNativeToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleImmediateNativeToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleImmediateNativeToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleImmediateNativeToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	switch strings.TrimSpace(invocation.ToolName) {
 	case "GenerateImage":
-		return service.handleGenerateImageToolInvocation(stream, invocation)
+		return service.handleGenerateImageToolInvocationAtSource(stream, source, invocation)
 	case "AwaitShell":
-		return service.handleAwaitShellToolInvocation(stream, invocation)
+		return service.handleAwaitShellToolInvocationAtSource(stream, source, invocation)
 	default:
 		return fmt.Errorf("unsupported immediate native tool: %s", invocation.ToolName)
 	}
 }
 
+// handleGenerateImageToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleGenerateImageToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleGenerateImageToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleGenerateImageToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	carrier, decodeErr := decodeGenerateImageToolCarrier(invocation.ArgsJSON)
 	args := buildGenerateImageArgsFromCarrier(carrier)
 	sanitizedInvocation := invocation
 	sanitizedInvocation.ArgsJSON = encodeGenerateImageArgsForHistory(args)
 	if decodeErr != nil {
 		result, payload := buildGenerateImageErrorResult(decodeErr.Error())
-		return service.completeImmediateToolResult(stream, sanitizedInvocation, payload, buildGenerateImageToolCall(args, result))
+		return service.completeImmediateToolResultAtSource(stream, source, sanitizedInvocation, payload, buildGenerateImageToolCall(args, result))
 	}
 	imageData, err := normalizeGenerateImageBase64(carrier.ImageData)
 	if err != nil {
 		result, payload := buildGenerateImageErrorResult(err.Error())
-		return service.completeImmediateToolResult(stream, sanitizedInvocation, payload, buildGenerateImageToolCall(args, result))
+		return service.completeImmediateToolResultAtSource(stream, source, sanitizedInvocation, payload, buildGenerateImageToolCall(args, result))
 	}
 	result, payload := buildGenerateImageSuccessResult(args.GetFilePath(), imageData)
-	if err := service.completeImmediateToolResult(stream, sanitizedInvocation, payload, buildGenerateImageToolCall(args, result)); err != nil {
+	if err := service.completeImmediateToolResultAtSource(stream, source, sanitizedInvocation, payload, buildGenerateImageToolCall(args, result)); err != nil {
 		return err
 	}
-	markProviderTerminalToolInvocation(stream)
+	markProviderTerminalToolInvocationAtSource(stream, source)
 	return nil
 }
 
 func markProviderTerminalToolInvocation(stream *ActiveStream) {
-	if stream == nil {
+	markProviderTerminalToolInvocationAtSource(stream, handlerSourceForStream(stream))
+}
+
+func markProviderTerminalToolInvocationAtSource(stream *ActiveStream, source streamSource) {
+	if stream == nil || !source.bound {
 		return
 	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return
+	}
 	stream.ProviderTerminalToolInvocation = true
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
@@ -403,19 +806,29 @@ func isLocalStateTool(name string) bool {
 	}
 }
 
+// handleLocalStateToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleLocalStateToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleLocalStateToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleLocalStateToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	switch strings.TrimSpace(invocation.ToolName) {
 	case "TodoWrite":
-		return service.handleTodoWriteToolInvocation(stream, invocation)
+		return service.handleTodoWriteToolInvocationAtSource(stream, source, invocation)
 	default:
 		return fmt.Errorf("unsupported local state tool: %s", invocation.ToolName)
 	}
 }
 
+// handleTodoWriteToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleTodoWriteToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleTodoWriteToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleTodoWriteToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	decodedArgs, err := decodeUpdateTodosArgsJSONWithPresence(invocation.ArgsJSON)
 	if err != nil {
-		return service.completeImmediateToolResult(stream, invocation, summarizeUpdateTodosResult(&agentv1.UpdateTodosResult{
+		return service.completeImmediateToolResultAtSource(stream, source, invocation, summarizeUpdateTodosResult(&agentv1.UpdateTodosResult{
 			Result: &agentv1.UpdateTodosResult_Error{
 				Error: &agentv1.UpdateTodosError{Error: err.Error()},
 			},
@@ -445,12 +858,12 @@ func (service *Service) handleTodoWriteToolInvocation(stream *ActiveStream, invo
 	}
 	if err != nil {
 		result := buildUpdateTodosErrorResult(args, err.Error())
-		return service.completeImmediateToolResult(stream, invocation, summarizeUpdateTodosResult(result), buildUpdateTodosToolCall(args, result))
+		return service.completeImmediateToolResultAtSource(stream, source, invocation, summarizeUpdateTodosResult(result), buildUpdateTodosToolCall(args, result))
 	}
 	if !applyMerge {
 		if missingIDs := missingActiveTodoReplacementIDs(structuredState.Todos, nextTodos); len(missingIDs) > 0 {
 			result := buildUpdateTodosErrorResult(args, unsafeTodoReplaceError(missingIDs))
-			return service.completeImmediateToolResult(stream, invocation, summarizeUpdateTodosResult(result), buildUpdateTodosToolCall(args, result))
+			return service.completeImmediateToolResultAtSource(stream, source, invocation, summarizeUpdateTodosResult(result), buildUpdateTodosToolCall(args, result))
 		}
 	}
 	result := &agentv1.UpdateTodosResult{
@@ -462,7 +875,7 @@ func (service *Service) handleTodoWriteToolInvocation(stream *ActiveStream, invo
 			},
 		},
 	}
-	return service.completeImmediateToolResult(stream, invocation, summarizeUpdateTodosResult(result), buildUpdateTodosToolCall(args, result))
+	return service.completeImmediateToolResultAtSource(stream, source, invocation, summarizeUpdateTodosResult(result), buildUpdateTodosToolCall(args, result))
 }
 
 func shouldMergeTodoUpdate(args *agentv1.UpdateTodosArgs, mergeSet bool, existing []*agentv1.TodoItem) bool {
@@ -486,10 +899,15 @@ func shouldMergeTodoUpdate(args *agentv1.UpdateTodosArgs, mergeSet bool, existin
 	return false
 }
 
+// handleReadTodosToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleReadTodosToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleReadTodosToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleReadTodosToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	args, err := decodeReadTodosArgsJSON(invocation.ArgsJSON)
 	if err != nil {
-		return service.completeImmediateToolResult(stream, invocation, summarizeReadTodosResult(&agentv1.ReadTodosResult{
+		return service.completeImmediateToolResultAtSource(stream, source, invocation, summarizeReadTodosResult(&agentv1.ReadTodosResult{
 			Result: &agentv1.ReadTodosResult_Error{
 				Error: &agentv1.ReadTodosError{Error: err.Error()},
 			},
@@ -516,21 +934,30 @@ func (service *Service) handleReadTodosToolInvocation(stream *ActiveStream, invo
 			},
 		},
 	}
-	return service.completeImmediateToolResult(stream, invocation, summarizeReadTodosResult(result), buildReadTodosToolCall(args, result))
+	return service.completeImmediateToolResultAtSource(stream, source, invocation, summarizeReadTodosResult(result), buildReadTodosToolCall(args, result))
 }
 
+// completeImmediateToolResult 保留给旧测试的兼容包装器。
 func (service *Service) completeImmediateToolResult(stream *ActiveStream, invocation runtimecore.ToolInvocation, resultText string, toolCall *agentv1.ToolCall) error {
-	if err := service.appendToolResult(stream, invocation.CallID, strings.TrimSpace(invocation.ToolName), invocation.ArgsJSON, resultText, invocation.ReasoningContent, toolCall, invocation.ModelCallID); err != nil {
+	return service.completeImmediateToolResultAtSource(stream, handlerSourceForStream(stream), invocation, resultText, toolCall)
+}
+
+func (service *Service) completeImmediateToolResultAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation, resultText string, toolCall *agentv1.ToolCall) error {
+	requestID, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
+	if err := service.appendToolResultAtSource(stream, source, invocation.CallID, strings.TrimSpace(invocation.ToolName), invocation.ArgsJSON, resultText, invocation.ReasoningContent, toolCall, invocation.ModelCallID); err != nil {
 		return err
 	}
-	if err := service.publishToolCallCompleted(stream.RequestID, invocation.CallID, invocation.ModelCallID, toolCall); err != nil {
+	if err := service.publishToolCallCompletedAtSource(stream, source, invocation.CallID, invocation.ModelCallID, toolCall); err != nil {
 		return err
 	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, invocation.ModelCallID); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, invocation.ModelCallID); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.reconcileStream(stream)
+	return service.reconcileStreamAtSource(stream, source)
 }

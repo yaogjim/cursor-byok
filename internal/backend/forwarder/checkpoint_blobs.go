@@ -84,11 +84,42 @@ func mergeCheckpointTerminalAction(existing checkpointTerminalAction, incoming c
 	return merged
 }
 
+// queueCheckpointProjection 保留给直接调用 handler 的旧测试的兼容包装器。
 func (service *Service) queueCheckpointProjection(stream *ActiveStream, projection *CheckpointProjection, completion *pendingTurnCompletion) error {
 	return service.queueCheckpointProjectionWithTerminal(stream, projection, successfulCheckpointTerminalAction(completion))
 }
 
+// queueCheckpointProjectionWithTerminal 保留给直接调用 handler 的旧测试的兼容包装器。
 func (service *Service) queueCheckpointProjectionWithTerminal(stream *ActiveStream, projection *CheckpointProjection, terminal checkpointTerminalAction) error {
+	source := handlerSourceForStream(stream)
+	if !source.bound && stream != nil && stream.Detached {
+		// 旧测试用“完成并 RemoveIfIdle 后发布”模拟发布目标缺失。D-01 下退役对象统一由
+		// 来源判定拒绝且不得再写 checkpoint/终态；这里仅保留旧兼容路径的可观察降级结果，
+		// 不发布到任何替换对象、不写历史或终态。
+		if service == nil || projection == nil || projection.State == nil {
+			return nil
+		}
+		publishErr := fmt.Errorf("request is not active: %s", strings.TrimSpace(stream.RequestID))
+		stream.mu.Lock()
+		stream.PendingCheckpoint = nil
+		stream.PendingCheckpointBlobWrites = make(map[uint32]string)
+		stream.UpdatedAt = time.Now().UTC()
+		stream.mu.Unlock()
+		cause := fmt.Errorf("publish checkpoint blob: %w", publishErr)
+		service.recordCheckpointSkip(stream, "checkpoint_blob_sync_skipped", "blob_sync", cause, 0)
+		return cause
+	}
+	return service.queueCheckpointProjectionWithTerminalAtSource(stream, source, projection, terminal)
+}
+
+// queueCheckpointProjectionWithTerminalAtSource 按 expected 对象与固定来源登记 checkpoint 投影并派发 Blob 写入。
+func (service *Service) queueCheckpointProjectionWithTerminalAtSource(stream *ActiveStream, source streamSource, projection *CheckpointProjection, terminal checkpointTerminalAction) error {
+	if !source.bound {
+		if stream != nil {
+			return errStreamSourceSuperseded
+		}
+		return nil
+	}
 	if service == nil || stream == nil || projection == nil || projection.State == nil {
 		return nil
 	}
@@ -98,6 +129,11 @@ func (service *Service) queueCheckpointProjectionWithTerminal(stream *ActiveStre
 	}
 
 	stream.mu.Lock()
+	if !source.bound || sourceRejectsLocked(stream, source) {
+		// 旧来源不得把检查点或终态动作登记到新一代。
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	if stream.PendingCheckpointBlobWrites == nil {
 		stream.PendingCheckpointBlobWrites = make(map[uint32]string)
 	}
@@ -152,16 +188,19 @@ func (service *Service) queueCheckpointProjectionWithTerminal(stream *ActiveStre
 		if err := service.persistCheckpointBlobLocally(write.blob); err != nil {
 			service.recordCheckpointBlobPersistFailure(stream, err)
 		}
-		if err := service.broker.Publish(stream.RequestID, StreamEvent{
+		if err := service.broker.publishAtSource(stream, source, StreamEvent{
 			Message: buildSetCheckpointBlobMessage(write.requestID, write.blob),
 		}); err != nil {
+			if errors.Is(err, errStreamSourceSuperseded) {
+				return err
+			}
 			service.recordCheckpointBlobDelivery(stream, write.requestID, pendingCount, "publish_failed")
-			return service.finishAfterCheckpointSyncFailure(stream, fmt.Errorf("publish checkpoint blob: %w", err))
+			return service.finishAfterCheckpointSyncFailureAtSource(stream, source, fmt.Errorf("publish checkpoint blob: %w", err))
 		}
 		service.recordCheckpointBlobDelivery(stream, write.requestID, pendingCount, "sent")
 	}
 	if service.checkpointProjectionReady(stream) {
-		return service.publishReadyCheckpoint(stream)
+		return service.publishReadyCheckpointAtSource(stream, source)
 	}
 	// Checkpoints reference these Blob IDs, so the client must confirm every
 	// required Blob before the checkpoint becomes visible.
@@ -210,12 +249,26 @@ func (service *Service) checkpointProjectionReady(stream *ActiveStream) bool {
 	return true
 }
 
+// handleCheckpointBlobResult 保留给旧测试的兼容包装器。
 func (service *Service) handleCheckpointBlobResult(stream *ActiveStream, message *agentv1.KvClientMessage) error {
+	source := handlerSourceForStream(stream)
+	if stream != nil && !source.bound {
+		// 退役对象上迟到的 ACK 视为未匹配事件静默忽略：不写入任何状态，也不错误返回失败。
+		return nil
+	}
+	return service.handleCheckpointBlobResultAtSource(stream, source, message)
+}
+
+func (service *Service) handleCheckpointBlobResultAtSource(stream *ActiveStream, source streamSource, message *agentv1.KvClientMessage) error {
 	if service == nil || stream == nil || message == nil || message.GetSetBlobResult() == nil {
 		return nil
 	}
 	blobErr := message.GetSetBlobResult().GetError()
 	stream.mu.Lock()
+	if !source.bound || sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	key, ok := stream.PendingCheckpointBlobWrites[message.GetId()]
 	if ok {
 		delete(stream.PendingCheckpointBlobWrites, message.GetId())
@@ -244,19 +297,28 @@ func (service *Service) handleCheckpointBlobResult(stream *ActiveStream, message
 	if blobErr != nil && required {
 		// This cause reaches both application logs and structured diagnostics.
 		// Keep the rejection category, never the blob key or client-provided text.
-		return service.finishAfterCheckpointSyncFailure(stream, errors.New("client rejected checkpoint blob"))
+		return service.finishAfterCheckpointSyncFailureAtSource(stream, source, errors.New("client rejected checkpoint blob"))
 	}
 	if service.checkpointProjectionReady(stream) {
-		return service.publishReadyCheckpoint(stream)
+		return service.publishReadyCheckpointAtSource(stream, source)
 	}
 	return nil
 }
 
+// publishReadyCheckpoint 保留给旧测试的兼容包装器。
 func (service *Service) publishReadyCheckpoint(stream *ActiveStream) error {
+	return service.publishReadyCheckpointAtSource(stream, handlerSourceForStream(stream))
+}
+
+func (service *Service) publishReadyCheckpointAtSource(stream *ActiveStream, source streamSource) error {
 	if service == nil || stream == nil {
 		return nil
 	}
 	stream.mu.Lock()
+	if !source.bound || sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	pending := stream.PendingCheckpoint
 	if pending == nil {
 		stream.mu.Unlock()
@@ -271,19 +333,23 @@ func (service *Service) publishReadyCheckpoint(stream *ActiveStream) error {
 	stream.PendingCheckpoint = nil
 	state := pending.State
 	terminal := pending.Terminal
+	requestID := stream.RequestID
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 	clearStreamTimer(stream, providerTimerKey(streamTimerCheckpointBlobs, ""))
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{Message: buildCheckpointMessage(state)}); err != nil {
+	if err := service.broker.publishAtSource(stream, source, StreamEvent{Message: buildCheckpointMessage(state)}); err != nil {
+		if errors.Is(err, errStreamSourceSuperseded) {
+			return err
+		}
 		if terminal.Kind != checkpointTerminalActionNone {
-			log.Printf("forwarder checkpoint publish skipped before terminal request_id=%s err=%v", stream.RequestID, err)
+			log.Printf("forwarder checkpoint publish skipped before terminal request_id=%s err=%v", requestID, err)
 			service.recordCheckpointSkip(stream, "checkpoint_publish_skipped", "publish_before_terminal", err, 0)
-			return service.finishCheckpointTerminalAction(stream, terminal)
+			return service.finishCheckpointTerminalActionAtSource(stream, source, terminal)
 		}
 		return err
 	}
 	service.acknowledgeSubagentRunsAfterCheckpoint(terminal.AcknowledgeSubagentRunIDs)
-	return service.finishCheckpointTerminalAction(stream, terminal)
+	return service.finishCheckpointTerminalActionAtSource(stream, source, terminal)
 }
 
 func (service *Service) acknowledgeSubagentRunsAfterCheckpoint(runIDs []string) {
@@ -301,48 +367,72 @@ func (service *Service) acknowledgeSubagentRunsAfterCheckpoint(runIDs []string) 
 	}
 }
 
+// handleCheckpointBlobTimeout 保留给旧测试的兼容包装器。
 func (service *Service) handleCheckpointBlobTimeout(stream *ActiveStream) error {
+	return service.handleCheckpointBlobTimeoutAtSource(stream, handlerSourceForStream(stream))
+}
+
+func (service *Service) handleCheckpointBlobTimeoutAtSource(stream *ActiveStream, source streamSource) error {
 	if stream == nil {
 		return nil
 	}
 	stream.mu.Lock()
+	if !source.bound || sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	pendingCount := len(stream.PendingCheckpointBlobWrites)
 	stream.mu.Unlock()
 	service.recordCheckpointBlobEvent(stream, "checkpoint_blob_timeout", "error", "timeout", "timeout", map[string]any{
 		"blob_count":         pendingCount,
 		"missing_blob_count": pendingCount,
 	})
-	return service.finishAfterCheckpointSyncFailure(stream, fmt.Errorf("%d checkpoint blob writes timed out", pendingCount))
+	return service.finishAfterCheckpointSyncFailureAtSource(stream, source, fmt.Errorf("%d checkpoint blob writes timed out", pendingCount))
 }
 
+// finishAfterCheckpointSyncFailure 保留给旧测试的兼容包装器。
 func (service *Service) finishAfterCheckpointSyncFailure(stream *ActiveStream, cause error) error {
+	return service.finishAfterCheckpointSyncFailureAtSource(stream, handlerSourceForStream(stream), cause)
+}
+
+func (service *Service) finishAfterCheckpointSyncFailureAtSource(stream *ActiveStream, source streamSource, cause error) error {
 	if stream == nil {
 		return nil
 	}
 	stream.mu.Lock()
+	if !source.bound || sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	pending := stream.PendingCheckpoint
 	missingKeyCount := checkpointMissingBlobKeyCount(stream.PendingCheckpointBlobWrites)
 	stream.PendingCheckpoint = nil
 	stream.PendingCheckpointBlobWrites = make(map[uint32]string)
+	requestID, conversationID := stream.RequestID, stream.ConversationID
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 	clearStreamTimer(stream, providerTimerKey(streamTimerCheckpointBlobs, ""))
 	if cause != nil {
-		log.Printf("forwarder checkpoint blob sync skipped request_id=%s conversation_id=%s err=%v", stream.RequestID, stream.ConversationID, cause)
+		log.Printf("forwarder checkpoint blob sync skipped request_id=%s conversation_id=%s err=%v", requestID, conversationID, cause)
 		service.recordCheckpointSkip(stream, "checkpoint_blob_sync_skipped", "blob_sync", cause, missingKeyCount)
 	}
 	if pending != nil {
-		return service.finishCheckpointTerminalAction(stream, pending.Terminal)
+		return service.finishCheckpointTerminalActionAtSource(stream, source, pending.Terminal)
 	}
 	return nil
 }
 
+// finishCheckpointTerminalAction 保留给旧测试的兼容包装器。
 func (service *Service) finishCheckpointTerminalAction(stream *ActiveStream, terminal checkpointTerminalAction) error {
+	return service.finishCheckpointTerminalActionAtSource(stream, handlerSourceForStream(stream), terminal)
+}
+
+func (service *Service) finishCheckpointTerminalActionAtSource(stream *ActiveStream, source streamSource, terminal checkpointTerminalAction) error {
 	switch terminal.Kind {
 	case checkpointTerminalActionComplete:
-		return service.finishSuccessfulTurnAfterCheckpoint(stream, terminal.Completion)
+		return service.finishSuccessfulTurnAfterCheckpointAtSource(stream, source, terminal.Completion)
 	case checkpointTerminalActionFail:
-		return service.finishFailedTurnAfterCheckpoint(stream, terminal)
+		return service.finishFailedTurnAfterCheckpointAtSource(stream, source, terminal)
 	default:
 		return nil
 	}
@@ -359,7 +449,7 @@ func (service *Service) discardPendingCheckpointAtGeneration(stream *ActiveStrea
 		return false
 	}
 	stream.mu.Lock()
-	if bound && stream.Generation != generation {
+	if generationRejectsLocked(stream, generation, bound) {
 		stream.mu.Unlock()
 		return false
 	}
@@ -383,7 +473,7 @@ func (service *Service) discardPendingCheckpointAtGeneration(stream *ActiveStrea
 		if strings.Contains(strings.ToLower(reason), "cancel") {
 			result = "canceled"
 		}
-		service.recordCheckpointBlobEvent(stream, "checkpoint_blob_canceled", "canceled", "cancel", result, map[string]any{
+		service.recordCheckpointBlobEventFor(requestID, conversationID, "checkpoint_blob_canceled", "canceled", "cancel", result, map[string]any{
 			"blob_count":         pendingCount,
 			"missing_blob_count": pendingCount,
 		})
@@ -417,6 +507,16 @@ func (service *Service) recordCheckpointBlobEvent(stream *ActiveStream, eventNam
 	if service == nil || stream == nil {
 		return
 	}
+	requestID, conversationID, _, _ := streamIdentitySnapshot(stream)
+	service.recordCheckpointBlobEventFor(requestID, conversationID, eventName, status, phase, result, fields)
+}
+
+// recordCheckpointBlobEventFor 使用调用方已在流锁内取得的标识记录事件；
+// 取消等锁外路径不得再无锁读取 stream.RequestID/ConversationID（同 request_id 换轮会并发改写）。
+func (service *Service) recordCheckpointBlobEventFor(requestID string, conversationID string, eventName string, status string, phase string, result string, fields map[string]any) {
+	if service == nil {
+		return
+	}
 	payload := map[string]any{
 		"phase":             strings.TrimSpace(phase),
 		"checkpoint_result": strings.TrimSpace(result),
@@ -427,7 +527,7 @@ func (service *Service) recordCheckpointBlobEvent(stream *ActiveStream, eventNam
 	for key, value := range fields {
 		payload[key] = value
 	}
-	service.debug.LogRuntime(context.Background(), stream.RequestID, stream.ConversationID, eventName, payload)
+	service.debug.LogRuntime(context.Background(), requestID, conversationID, eventName, payload)
 }
 
 func (service *Service) recordCheckpointSkip(stream *ActiveStream, eventName string, reason string, cause error, missingBlobKeyCount int) {
@@ -446,7 +546,8 @@ func (service *Service) recordCheckpointSkip(stream *ActiveStream, eventName str
 	if missingBlobKeyCount > 0 {
 		fields["missing_blob_key_count"] = missingBlobKeyCount
 	}
-	service.debug.LogRuntime(context.Background(), stream.RequestID, stream.ConversationID, eventName, fields)
+	requestID, conversationID, _, _ := streamIdentitySnapshot(stream)
+	service.debug.LogRuntime(context.Background(), requestID, conversationID, eventName, fields)
 }
 
 func checkpointMissingBlobKeyCount(writes map[uint32]string) int {

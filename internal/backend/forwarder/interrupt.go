@@ -18,6 +18,12 @@ func isTerminalStreamStatus(status StreamStatus) bool {
 }
 
 func providerLoopInterruptErr(ctx context.Context, stream *ActiveStream, modelCallID string) error {
+	return providerLoopInterruptErrAtSource(ctx, stream, modelCallID, streamSource{})
+}
+
+// providerLoopInterruptErrAtSource 在原有取消/终态/调用标识检查之外复核显式捕获的来源代次，
+// 供压缩摘要等异步任务使用，避免换代后仍继续驱动旧 provider 循环。
+func providerLoopInterruptErrAtSource(ctx context.Context, stream *ActiveStream, modelCallID string, source streamSource) error {
 	if ctx != nil && ctx.Err() != nil {
 		return errProviderLoopInterrupted
 	}
@@ -26,6 +32,9 @@ func providerLoopInterruptErr(ctx context.Context, stream *ActiveStream, modelCa
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if sourceRejectsLocked(stream, source) {
+		return errProviderLoopInterrupted
+	}
 	if isTerminalStreamStatus(stream.Status) {
 		return errProviderLoopInterrupted
 	}

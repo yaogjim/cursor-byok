@@ -54,7 +54,12 @@ type awaitShellResult struct {
 	Message        string  `json:"message,omitempty"`
 }
 
+// handleAwaitShellToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleAwaitShellToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleAwaitShellToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleAwaitShellToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	args, err := decodeAwaitShellArgs(invocation.ArgsJSON)
 	if err != nil {
 		result := awaitShellResult{Status: "error", Message: err.Error()}
@@ -62,14 +67,17 @@ func (service *Service) handleAwaitShellToolInvocation(stream *ActiveStream, inv
 		if encodeErr != nil {
 			return encodeErr
 		}
-		return service.completeImmediateToolResult(stream, invocation, string(payload), buildAwaitShellToolCall(buildAwaitArgsFromAwaitShellArgs(args), buildAwaitShellProtoResult(result)))
+		return service.completeImmediateToolResultAtSource(stream, source, invocation, string(payload), buildAwaitShellToolCall(buildAwaitArgsFromAwaitShellArgs(args), buildAwaitShellProtoResult(result)))
 	}
-	result := service.awaitShellSnapshot(stream, args)
+	result, err := service.awaitShellSnapshotAtSource(stream, source, args)
+	if err != nil {
+		return err
+	}
 	payload, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	return service.completeImmediateToolResult(stream, invocation, string(payload), buildAwaitShellToolCall(buildAwaitArgsFromAwaitShellArgs(args), buildAwaitShellProtoResult(result)))
+	return service.completeImmediateToolResultAtSource(stream, source, invocation, string(payload), buildAwaitShellToolCall(buildAwaitArgsFromAwaitShellArgs(args), buildAwaitShellProtoResult(result)))
 }
 
 func decodeAwaitShellArgs(raw []byte) (awaitShellArgs, error) {
@@ -99,23 +107,36 @@ func decodeAwaitShellArgs(raw []byte) (awaitShellArgs, error) {
 	return result, nil
 }
 
-func (service *Service) awaitShellSnapshot(stream *ActiveStream, args awaitShellArgs) awaitShellResult {
+func (service *Service) awaitShellSnapshotAtSource(stream *ActiveStream, source streamSource, args awaitShellArgs) (awaitShellResult, error) {
+	if stream == nil || !source.bound {
+		return awaitShellResult{}, errStreamSourceSuperseded
+	}
 	blockUntilMS := int64(30000)
 	if args.BlockUntilMS != nil {
 		blockUntilMS = *args.BlockUntilMS
 	}
 	shellID := strings.TrimSpace(args.ShellID)
 	if shellID == "" {
+		if err := failIfSourceSuperseded(stream, source); err != nil {
+			return awaitShellResult{}, err
+		}
 		return awaitShellResult{
 			Status:   "waited",
 			TimedOut: false,
 			Message:  fmt.Sprintf("waited %dms", blockUntilMS),
-		}
+		}, nil
 	}
 
-	service.refreshBackgroundShellFromTerminalFile(stream, shellID)
+	if err := service.refreshBackgroundShellFromTerminalFileAtSource(stream, source, shellID); err != nil {
+		return awaitShellResult{}, err
+	}
 
 	stream.mu.Lock()
+	// 锁外读终端文件期间可能已换代：偏移与 UpdatedAt 写入必须在同一流锁内按初始来源复核。
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return awaitShellResult{}, errStreamSourceSuperseded
+	}
 	state, ok := stream.BackgroundShells[shellID]
 	if !ok || state == nil {
 		stream.mu.Unlock()
@@ -124,7 +145,7 @@ func (service *Service) awaitShellSnapshot(stream *ActiveStream, args awaitShell
 			Status:   backgroundShellStatusUnknown,
 			TimedOut: false,
 			Message:  "unknown or expired shell_id",
-		}
+		}, nil
 	}
 	stdoutStart := clampOffset(state.AwaitStdoutOffset, len(state.StdoutBuffer))
 	stderrStart := clampOffset(state.AwaitStderrOffset, len(state.StderrBuffer))
@@ -172,7 +193,7 @@ func (service *Service) awaitShellSnapshot(stream *ActiveStream, args awaitShell
 		RegexRequested: strings.TrimSpace(args.Pattern) != "",
 		RegexMatch:     matchText,
 		Message:        message,
-	}
+	}, nil
 }
 
 func buildAwaitArgsFromAwaitShellArgs(args awaitShellArgs) *agentv1.AwaitArgs {
@@ -288,23 +309,32 @@ type terminalShellFileSnapshot struct {
 	EndedAt   time.Time
 }
 
-func (service *Service) refreshBackgroundShellFromTerminalFile(stream *ActiveStream, shellID string) {
-	if stream == nil {
-		return
+func (service *Service) refreshBackgroundShellFromTerminalFileAtSource(stream *ActiveStream, source streamSource, shellID string) error {
+	if stream == nil || !source.bound {
+		return errStreamSourceSuperseded
 	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	terminalsFolder := strings.TrimSpace(stream.TerminalsFolder)
 	stream.mu.Unlock()
 	terminalSnapshot, ok := readTerminalShellFileSnapshot(terminalsFolder, shellID)
-	if !ok {
-		return
-	}
-	now := time.Now().UTC()
+	service.notifyCommandStage(commandStageAwaitShellTerminalFileRead, stream)
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	// 锁外文件 IO 不持有流锁；回到锁内后先按初始来源复核，失效立即返回，绝不触碰新代缓存。
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return errStreamSourceSuperseded
+	}
+	if !ok {
+		return nil
+	}
+	now := time.Now().UTC()
 	state := ensureBackgroundShellStateLocked(stream, shellID, runtimecore.PendingExec{}, firstNonZeroTime(terminalSnapshot.StartedAt, now))
 	if state == nil {
-		return
+		return nil
 	}
 	if state.Command == "" {
 		state.Command = terminalSnapshot.Command
@@ -340,6 +370,7 @@ func (service *Service) refreshBackgroundShellFromTerminalFile(stream *ActiveStr
 		state.LastActivityAt = now
 	}
 	stream.UpdatedAt = now
+	return nil
 }
 
 func readTerminalShellFileSnapshot(terminalsFolder string, shellID string) (terminalShellFileSnapshot, bool) {
@@ -480,75 +511,127 @@ func (service *Service) observeBackgroundShellExecClientMessage(stream *ActiveSt
 	now := time.Now().UTC()
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if stream.commandSupersededLocked() {
+		return
+	}
 	service.observeBackgroundShellSpawnResultLocked(stream, pending, message.GetBackgroundShellSpawnResult(), now)
 	service.observeForceBackgroundShellResultLocked(stream, pending, message.GetForceBackgroundShellResult(), now)
 }
 
-func (service *Service) observeMissingBackgroundShellExecClientMessage(stream *ActiveStream, message *agentv1.ExecClientMessage) bool {
+func (service *Service) observeMissingBackgroundShellExecClientMessage(stream *ActiveStream, source streamSource, message *agentv1.ExecClientMessage) (backgroundShellReceiptMatch, bool, error) {
 	if stream == nil || message == nil {
-		return false
+		return backgroundShellReceiptMatch{}, false, nil
 	}
-	if message.GetBackgroundShellSpawnResult() == nil && message.GetForceBackgroundShellResult() == nil {
-		return false
+	spawnResult := message.GetBackgroundShellSpawnResult()
+	forceResult := message.GetForceBackgroundShellResult()
+	if spawnResult == nil && forceResult == nil {
+		return backgroundShellReceiptMatch{}, false, nil
 	}
 	now := time.Now().UTC()
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	pending := runtimecore.PendingExec{
-		MessageID: message.GetId(),
-		ExecID:    strings.TrimSpace(message.GetExecId()),
-		ExecKind:  "shell",
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return backgroundShellReceiptMatch{}, false, errStreamSourceSuperseded
 	}
-	return service.observeBackgroundShellSpawnResultLocked(stream, pending, message.GetBackgroundShellSpawnResult(), now) || service.observeForceBackgroundShellResultLocked(stream, pending, message.GetForceBackgroundShellResult(), now)
+	if spawnResult != nil {
+		return service.observeMissingBackgroundShellSpawnResultLocked(stream, message, spawnResult, now)
+	}
+	return service.observeMissingForceBackgroundShellResultLocked(stream, message, forceResult, now)
+}
+
+func (service *Service) observeMissingBackgroundShellSpawnResultLocked(stream *ActiveStream, message *agentv1.ExecClientMessage, result *agentv1.BackgroundShellSpawnResult, now time.Time) (backgroundShellReceiptMatch, bool, error) {
+	match := classifyBackgroundShellReceiptLocked(stream, message.GetExecId(), message.GetId(), now)
+	if success := result.GetSuccess(); success != nil {
+		shellID := strconv.FormatUint(uint64(success.GetShellId()), 10)
+		if stream.BackgroundShells[shellID] == nil {
+			if match.Verdict == receiptCurrent && match.ShellID != shellID {
+				return backgroundShellReceiptMatch{Verdict: receiptAmbiguous, Reason: "background_target_shell_mismatch"}, false, nil
+			}
+			return match, false, nil
+		}
+		if match.Verdict != receiptCurrent {
+			return match, false, nil
+		}
+		if match.ShellID != shellID {
+			return backgroundShellReceiptMatch{Verdict: receiptAmbiguous, Reason: "background_target_shell_mismatch"}, false, nil
+		}
+		handled := service.applyBackgroundShellSpawnSuccessLocked(stream, shellID, match.Pending, success, now)
+		return match, handled, nil
+	}
+	if match.Verdict != receiptCurrent || stream.BackgroundShells[match.ShellID] == nil {
+		return match, false, nil
+	}
+	handled := service.applyBackgroundShellSpawnFailureLocked(stream, match.ShellID, match.Pending, result, now)
+	return match, handled, nil
+}
+
+func (service *Service) observeMissingForceBackgroundShellResultLocked(stream *ActiveStream, message *agentv1.ExecClientMessage, result *agentv1.ForceBackgroundShellResult, now time.Time) (backgroundShellReceiptMatch, bool, error) {
+	if result == nil || result.GetShellResult() == nil {
+		return backgroundShellReceiptMatch{}, false, nil
+	}
+	success := result.GetShellResult().GetSuccess()
+	if success == nil || success.GetShellId() == 0 {
+		return backgroundShellReceiptMatch{}, false, nil
+	}
+	shellID := strconv.FormatUint(uint64(success.GetShellId()), 10)
+	match := classifyBackgroundShellReceiptLocked(stream, message.GetExecId(), message.GetId(), now)
+	if stream.BackgroundShells[shellID] == nil {
+		if match.Verdict == receiptCurrent && match.ShellID != shellID {
+			return backgroundShellReceiptMatch{Verdict: receiptAmbiguous, Reason: "background_target_shell_mismatch"}, false, nil
+		}
+		return match, false, nil
+	}
+	if match.Verdict != receiptCurrent {
+		return match, false, nil
+	}
+	if match.ShellID != shellID {
+		return backgroundShellReceiptMatch{Verdict: receiptAmbiguous, Reason: "background_target_shell_mismatch"}, false, nil
+	}
+	handled := service.applyForceBackgroundShellResultLocked(stream, shellID, match.Pending, now)
+	return match, handled, nil
 }
 
 func (service *Service) observeBackgroundShellSpawnResultLocked(stream *ActiveStream, pending runtimecore.PendingExec, result *agentv1.BackgroundShellSpawnResult, now time.Time) bool {
 	if stream == nil || result == nil {
 		return false
 	}
-	if stream.BackgroundShells == nil {
-		stream.BackgroundShells = make(map[string]*BackgroundShellState)
-	}
-	if stream.BackgroundShellsByMessageID == nil {
-		stream.BackgroundShellsByMessageID = make(map[uint32]string)
-	}
-	if stream.BackgroundShellsByExecID == nil {
-		stream.BackgroundShellsByExecID = make(map[string]string)
-	}
-	success := result.GetSuccess()
-	if success != nil {
+	if success := result.GetSuccess(); success != nil {
 		shellID := strconv.FormatUint(uint64(success.GetShellId()), 10)
-		state := stream.BackgroundShells[shellID]
-		if state == nil {
-			state = &BackgroundShellState{ShellID: shellID, CreatedAt: now}
-			stream.BackgroundShells[shellID] = state
-		}
-		pid := success.Pid
-		state.Command = firstNonEmpty(strings.TrimSpace(success.GetCommand()), state.Command)
-		state.WorkingDirectory = firstNonEmpty(strings.TrimSpace(success.GetWorkingDirectory()), state.WorkingDirectory)
-		state.PID = pid
-		state.Status = backgroundShellStatusBackgrounded
-		state.OriginalToolCallID = firstNonEmpty(strings.TrimSpace(pending.ToolCallID), state.OriginalToolCallID)
-		state.OriginalExecID = firstNonEmpty(strings.TrimSpace(pending.ExecID), state.OriginalExecID)
-		if state.OriginalMessageID == 0 {
-			state.OriginalMessageID = pending.MessageID
-		}
-		if len(state.ArgsJSON) == 0 && len(pending.ArgsJSON) > 0 {
-			state.ArgsJSON = append([]byte(nil), pending.ArgsJSON...)
-		}
-		state.ModelCallID = firstNonEmpty(strings.TrimSpace(pending.ModelCallID), state.ModelCallID)
-		state.LastActivityAt = now
-		if pending.MessageID != 0 {
-			stream.BackgroundShellsByMessageID[pending.MessageID] = shellID
-		}
-		if strings.TrimSpace(pending.ExecID) != "" {
-			stream.BackgroundShellsByExecID[strings.TrimSpace(pending.ExecID)] = shellID
-		}
-		stream.UpdatedAt = now
-		return true
+		return service.applyBackgroundShellSpawnSuccessLocked(stream, shellID, pending, success, now)
 	}
 	shellID := backgroundShellIDForMessageLocked(stream, pending.MessageID, pending.ExecID)
 	if shellID == "" {
+		return false
+	}
+	return service.applyBackgroundShellSpawnFailureLocked(stream, shellID, pending, result, now)
+}
+
+func (service *Service) applyBackgroundShellSpawnSuccessLocked(stream *ActiveStream, shellID string, pending runtimecore.PendingExec, success *agentv1.BackgroundShellSpawnSuccess, now time.Time) bool {
+	if stream == nil || success == nil {
+		return false
+	}
+	ensureBackgroundShellMapsLocked(stream)
+	shellID = strings.TrimSpace(shellID)
+	if shellID == "" {
+		return false
+	}
+	state := stream.BackgroundShells[shellID]
+	if state == nil {
+		state = &BackgroundShellState{ShellID: shellID, CreatedAt: now}
+		stream.BackgroundShells[shellID] = state
+	}
+	state.Command = firstNonEmpty(strings.TrimSpace(success.GetCommand()), state.Command)
+	state.WorkingDirectory = firstNonEmpty(strings.TrimSpace(success.GetWorkingDirectory()), state.WorkingDirectory)
+	state.PID = success.Pid
+	state.Status = backgroundShellStatusBackgrounded
+	applyBackgroundShellIdentityLocked(stream, state, pending)
+	state.LastActivityAt = now
+	stream.UpdatedAt = now
+	return true
+}
+
+func (service *Service) applyBackgroundShellSpawnFailureLocked(stream *ActiveStream, shellID string, pending runtimecore.PendingExec, result *agentv1.BackgroundShellSpawnResult, now time.Time) bool {
+	if stream == nil || result == nil {
 		return false
 	}
 	state := ensureBackgroundShellStateLocked(stream, shellID, pending, now)
@@ -578,15 +661,15 @@ func (service *Service) observeForceBackgroundShellResultLocked(stream *ActiveSt
 	if stream == nil || result == nil || result.GetShellResult() == nil {
 		return false
 	}
-	shellResult := result.GetShellResult()
-	shellIDValue := uint32(0)
-	if success := shellResult.GetSuccess(); success != nil {
-		shellIDValue = success.GetShellId()
-	}
-	if shellIDValue == 0 {
+	success := result.GetShellResult().GetSuccess()
+	if success == nil || success.GetShellId() == 0 {
 		return false
 	}
-	shellID := strconv.FormatUint(uint64(shellIDValue), 10)
+	shellID := strconv.FormatUint(uint64(success.GetShellId()), 10)
+	return service.applyForceBackgroundShellResultLocked(stream, shellID, pending, now)
+}
+
+func (service *Service) applyForceBackgroundShellResultLocked(stream *ActiveStream, shellID string, pending runtimecore.PendingExec, now time.Time) bool {
 	state := ensureBackgroundShellStateLocked(stream, shellID, pending, now)
 	if state == nil {
 		return false
@@ -608,49 +691,59 @@ func (service *Service) observeShellExecClientMessage(stream *ActiveStream, pend
 	now := time.Now().UTC()
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if stream.commandSupersededLocked() {
+		return
+	}
 	service.observeShellStreamLocked(stream, pending, shellStream, now)
 }
 
-func (service *Service) observeMissingShellExecClientMessage(stream *ActiveStream, message *agentv1.ExecClientMessage) bool {
+func (service *Service) observeMissingShellExecClientMessage(stream *ActiveStream, source streamSource, message *agentv1.ExecClientMessage) (backgroundShellReceiptMatch, error) {
 	if stream == nil || message == nil || message.GetShellStream() == nil {
-		return false
+		return backgroundShellReceiptMatch{}, nil
 	}
 	now := time.Now().UTC()
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	shellID := backgroundShellIDForMessageLocked(stream, message.GetId(), message.GetExecId())
-	if shellID == "" {
-		return false
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return backgroundShellReceiptMatch{}, errStreamSourceSuperseded
 	}
-	pending := runtimecore.PendingExec{
-		MessageID: message.GetId(),
-		ExecID:    strings.TrimSpace(message.GetExecId()),
-		ExecKind:  "shell",
+	match := classifyBackgroundShellReceiptLocked(stream, message.GetExecId(), message.GetId(), now)
+	if match.Verdict != receiptCurrent || match.ShellID == "" {
+		return match, nil
 	}
-	if state := stream.BackgroundShells[shellID]; state != nil {
-		pending.ToolCallID = state.OriginalToolCallID
-		pending.ArgsJSON = append([]byte(nil), state.ArgsJSON...)
-		pending.ModelCallID = state.ModelCallID
-	}
-	service.observeShellStreamLocked(stream, pending, message.GetShellStream(), now)
-	return true
+	service.observeShellStreamForShellLocked(stream, match.ShellID, match.Pending, message.GetShellStream(), now)
+	return match, nil
 }
 
 func (service *Service) observeShellStreamLocked(stream *ActiveStream, pending runtimecore.PendingExec, shellStream *agentv1.ShellStream, now time.Time) {
-	if stream.BackgroundShells == nil {
-		stream.BackgroundShells = make(map[string]*BackgroundShellState)
+	if stream == nil || shellStream == nil {
+		return
 	}
-	if stream.BackgroundShellsByMessageID == nil {
-		stream.BackgroundShellsByMessageID = make(map[uint32]string)
-	}
-	if stream.BackgroundShellsByExecID == nil {
-		stream.BackgroundShellsByExecID = make(map[string]string)
-	}
-
-	shellID := backgroundShellIDForMessageLocked(stream, pending.MessageID, pending.ExecID)
+	ensureBackgroundShellMapsLocked(stream)
+	shellID := ""
 	switch event := shellStream.GetEvent().(type) {
 	case *agentv1.ShellStream_Backgrounded:
 		shellID = strconv.FormatUint(uint64(event.Backgrounded.GetShellId()), 10)
+	default:
+		shellID = backgroundShellIDForMessageLocked(stream, pending.MessageID, pending.ExecID)
+	}
+	if strings.TrimSpace(shellID) == "" {
+		return
+	}
+	service.observeShellStreamForShellLocked(stream, shellID, pending, shellStream, now)
+}
+
+func (service *Service) observeShellStreamForShellLocked(stream *ActiveStream, shellID string, pending runtimecore.PendingExec, shellStream *agentv1.ShellStream, now time.Time) {
+	if stream == nil || shellStream == nil {
+		return
+	}
+	ensureBackgroundShellMapsLocked(stream)
+	shellID = strings.TrimSpace(shellID)
+	if shellID == "" {
+		return
+	}
+	switch event := shellStream.GetEvent().(type) {
+	case *agentv1.ShellStream_Backgrounded:
 		state := stream.BackgroundShells[shellID]
 		if state == nil {
 			state = &BackgroundShellState{ShellID: shellID, CreatedAt: now}
@@ -660,18 +753,8 @@ func (service *Service) observeShellStreamLocked(stream *ActiveStream, pending r
 		state.WorkingDirectory = firstNonEmpty(strings.TrimSpace(event.Backgrounded.GetWorkingDirectory()), state.WorkingDirectory)
 		state.PID = event.Backgrounded.Pid
 		state.Status = backgroundShellStatusBackgrounded
-		state.OriginalToolCallID = strings.TrimSpace(pending.ToolCallID)
-		state.OriginalExecID = strings.TrimSpace(pending.ExecID)
-		state.OriginalMessageID = pending.MessageID
-		state.ArgsJSON = append([]byte(nil), pending.ArgsJSON...)
-		state.ModelCallID = strings.TrimSpace(pending.ModelCallID)
+		applyBackgroundShellIdentityLocked(stream, state, pending)
 		state.LastActivityAt = now
-		if pending.MessageID != 0 {
-			stream.BackgroundShellsByMessageID[pending.MessageID] = shellID
-		}
-		if strings.TrimSpace(pending.ExecID) != "" {
-			stream.BackgroundShellsByExecID[strings.TrimSpace(pending.ExecID)] = shellID
-		}
 	case *agentv1.ShellStream_Stdout:
 		state := ensureBackgroundShellStateLocked(stream, shellID, pending, now)
 		if state == nil {
@@ -736,6 +819,9 @@ func observeBackgroundTaskCompletionAction(stream *ActiveStream, message *agentv
 	now := time.Now().UTC()
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if stream.commandSupersededLocked() {
+		return
+	}
 	for _, completion := range item.BackgroundTaskCompletionAction.GetCompletions() {
 		observeBackgroundTaskCompletionLocked(stream, completion, now)
 	}
@@ -807,6 +893,9 @@ func recordBackgroundShellActionMemory(stream *ActiveStream, toolCallID string, 
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if stream.commandSupersededLocked() {
+		return "", false
+	}
 	return recordBackgroundShellActionLocked(stream, trimmedToolCallID, now)
 }
 
@@ -895,10 +984,9 @@ func appendBackgroundShellBuffer(current string, value string) string {
 	return current + "\n" + trimmed
 }
 
-func ensureBackgroundShellStateLocked(stream *ActiveStream, shellID string, pending runtimecore.PendingExec, now time.Time) *BackgroundShellState {
-	trimmedShellID := strings.TrimSpace(shellID)
-	if trimmedShellID == "" {
-		return nil
+func ensureBackgroundShellMapsLocked(stream *ActiveStream) {
+	if stream == nil {
+		return
 	}
 	if stream.BackgroundShells == nil {
 		stream.BackgroundShells = make(map[string]*BackgroundShellState)
@@ -909,16 +997,13 @@ func ensureBackgroundShellStateLocked(stream *ActiveStream, shellID string, pend
 	if stream.BackgroundShellsByExecID == nil {
 		stream.BackgroundShellsByExecID = make(map[string]string)
 	}
-	state := stream.BackgroundShells[trimmedShellID]
-	if state == nil {
-		state = &BackgroundShellState{ShellID: trimmedShellID, Status: backgroundShellStatusRunning, CreatedAt: now}
-		stream.BackgroundShells[trimmedShellID] = state
-	}
-	if pending.MessageID != 0 {
-		stream.BackgroundShellsByMessageID[pending.MessageID] = trimmedShellID
-	}
-	if strings.TrimSpace(pending.ExecID) != "" {
-		stream.BackgroundShellsByExecID[strings.TrimSpace(pending.ExecID)] = trimmedShellID
+}
+
+// applyBackgroundShellIdentityLocked 只补充记录缺失的 canonical 身份，绝不覆盖已有记录身份，
+// 也绝不使用输入 pending 直接登记别名索引。
+func applyBackgroundShellIdentityLocked(stream *ActiveStream, state *BackgroundShellState, pending runtimecore.PendingExec) {
+	if stream == nil || state == nil {
+		return
 	}
 	if state.OriginalToolCallID == "" {
 		state.OriginalToolCallID = strings.TrimSpace(pending.ToolCallID)
@@ -935,6 +1020,38 @@ func ensureBackgroundShellStateLocked(stream *ActiveStream, shellID string, pend
 	if state.ModelCallID == "" {
 		state.ModelCallID = strings.TrimSpace(pending.ModelCallID)
 	}
+	indexBackgroundShellIdentityLocked(stream, state)
+}
+
+func indexBackgroundShellIdentityLocked(stream *ActiveStream, state *BackgroundShellState) {
+	if stream == nil || state == nil {
+		return
+	}
+	ensureBackgroundShellMapsLocked(stream)
+	shellID := strings.TrimSpace(state.ShellID)
+	if shellID == "" {
+		return
+	}
+	if state.OriginalMessageID != 0 {
+		stream.BackgroundShellsByMessageID[state.OriginalMessageID] = shellID
+	}
+	if execID := strings.TrimSpace(state.OriginalExecID); execID != "" {
+		stream.BackgroundShellsByExecID[execID] = shellID
+	}
+}
+
+func ensureBackgroundShellStateLocked(stream *ActiveStream, shellID string, pending runtimecore.PendingExec, now time.Time) *BackgroundShellState {
+	trimmedShellID := strings.TrimSpace(shellID)
+	if trimmedShellID == "" {
+		return nil
+	}
+	ensureBackgroundShellMapsLocked(stream)
+	state := stream.BackgroundShells[trimmedShellID]
+	if state == nil {
+		state = &BackgroundShellState{ShellID: trimmedShellID, Status: backgroundShellStatusRunning, CreatedAt: now}
+		stream.BackgroundShells[trimmedShellID] = state
+	}
+	applyBackgroundShellIdentityLocked(stream, state, pending)
 	return state
 }
 
@@ -942,10 +1059,12 @@ func backgroundShellIDForMessageLocked(stream *ActiveStream, messageID uint32, e
 	if stream == nil {
 		return ""
 	}
-	if strings.TrimSpace(execID) != "" {
-		if shellID := strings.TrimSpace(stream.BackgroundShellsByExecID[strings.TrimSpace(execID)]); shellID != "" {
-			return shellID
+	if trimmedExecID := strings.TrimSpace(execID); trimmedExecID != "" {
+		shellIDs := backgroundShellIDsByExecIDLocked(stream, trimmedExecID)
+		if len(shellIDs) == 1 {
+			return shellIDs[0]
 		}
+		return ""
 	}
 	if messageID != 0 {
 		return strings.TrimSpace(stream.BackgroundShellsByMessageID[messageID])

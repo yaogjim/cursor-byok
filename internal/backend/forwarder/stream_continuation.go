@@ -459,6 +459,7 @@ func (service *Service) logStreamContinuationEvent(stream *ActiveStream, eventNa
 
 func (service *Service) trySpawnStreamContinuation(
 	stream *ActiveStream,
+	source streamSource,
 	payload *streamProviderEvent,
 	conversationID string,
 	turnSeq int64,
@@ -478,6 +479,9 @@ func (service *Service) trySpawnStreamContinuation(
 ) (bool, error) {
 	if service == nil || stream == nil || payload == nil || payload.Err == nil {
 		return false, nil
+	}
+	if !source.bound {
+		return false, errStreamSourceSuperseded
 	}
 	settings := service.streamContinuationSettings()
 	if !settings.Enabled {
@@ -541,7 +545,7 @@ func (service *Service) trySpawnStreamContinuation(
 	}
 
 	if err := service.flushFailedProviderOutput(
-		stream, conversationID, turnSeq, requestID, modelCallID, providerPass,
+		stream, source, conversationID, turnSeq, requestID, modelCallID, providerPass,
 		accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource,
 		accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation,
 		accumulatedReasoningOrigin,
@@ -561,6 +565,10 @@ func (service *Service) trySpawnStreamContinuation(
 	// 旧版本遗留的同类条目由 projector 按 source 排除。
 
 	stream.mu.Lock()
+	if stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return false, errStreamSourceSuperseded
+	}
 	if stream.ContinuationSpawned || stream.PendingProviderAction == providerActionContinue || isTerminalStreamStatus(stream.Status) {
 		stream.mu.Unlock()
 		service.logStreamContinuationEvent(stream, "stream_continuation_suppressed", map[string]any{
@@ -599,7 +607,7 @@ func (service *Service) trySpawnStreamContinuation(
 		"turn_seq":                     turnSeq,
 		"reason":                       firstNonEmpty(strings.TrimSpace(eval.ProtocolFinalStatus), "truncated"),
 	})
-	if err := service.requestProviderAction(stream, providerActionContinue); err != nil {
+	if err := service.requestProviderActionAtSource(stream, source, providerActionContinue); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -627,10 +635,14 @@ func continuationShouldDropChildEventLocked(stream *ActiveStream, event modelada
 	}
 }
 
+// continuationShouldFusePartial 判断续写 pass 是否应熔断；自行持有 stream.mu 读取续写字段，
+// 避免与 OpenStream 换代时对这些字段的重置写入产生数据竞态。
 func continuationShouldFusePartial(stream *ActiveStream, payload *streamProviderEvent) (bool, string) {
 	if stream == nil {
 		return false, ""
 	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
 	if stream.ContinuationIndex < 1 {
 		return false, ""
 	}

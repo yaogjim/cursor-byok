@@ -68,9 +68,20 @@ func isHiddenPatchEditExecKind(kind string) bool {
 	}
 }
 
+// handlePatchEditToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handlePatchEditToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handlePatchEditToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handlePatchEditToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	if stream == nil {
 		return fmt.Errorf("patch edit stream is required")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
+	if err := failIfSourceSuperseded(stream, source); err != nil {
+		return err
 	}
 	toolName := strings.TrimSpace(invocation.ToolName)
 	if !isPatchEditToolName(toolName) {
@@ -97,28 +108,32 @@ func (service *Service) handlePatchEditToolInvocation(stream *ActiveStream, invo
 	}
 
 	startedToolCall := buildStartedToolCall(invocation)
+	requestID, conversationID, turnSeq, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	if startedToolCall != nil {
 		toolCallPayload, err := protojson.Marshal(startedToolCall)
 		if err != nil {
 			return err
 		}
-		_, err = service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-			overlayHistoryReasoningOrigin(withHistoryModelCallID(newToolCallEntryWithProviderMetadata(stream.TurnSeq, stream.RequestID, invocation.CallID, patchEditToolName, invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, invocation.ReasoningProviderItemID, invocation.ReasoningProviderStatus, invocation.ReasoningProviderSummary, invocation.ProviderItemID, invocation.ProviderCallID, invocation.ProviderStatus, toolCallPayload), invocation.ModelCallID), activeStreamReasoningOrigin(stream)),
+		_, err = service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
+			overlayHistoryReasoningOrigin(withHistoryModelCallID(newToolCallEntryWithProviderMetadata(turnSeq, requestID, invocation.CallID, patchEditToolName, invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, invocation.ReasoningProviderItemID, invocation.ReasoningProviderStatus, invocation.ReasoningProviderSummary, invocation.ProviderItemID, invocation.ProviderCallID, invocation.ProviderStatus, toolCallPayload), invocation.ModelCallID), activeStreamReasoningOrigin(stream)),
 		})
 		if err != nil {
 			return err
 		}
 	}
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{
+	if err := service.broker.publishAtSource(stream, source, StreamEvent{
 		Message: buildToolCallStartedMessage(invocation.CallID, invocation.ModelCallID, startedToolCall),
 	}); err != nil {
 		return err
 	}
 	providerPass := currentProviderPass(stream)
 	if decodeErr != nil {
-		return service.finishPatchEditOperation(stream, invocation.CallID, invocation.ModelCallID, providerPass, invocation.ReasoningContent, payload, buildEditErrorResult(resolvedPath, decodeErr.Error()))
+		return service.finishPatchEditOperation(stream, source, invocation.CallID, invocation.ModelCallID, providerPass, invocation.ReasoningContent, payload, buildEditErrorResult(resolvedPath, decodeErr.Error()))
 	}
-	return service.startOrQueuePatchEditOperation(stream, queuedPatchEditOperation{
+	return service.startOrQueuePatchEditOperation(stream, source, queuedPatchEditOperation{
 		ToolCallID:               invocation.CallID,
 		ModelCallID:              invocation.ModelCallID,
 		ProviderPass:             providerPass,
@@ -129,25 +144,32 @@ func (service *Service) handlePatchEditToolInvocation(stream *ActiveStream, invo
 	})
 }
 
-func (service *Service) startOrQueuePatchEditOperation(stream *ActiveStream, operation queuedPatchEditOperation) error {
+func (service *Service) startOrQueuePatchEditOperation(stream *ActiveStream, source streamSource, operation queuedPatchEditOperation) error {
+	requestID, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	key := patchEditQueueKey(operation.Payload.ResolvedPath)
 	if key != "" && patchEditPathHasInFlightOperation(stream, key) {
-		enqueuePatchEditOperation(stream, key, operation)
+		if !enqueuePatchEditOperation(stream, source, key, operation) {
+			return errStreamSourceSuperseded
+		}
 		log.Printf(
 			"forwarder patch edit queued behind in-flight edit conversation_id=%s request_id=%s tool_call_id=%s path=%s",
-			strings.TrimSpace(stream.ConversationID),
-			strings.TrimSpace(stream.RequestID),
+			strings.TrimSpace(conversationID),
+			strings.TrimSpace(requestID),
 			strings.TrimSpace(operation.ToolCallID),
 			key,
 		)
-		return service.publishCheckpoint(stream.RequestID, stream.ConversationID)
+		return service.publishCheckpointAtSource(stream, source, conversationID)
 	}
-	return service.startQueuedPatchEditOperation(stream, operation)
+	return service.startQueuedPatchEditOperation(stream, source, operation)
 }
 
-func (service *Service) startQueuedPatchEditOperation(stream *ActiveStream, operation queuedPatchEditOperation) error {
+func (service *Service) startQueuedPatchEditOperation(stream *ActiveStream, source streamSource, operation queuedPatchEditOperation) error {
 	return service.startHiddenPatchEditRead(
 		stream,
+		source,
 		operation.ToolCallID,
 		operation.ModelCallID,
 		operation.ProviderPass,
@@ -158,13 +180,17 @@ func (service *Service) startQueuedPatchEditOperation(stream *ActiveStream, oper
 	)
 }
 
-func (service *Service) startHiddenPatchEditRead(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingPatchEditPayload) error {
+func (service *Service) startHiddenPatchEditRead(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingPatchEditPayload) error {
+	_, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	readArgsJSON, err := json.Marshal(map[string]any{"path": strings.TrimSpace(payload.ResolvedPath)})
 	if err != nil {
 		return err
 	}
 	serverMessage, pendingExec, err := service.execBridge.OpenExec(execbridge.OpenExecContext{
-		ConversationID: stream.ConversationID,
+		ConversationID: conversationID,
 	}, runtimecore.ToolInvocation{
 		CallID:      strings.TrimSpace(toolCallID),
 		ToolName:    "Read",
@@ -172,7 +198,7 @@ func (service *Service) startHiddenPatchEditRead(stream *ActiveStream, toolCallI
 		ModelCallID: strings.TrimSpace(modelCallID),
 	})
 	if err != nil {
-		return err
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 	pendingArgsJSON, err := payload.MarshalJSON()
 	if err != nil {
@@ -187,18 +213,29 @@ func (service *Service) startHiddenPatchEditRead(stream *ActiveStream, toolCallI
 	pendingExec.ExecKind = patchEditReadExecKindName
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	registerPendingExecLocked(stream, pendingExec)
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+	}
 	stream.mu.Unlock()
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage})
 }
 
-func (service *Service) startHiddenPatchEditWrite(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingPatchEditPayload, beforeContent string) error {
+func (service *Service) startHiddenPatchEditWrite(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingPatchEditPayload, beforeContent string) error {
+	_, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	computation, err := computePatchEdit(payload, beforeContent)
 	if err != nil {
-		return service.finishPatchEditOperation(stream, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 
 	transportContent := preparePatchEditWriteContentsForClient(computation.AfterContent)
@@ -210,7 +247,7 @@ func (service *Service) startHiddenPatchEditWrite(stream *ActiveStream, toolCall
 		return err
 	}
 	serverMessage, pendingExec, err := service.execBridge.OpenExec(execbridge.OpenExecContext{
-		ConversationID: stream.ConversationID,
+		ConversationID: conversationID,
 	}, runtimecore.ToolInvocation{
 		CallID:      strings.TrimSpace(toolCallID),
 		ToolName:    "Write",
@@ -218,7 +255,7 @@ func (service *Service) startHiddenPatchEditWrite(stream *ActiveStream, toolCall
 		ModelCallID: strings.TrimSpace(modelCallID),
 	})
 	if err != nil {
-		return err
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 
 	payload.BeforeContent = computation.BeforeContent
@@ -240,21 +277,32 @@ func (service *Service) startHiddenPatchEditWrite(stream *ActiveStream, toolCall
 	pendingExec.ExecKind = patchEditWriteExecKindName
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	registerPendingExecLocked(stream, pendingExec)
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+	}
 	stream.mu.Unlock()
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage})
 }
 
-func (service *Service) startHiddenPatchEditPostRead(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingPatchEditPayload) error {
+func (service *Service) startHiddenPatchEditPostRead(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingPatchEditPayload) error {
+	_, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	readArgsJSON, err := json.Marshal(map[string]any{"path": strings.TrimSpace(payload.ResolvedPath)})
 	if err != nil {
 		return err
 	}
 	serverMessage, pendingExec, err := service.execBridge.OpenExec(execbridge.OpenExecContext{
-		ConversationID: stream.ConversationID,
+		ConversationID: conversationID,
 	}, runtimecore.ToolInvocation{
 		CallID:      strings.TrimSpace(toolCallID),
 		ToolName:    "Read",
@@ -262,7 +310,7 @@ func (service *Service) startHiddenPatchEditPostRead(stream *ActiveStream, toolC
 		ModelCallID: strings.TrimSpace(modelCallID),
 	})
 	if err != nil {
-		return err
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 	pendingArgsJSON, err := payload.MarshalJSON()
 	if err != nil {
@@ -277,17 +325,32 @@ func (service *Service) startHiddenPatchEditPostRead(stream *ActiveStream, toolC
 	pendingExec.ExecKind = patchEditPostReadExecKindName
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	registerPendingExecLocked(stream, pendingExec)
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return service.finishPatchEditOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+	}
 	stream.mu.Unlock()
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage})
 }
 
+// handleHiddenPatchEditExecResult 保留给旧测试的兼容包装器。
 func (service *Service) handleHiddenPatchEditExecResult(stream *ActiveStream, pending runtimecore.PendingExec, message *agentv1.ExecClientMessage) error {
+	return service.handleHiddenPatchEditExecResultAtSource(stream, handlerSourceForStream(stream), pending, message)
+}
+
+func (service *Service) handleHiddenPatchEditExecResultAtSource(stream *ActiveStream, source streamSource, pending runtimecore.PendingExec, message *agentv1.ExecClientMessage) error {
 	if stream == nil || message == nil {
 		return fmt.Errorf("patch edit exec result requires stream and message")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
 	}
 	payload, err := decodePendingPatchEditPayload(pending.ArgsJSON)
 	if err != nil {
@@ -296,24 +359,28 @@ func (service *Service) handleHiddenPatchEditExecResult(stream *ActiveStream, pe
 
 	switch strings.TrimSpace(pending.ExecKind) {
 	case patchEditReadExecKindName:
-		markExecCompleted(stream, pending)
+		if !markExecCompletedAtSource(stream, source, pending) {
+			return errStreamSourceSuperseded
+		}
 		readResult := message.GetReadResult()
 		if readResult == nil {
-			return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit read result missing"))
+			return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit read result missing"))
 		}
 		content, ok, readErr := extractCompleteReadContentForPatchEdit(readResult)
 		if !ok {
 			if readErr != "" {
-				return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, readErr))
+				return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, readErr))
 			}
-			return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditResultFromReadResult(payload.ResolvedPath, readResult))
+			return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditResultFromReadResult(payload.ResolvedPath, readResult))
 		}
-		return service.startHiddenPatchEditWrite(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload, content)
+		return service.startHiddenPatchEditWrite(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload, content)
 	case patchEditWriteExecKindName:
-		markExecCompleted(stream, pending)
+		if !markExecCompletedAtSource(stream, source, pending) {
+			return errStreamSourceSuperseded
+		}
 		writeResult := message.GetWriteResult()
 		if writeResult == nil {
-			return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit write result missing"))
+			return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit write result missing"))
 		}
 		switch item := writeResult.GetResult().(type) {
 		case *agentv1.WriteResult_Success:
@@ -321,7 +388,7 @@ func (service *Service) handleHiddenPatchEditExecResult(stream *ActiveStream, pe
 			if item.Success.GetFileContentAfterWrite() != "" {
 				finalAfterContent, reconciled, ok := service.reconcilePatchEditObservedContent(stream, pending.ToolCallID, payload.ResolvedPath, payload.AfterContent, item.Success.GetFileContentAfterWrite())
 				if !ok {
-					return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit write verification failed: observed file content differs from expected content"))
+					return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit write verification failed: observed file content differs from expected content"))
 				}
 				if finalAfterContent != payload.AfterContent {
 					payload.DiffString, payload.LinesAdded, payload.LinesRemoved = computeEditDiff(payload.BeforeContent, finalAfterContent)
@@ -332,15 +399,17 @@ func (service *Service) handleHiddenPatchEditExecResult(stream *ActiveStream, pe
 				}
 			}
 			setPatchEditPayloadPath(&payload, payload.ResolvedPath)
-			return service.startHiddenPatchEditPostRead(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload)
+			return service.startHiddenPatchEditPostRead(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload)
 		default:
-			return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditResultFromWriteResult(payload.ResolvedPath, writeResult))
+			return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditResultFromWriteResult(payload.ResolvedPath, writeResult))
 		}
 	case patchEditPostReadExecKindName:
-		markExecCompleted(stream, pending)
+		if !markExecCompletedAtSource(stream, source, pending) {
+			return errStreamSourceSuperseded
+		}
 		readResult := message.GetReadResult()
 		if readResult == nil {
-			return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, payload.AfterContent, patchEditPayloadAsEditPayload(payload)))
+			return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, payload.AfterContent, patchEditPayloadAsEditPayload(payload)))
 		}
 		if content, ok := extractReadContentForEdit(readResult); ok {
 			if success := readResult.GetSuccess(); success != nil {
@@ -349,22 +418,30 @@ func (service *Service) handleHiddenPatchEditExecResult(stream *ActiveStream, pe
 			}
 			finalAfterContent, reconciled, ok := service.reconcilePatchEditObservedContent(stream, pending.ToolCallID, payload.ResolvedPath, payload.AfterContent, content)
 			if !ok {
-				return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit post-read verification failed: observed file content differs from expected content"))
+				return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, "patch edit post-read verification failed: observed file content differs from expected content"))
 			}
 			if reconciled {
 				payload.Message = appendPatchEditMessage(payload.Message, "post-read matched after client line-ending normalization")
 			}
-			return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, finalAfterContent, patchEditPayloadAsEditPayload(payload)))
+			return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, finalAfterContent, patchEditPayloadAsEditPayload(payload)))
 		}
-		return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, payload.AfterContent, patchEditPayloadAsEditPayload(payload)))
+		return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, payload.AfterContent, patchEditPayloadAsEditPayload(payload)))
 	default:
 		return fmt.Errorf("unsupported hidden patch edit exec kind: %s", pending.ExecKind)
 	}
 }
 
+// handleHiddenPatchEditExecControl 保留给旧测试的兼容包装器。
 func (service *Service) handleHiddenPatchEditExecControl(stream *ActiveStream, pending runtimecore.PendingExec, message *agentv1.ExecClientControlMessage) error {
+	return service.handleHiddenPatchEditExecControlAtSource(stream, handlerSourceForStream(stream), pending, message)
+}
+
+func (service *Service) handleHiddenPatchEditExecControlAtSource(stream *ActiveStream, source streamSource, pending runtimecore.PendingExec, message *agentv1.ExecClientControlMessage) error {
 	if stream == nil || message == nil {
 		return fmt.Errorf("patch edit exec control requires stream and message")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
 	}
 	if _, ok := message.GetMessage().(*agentv1.ExecClientControlMessage_Heartbeat); ok {
 		return nil
@@ -376,16 +453,22 @@ func (service *Service) handleHiddenPatchEditExecControl(stream *ActiveStream, p
 	if err != nil {
 		return err
 	}
-	markExecCompleted(stream, pending)
-	if strings.TrimSpace(pending.ExecKind) == patchEditPostReadExecKindName {
-		return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, payload.AfterContent, patchEditPayloadAsEditPayload(payload)))
+	if !markExecCompletedAtSource(stream, source, pending) {
+		return errStreamSourceSuperseded
 	}
-	return service.finishPatchEditOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, hiddenPatchEditControlError(message)))
+	if strings.TrimSpace(pending.ExecKind) == patchEditPostReadExecKindName {
+		return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildFinalEditSuccessResult(payload.ResolvedPath, payload.AfterContent, patchEditPayloadAsEditPayload(payload)))
+	}
+	return service.finishPatchEditOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload, buildEditErrorResult(payload.ResolvedPath, hiddenPatchEditControlError(message)))
 }
 
-func (service *Service) finishPatchEditOperation(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, payload pendingPatchEditPayload, result *agentv1.EditResult) error {
+func (service *Service) finishPatchEditOperation(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, payload pendingPatchEditPayload, result *agentv1.EditResult) error {
 	if stream == nil {
 		return nil
+	}
+	requestID, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
 	}
 	if result == nil {
 		result = buildEditErrorResult(payload.ResolvedPath, "patch edit result missing")
@@ -398,24 +481,24 @@ func (service *Service) finishPatchEditOperation(stream *ActiveStream, toolCallI
 	}
 	toolCall := buildCompletedEditToolCall(path, result)
 	historyToolCall := buildCompletedEditToolCall(path, compactPatchEditHistoryEditResult(path, result))
-	if err := service.appendToolResult(stream, strings.TrimSpace(toolCallID), patchEditToolName, argsJSON, summarizePatchEditResult(path, result), reasoningContent, historyToolCall, modelCallID); err != nil {
+	if err := service.appendToolResultAtSource(stream, source, strings.TrimSpace(toolCallID), patchEditToolName, argsJSON, summarizePatchEditResult(path, result), reasoningContent, historyToolCall, modelCallID); err != nil {
 		return err
 	}
-	if err := service.publishToolCallCompleted(stream.RequestID, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), toolCall); err != nil {
+	if err := service.publishToolCallCompletedAtSource(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), toolCall); err != nil {
 		return err
 	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, strings.TrimSpace(modelCallID)); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, strings.TrimSpace(modelCallID)); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	if next, ok := takeNextQueuedPatchEditOperation(stream, firstNonEmpty(payload.ResolvedPath, path)); ok {
-		if err := service.startQueuedPatchEditOperation(stream, next); err != nil {
+	if next, ok := takeNextQueuedPatchEditOperation(stream, source, firstNonEmpty(payload.ResolvedPath, path)); ok {
+		if err := service.startQueuedPatchEditOperation(stream, source, next); err != nil {
 			return err
 		}
 	}
-	return service.reconcileStream(stream)
+	return service.reconcileStreamAtSource(stream, source)
 }
 
 func patchEditQueueKey(path string) string {
@@ -443,29 +526,36 @@ func patchEditPathHasInFlightOperation(stream *ActiveStream, key string) bool {
 	return false
 }
 
-func enqueuePatchEditOperation(stream *ActiveStream, key string, operation queuedPatchEditOperation) {
-	if stream == nil || strings.TrimSpace(key) == "" {
-		return
+func enqueuePatchEditOperation(stream *ActiveStream, source streamSource, key string, operation queuedPatchEditOperation) bool {
+	if stream == nil || strings.TrimSpace(key) == "" || !source.bound {
+		return false
 	}
 	if len(operation.Payload.RawArgsJSON) > 0 {
 		operation.Payload.RawArgsJSON = append(json.RawMessage(nil), operation.Payload.RawArgsJSON...)
 	}
 	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return false
+	}
 	if stream.PatchEditQueues == nil {
 		stream.PatchEditQueues = make(map[string][]queuedPatchEditOperation)
 	}
 	stream.PatchEditQueues[key] = append(stream.PatchEditQueues[key], operation)
 	stream.UpdatedAt = time.Now().UTC()
-	stream.mu.Unlock()
+	return true
 }
 
-func takeNextQueuedPatchEditOperation(stream *ActiveStream, path string) (queuedPatchEditOperation, bool) {
+func takeNextQueuedPatchEditOperation(stream *ActiveStream, source streamSource, path string) (queuedPatchEditOperation, bool) {
 	key := patchEditQueueKey(path)
-	if stream == nil || key == "" {
+	if stream == nil || key == "" || !source.bound {
 		return queuedPatchEditOperation{}, false
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		return queuedPatchEditOperation{}, false
+	}
 	if stream.PatchEditQueues == nil {
 		return queuedPatchEditOperation{}, false
 	}
@@ -580,10 +670,11 @@ func (service *Service) reconcilePatchEditObservedContent(stream *ActiveStream, 
 	expectedNormalized := normalizeLineEndingsToLF(expected)
 	observedNormalized := normalizeLineEndingsToLF(observed)
 	lineEndingEquivalent := expectedNormalized == observedNormalized
+	requestID, conversationID, _, _ := streamIdentitySnapshot(stream)
 	log.Printf(
 		"forwarder patch edit observed content mismatch conversation_id=%s request_id=%s tool_call_id=%s path=%s expected_bytes=%d observed_bytes=%d expected_sha256=%s observed_sha256=%s line_ending_equivalent=%t",
-		strings.TrimSpace(stream.ConversationID),
-		strings.TrimSpace(stream.RequestID),
+		strings.TrimSpace(conversationID),
+		strings.TrimSpace(requestID),
 		strings.TrimSpace(toolCallID),
 		strings.TrimSpace(path),
 		len(expected),

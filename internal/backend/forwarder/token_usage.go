@@ -420,23 +420,31 @@ func clearConversationAutoCompactionState(conversation *ConversationFile) {
 }
 
 func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string, turnFinalized bool) error {
+	return service.recordTurnUsageSnapshotAtSource(stream, streamSource{}, conversationID, turnSeq, requestID, modelCallID, status, usage, errorText, turnFinalized)
+}
+
+// recordTurnUsageSnapshotAtSource 在同一个 stream.mu 临界区内完成代次复核、字段快照、
+// usage 汇总、请求索引与会话元数据写入：换代后旧完成事件不得向新轮写入统计，
+// 也不得把新一代的 purpose/stats 混入旧 model call 的记录。
+// source 未绑定时按当前 actor 命令来源校验；压缩摘要等异步任务传入启动时捕获的来源代次。
+func (service *Service) recordTurnUsageSnapshotAtSource(stream *ActiveStream, source streamSource, conversationID string, turnSeq int64, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string, turnFinalized bool) error {
 	_ = turnFinalized
 	if service == nil || strings.TrimSpace(requestID) == "" {
 		return nil
 	}
-	modelID := ""
-	modelName := ""
-	startedAt := time.Time{}
+	if stream == nil {
+		return service.recordTurnUsageSnapshotWithoutStream(conversationID, turnSeq, requestID, modelCallID, status, usage, errorText)
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if sourceRejectsLocked(stream, source) {
+		return errStreamSourceSuperseded
+	}
+	modelID := strings.TrimSpace(stream.ModelID)
+	modelName := strings.TrimSpace(stream.ModelName)
 	lastEventAt := time.Now().UTC()
-	if stream != nil {
-		stream.mu.Lock()
-		modelID = strings.TrimSpace(stream.ModelID)
-		modelName = strings.TrimSpace(stream.ModelName)
-		startedAt = stream.CreatedAt
-		if !stream.UpdatedAt.IsZero() {
-			lastEventAt = stream.UpdatedAt
-		}
-		stream.mu.Unlock()
+	if !stream.UpdatedAt.IsZero() {
+		lastEventAt = stream.UpdatedAt
 	}
 	if strings.TrimSpace(modelName) == "" {
 		modelName = modelID
@@ -462,9 +470,9 @@ func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversati
 		}
 	}
 	// 请求列表索引独立于 usage 汇总：写入失败只降级列表，不影响会话与统计落盘。
-	service.recordRequestIndex(stream, requestID, effectiveModelCallID, status, usage, lastEventAt)
+	service.recordRequestIndexLocked(stream, requestID, effectiveModelCallID, status, usage, lastEventAt)
 	if strings.TrimSpace(conversationID) != "" {
-		_, err := service.updateConversationMetaAndCheckpoint(stream, conversationID, func(item *ConversationFile) error {
+		_, err := service.updateConversationMetaAndCheckpointLocked(stream, conversationID, func(item *ConversationFile) error {
 			if item == nil {
 				return nil
 			}
@@ -484,15 +492,70 @@ func (service *Service) recordTurnUsageSnapshot(stream *ActiveStream, conversati
 		}
 	}
 	_ = turnSeq
-	_ = startedAt
+	return nil
+}
+
+// recordTurnUsageSnapshotWithoutStream 保留无活动流（测试或已退场记录）时的既有行为：
+// 无代次可校验，只写独立 usage 汇总与会话元数据错误路径。
+func (service *Service) recordTurnUsageSnapshotWithoutStream(conversationID string, turnSeq int64, requestID string, modelCallID string, status string, usage turnUsageSnapshot, errorText string) error {
+	lastEventAt := time.Now().UTC()
+	modelName := ""
+	if strings.TrimSpace(usage.Model) != "" {
+		modelName = strings.TrimSpace(usage.Model)
+	}
+	_ = modelName
+	effectiveModelCallID := firstNonEmpty(strings.TrimSpace(modelCallID), strings.TrimSpace(requestID))
+	if service.usageStore != nil {
+		if err := service.usageStore.UpsertEvent(usageFileEvent{
+			EventID:          usageEventID(requestID, effectiveModelCallID),
+			Kind:             usageEventKindProvider,
+			Status:           strings.TrimSpace(status),
+			At:               lastEventAt,
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
+			UsagePresent:     usage.UsagePresent,
+		}); err != nil {
+			return err
+		}
+	}
+	service.recordRequestIndex(nil, requestID, effectiveModelCallID, status, usage, lastEventAt)
+	if strings.TrimSpace(conversationID) != "" {
+		_, err := service.updateConversationMetaAndCheckpoint(nil, conversationID, func(item *ConversationFile) error {
+			if item == nil {
+				return nil
+			}
+			item.LastProviderCall = &ConversationProviderCall{
+				RequestID:   strings.TrimSpace(requestID),
+				ModelCallID: effectiveModelCallID,
+				Provider:    strings.TrimSpace(usage.Provider),
+				Model:       modelName,
+				Status:      strings.TrimSpace(status),
+				ErrorText:   strings.TrimSpace(errorText),
+				UpdatedAt:   lastEventAt,
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	_ = turnSeq
 	return nil
 }
 
 func (service *Service) recordTurnFinalizedSnapshot(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, status string, errorText string) error {
-	_ = stream
 	_ = errorText
 	if service == nil || service.usageStore == nil || strings.TrimSpace(requestID) == "" {
 		return nil
+	}
+	if stream != nil {
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		if stream.commandSupersededLocked() {
+			return errStreamSourceSuperseded
+		}
 	}
 	eventID := turnUsageEventID(conversationID, turnSeq, requestID)
 	usage := usageFileEvent{}

@@ -52,9 +52,31 @@ func (service *Service) appendSubagentToolResultIdempotent(
 	category SubagentTerminalCategory,
 	resultSummary ...string, // 可选安全诊断摘要
 ) error {
+	return service.appendSubagentToolResultIdempotentAtSource(stream, handlerSourceForStream(stream), pending, toolCallID, resultPayload, toolCallEncoded, category, resultSummary...)
+}
+
+func (service *Service) appendSubagentToolResultIdempotentAtSource(
+	stream *ActiveStream,
+	source streamSource,
+	pending runtimecore.PendingExec,
+	toolCallID string,
+	resultPayload string,
+	toolCallEncoded []byte,
+	category SubagentTerminalCategory,
+	resultSummary ...string, // 可选安全诊断摘要
+) error {
+	if stream == nil {
+		return errStreamSourceSuperseded
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
+	if err := failIfSourceSuperseded(stream, source); err != nil {
+		return err
+	}
 	if service.subagentRuns == nil || strings.TrimSpace(pending.SubagentRunID) == "" {
-		return service.appendToolResult(
-			stream, toolCallID, deriveToolNameFromPendingExec(pending),
+		return service.appendToolResultAtSource(
+			stream, source, toolCallID, deriveToolNameFromPendingExec(pending),
 			pending.ArgsJSON, resultPayload, pending.ReasoningContent, nil, pending.ModelCallID,
 		)
 	}
@@ -168,10 +190,26 @@ func (service *Service) appendSubagentToolResultIdempotent(
 
 commitStep:
 	// ── Step 2: Idempotent AppendEntriesWithUpdate ───────────────────────────
+	// 在同一个 stream.mu 临界区内复核命令来源代次并固定本轮标识：
+	// 换代后旧 exec 结果的子代理交接既不能写入新一代历史，也不能用新一代字段构造条目。
+	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CheckpointConversation == nil {
+		stream.mu.Unlock()
+		return fmt.Errorf("checkpoint conversation not initialized for subagent handoff")
+	}
+	requestID := stream.RequestID
+	conversationID := stream.ConversationID
+	turnSeq := stream.TurnSeq
+	stream.mu.Unlock()
+
 	// tool_result entry 带 IdempotencyKey = parentCommitKey。
 	// 所有字段（category/toolName/payload/toolCall）来自胜出信封。
 	trEntry := withHistoryModelCallID(newToolResultEntry(
-		stream.TurnSeq, stream.RequestID, toolCallID, commitToolName,
+		turnSeq, requestID, toolCallID, commitToolName,
 		string(commitArgsJSON), storedPayload, pending.ReasoningContent,
 		json.RawMessage(commitToolCallEncoded),
 	), pending.ModelCallID)
@@ -193,19 +231,22 @@ commitStep:
 		metaFields["child_conversation_id"] = record.Identity.ChildConversationID
 		metaFields["agent_id"] = record.Identity.AgentID
 	}
-	metaEntry := newMetadataEntry(stream.TurnSeq, stream.RequestID, "subagent_handoff", metaFields)
+	metaEntry := newMetadataEntry(turnSeq, requestID, "subagent_handoff", metaFields)
 	entries := []HistoryEntry{trEntry, metaEntry}
 	if evidenceEntry, ok := newSubagentExecutionEvidenceEntry(
-		stream.TurnSeq, stream.RequestID, pending.ModelCallID, toolCallID, commitToolName,
+		turnSeq, requestID, pending.ModelCallID, toolCallID, commitToolName,
 		commitArgsJSON, commitToolCallEncoded, commitCategory, 0,
 	); ok {
 		entries = append(entries, withHistoryModelCallID(evidenceEntry, pending.ModelCallID))
 	}
 
-	conversationID := stream.ConversationID
 	committed := false
 
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	if stream.CheckpointConversation == nil {
 		stream.mu.Unlock()
 		return fmt.Errorf("checkpoint conversation not initialized for subagent handoff")

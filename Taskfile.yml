@@ -505,6 +505,13 @@ tasks:
       - go test -race ./...
       - go vet ./...
 
+  test:select:
+    summary: 按场景显式选测：task test:select -- --list | --scenario <名称>（可重复）| --preview
+    desc: 只运行显式选择的场景；--preview 只打印计划；无命中/跳过/环境受阻/失败均不报通过。详见 docs/testing.md
+    silent: true
+    cmds:
+      - node scripts/test-scenarios.mjs {{.CLI_ARGS}}
+
   release:verify:assets:
     summary: 验证当前版本发布资产是否齐全
     preconditions:

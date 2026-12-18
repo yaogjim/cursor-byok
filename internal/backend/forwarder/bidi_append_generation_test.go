@@ -27,7 +27,10 @@ type r17ProviderFunc func(call int, ctx context.Context, req modeladapter.Stream
 type r17Harness struct {
 	service *Service
 	store   *ConversationFileStore
-	calls   atomic.Int32
+	// historyDir 是 store 使用的临时历史目录；reopenStore 用它构造全新的文件存储实例，
+	// 以便从磁盘读回而不是读同一个实例的内存状态。
+	historyDir string
+	calls      atomic.Int32
 
 	mu      sync.Mutex
 	handler r17ProviderFunc
@@ -35,7 +38,10 @@ type r17Harness struct {
 
 func newR17Harness(t *testing.T) *r17Harness {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// Windows 以 USERPROFILE 解析用户目录；两者都指向临时目录，避免任何路径落到真实环境。
+	t.Setenv("USERPROFILE", home)
 	harness := &r17Harness{}
 	gateway := &DefaultProviderGateway{router: providerGatewayTestRouter{
 		stream: func(ctx context.Context, req modeladapter.StreamRequest, sink func(modeladapter.ModelEvent) error) error {
@@ -49,7 +55,8 @@ func newR17Harness(t *testing.T) *r17Harness {
 			return handler(call, ctx, req, sink)
 		},
 	}}
-	store := NewConversationFileStore(t.TempDir())
+	harness.historyDir = t.TempDir()
+	store := NewConversationFileStore(harness.historyDir)
 	projector := NewHistoryProjector()
 	service := newServiceWithDependencies(
 		store, projector,
@@ -64,6 +71,11 @@ func newR17Harness(t *testing.T) *r17Harness {
 		harness.mu.Unlock()
 	})
 	return harness
+}
+
+// reopenStore 返回指向同一历史目录的全新文件存储实例，用于验证真实落盘内容。
+func (h *r17Harness) reopenStore() *ConversationFileStore {
+	return NewConversationFileStore(h.historyDir)
 }
 
 func (h *r17Harness) setHandler(handler r17ProviderFunc) {
@@ -1116,8 +1128,8 @@ func TestR17RetiredPendingTombstonesIgnoreOlderGenerationReceiptsWithBound(t *te
 	stream.mu.Lock()
 	_, execRecordPresent := stream.PendingExecs["exec-old"]
 	_, interactionRecordPresent := stream.PendingInteractions["20"]
-	execTombstones := len(stream.RetiredPendingExecTombstones.set)
-	interactionTombstones := len(stream.RetiredPendingInteractionTombstones.set)
+	execTombstones := stream.RetiredPendingExecTombstones.recordCount()
+	interactionTombstones := stream.RetiredPendingInteractionTombstones.recordCount()
 	stream.mu.Unlock()
 	if execRecordPresent || interactionRecordPresent {
 		t.Fatalf("old pending records were not pruned: exec=%v interaction=%v", execRecordPresent, interactionRecordPresent)
@@ -1166,17 +1178,23 @@ func TestR17RetiredPendingTombstonesIgnoreOlderGenerationReceiptsWithBound(t *te
 		}
 	}
 	stream.mu.Lock()
-	execSetLen := len(stream.RetiredPendingExecTombstones.set)
-	execOrderLen := len(stream.RetiredPendingExecTombstones.order)
-	interactionSetLen := len(stream.RetiredPendingInteractionTombstones.set)
-	interactionOrderLen := len(stream.RetiredPendingInteractionTombstones.order)
+	execRecords := stream.RetiredPendingExecTombstones.recordCount()
+	execIDIndex := len(stream.RetiredPendingExecTombstones.byID)
+	interactionRecords := stream.RetiredPendingInteractionTombstones.recordCount()
+	interactionIDIndex := len(stream.RetiredPendingInteractionTombstones.byID)
+	interactionRanges := stream.RetiredPendingInteractionTombstones.rangeCount()
 	stream.mu.Unlock()
-	if execSetLen != pendingRetiredTombstoneLimit || execOrderLen != pendingRetiredTombstoneLimit {
-		t.Fatalf("exec tombstone bound = (set %d, order %d), want %d", execSetLen, execOrderLen, pendingRetiredTombstoneLimit)
+	// 每个退役工具只占一条记录：148 个工具回收后恰好保留 128 条，而不是按 key 数折半。
+	if execRecords != pendingRetiredTombstoneLimit || execIDIndex != pendingRetiredTombstoneLimit {
+		t.Fatalf("exec tombstone bound = (records %d, id index %d), want %d", execRecords, execIDIndex, pendingRetiredTombstoneLimit)
 	}
-	if interactionSetLen != pendingRetiredTombstoneLimit || interactionOrderLen != pendingRetiredTombstoneLimit {
-		t.Fatalf("interaction tombstone bound = (set %d, order %d), want %d",
-			interactionSetLen, interactionOrderLen, pendingRetiredTombstoneLimit)
+	if interactionRecords != pendingRetiredTombstoneLimit || interactionIDIndex != pendingRetiredTombstoneLimit {
+		t.Fatalf("interaction tombstone bound = (records %d, id index %d), want %d",
+			interactionRecords, interactionIDIndex, pendingRetiredTombstoneLimit)
+	}
+	// 淘汰了两段互不相邻的编号：开头的 {20} 与 [10000,10019]，区间不会跨越空洞合并。
+	if interactionRanges != 2 {
+		t.Fatalf("evicted interaction ids should be summarized as two exact ranges, got %d", interactionRanges)
 	}
 	newestExec := fmt.Sprintf("exec-bound-%03d", pendingRetiredTombstoneLimit+19)
 	newestInteractionID := interactionBaseID + pendingRetiredTombstoneLimit + 19
@@ -1191,8 +1209,16 @@ func TestR17RetiredPendingTombstonesIgnoreOlderGenerationReceiptsWithBound(t *te
 	if stalePendingInteractionExists(&agentv1.InteractionResponse{Id: 0}, stream) {
 		t.Fatal("non-numeric interaction id 0 should not match a tombstone")
 	}
-	if stalePendingInteractionExists(&agentv1.InteractionResponse{Id: uint32(evictedInteractionID)}, stream) {
-		t.Fatalf("oldest interaction tombstone Id=%d should have been evicted at capacity bound", evictedInteractionID)
+	// 被淘汰的记录不再有逐条证据，但它们是本流确证退役过的连续编号，由精确区间摘要继续识别。
+	if !stalePendingInteractionExists(&agentv1.InteractionResponse{Id: uint32(evictedInteractionID)}, stream) {
+		t.Fatalf("evicted interaction Id=%d should still be recognized by the exact range summary", evictedInteractionID)
+	}
+	// 区间不跨越空洞：紧邻区间之外、从未退役的编号不能被判为旧回执。
+	if stalePendingInteractionExists(&agentv1.InteractionResponse{Id: uint32(interactionBaseID - 1)}, stream) {
+		t.Fatal("range summary leaked below the first retired id")
+	}
+	if stalePendingInteractionExists(&agentv1.InteractionResponse{Id: uint32(interactionBaseID + pendingRetiredTombstoneLimit + 20)}, stream) {
+		t.Fatal("range summary leaked above the last retired id")
 	}
 	if !stalePendingInteractionExists(&agentv1.InteractionResponse{Id: uint32(oldestInteractionID)}, stream) {
 		t.Fatalf("first retained interaction tombstone Id=%d should be retained", oldestInteractionID)

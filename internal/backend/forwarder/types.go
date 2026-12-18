@@ -165,14 +165,24 @@ type ActiveStream struct {
 	ThinkingEffort         string
 	SubagentModelOverrides map[string]runtimecore.SubagentModelOverrideSelection
 
-	CurrentModelCallID                          string
-	Generation                                  uint64
-	ProviderActive                              bool
-	ProviderCancel                              func()
-	ProviderPassCount                           int
-	ToolInvocationCount                         int
-	ActorMailbox                                chan streamCommandEnvelope
-	ActorDone                                   chan struct{}
+	CurrentModelCallID string
+	Generation         uint64
+	// bindingRevision 在已有流被 OpenStream 重新选中并刷新时递增；恢复路径捕获目标时
+	// 固定该边界，只读校验期间若流被新轮重新绑定则拒绝覆盖，不依赖易失的先后检查。
+	bindingRevision uint64
+	// Detached 仅在本对象从 broker 注册表移除时于双锁内不可逆地置 true；
+	// 退役对象不得再发布事件、提交终态/历史或重建 actor。
+	Detached            bool
+	ProviderActive      bool
+	ProviderCancel      func()
+	ProviderPassCount   int
+	ToolInvocationCount int
+	ActorMailbox        chan streamCommandEnvelope
+	ActorDone           chan struct{}
+	// ActorCommandActive/ActorCommandGeneration 记录 actor 正在执行的命令所属代次，
+	// 仅由 actor 在 stream.mu 下设置与清除；写入类原语在同一临界区内据此拒绝已被换代的旧命令。
+	ActorCommandActive                          bool
+	ActorCommandGeneration                      uint64
 	Phase                                       TurnPhase
 	PendingProviderAction                       providerAction
 	PendingProviderCompletion                   *pendingTurnCompletion
@@ -216,13 +226,16 @@ type ActiveStream struct {
 	ContinuationDeadline           time.Time
 	ContinuationAbortReason        string
 	// ContinuationPrompt 记录一次性续写操作指令绑定的轮次、编号与 provider pass；终态时清空。
-	ContinuationPrompt          streamContinuationPromptBinding
-	PendingCompaction           *PendingCompaction
-	OverflowRecoveryAttempted   bool
-	PendingCheckpointBlobWrites map[uint32]string
-	ConfirmedCheckpointBlobs    map[string]struct{}
-	NextCheckpointBlobRequestID uint32
-	PendingCheckpoint           *pendingCheckpointPublish
+	ContinuationPrompt streamContinuationPromptBinding
+	PendingCompaction  *PendingCompaction
+	// CompactionStartFailureClaimed 标记本代压缩摘要启动失败已认领收口：
+	// 仅随新 generation 初始化为 false，认领后阻塞新的压缩/provider 工作，避免同代替换窗口二次失败或复活。
+	CompactionStartFailureClaimed bool
+	OverflowRecoveryAttempted     bool
+	PendingCheckpointBlobWrites   map[uint32]string
+	ConfirmedCheckpointBlobs      map[string]struct{}
+	NextCheckpointBlobRequestID   uint32
+	PendingCheckpoint             *pendingCheckpointPublish
 
 	Backlog                       []StreamEvent
 	Subscribers                   map[string]*StreamSubscriber
@@ -232,10 +245,13 @@ type ActiveStream struct {
 	PendingExecGenerations        map[string]uint64
 	PendingInteractions           map[string]runtimecore.PendingInteraction
 	PendingInteractionGenerations map[string]uint64
-	// RetiredPending*Tombstones 保存已回收代次的有限数量标识，
+	// PendingSwitchModeCommits 保存同一 pending SwitchMode 首次有效响应固定的整批提交；
+	// 键为 InteractionID，生命周期随 pending（换代/删除/成功提交清理），仅用于同进程失败重试。
+	PendingSwitchModeCommits map[string]pendingSwitchModeCommit
+	// RetiredPending*Tombstones 按“每个退役工具一条记录”保存已回收代次的标识（见 retired_pending_ledger.go），
 	// 让迟到回执继续保持静默忽略语义，同时避免跨轮无限累积。
-	RetiredPendingExecTombstones        pendingIDTombstones
-	RetiredPendingInteractionTombstones pendingIDTombstones
+	RetiredPendingExecTombstones        retiredPendingLedger
+	RetiredPendingInteractionTombstones retiredPendingLedger
 	PartialToolCallIDs                  map[string]struct{}
 	PatchEditQueues                     map[string][]queuedPatchEditOperation
 	MCPToolServers                      map[string]string
@@ -243,15 +259,60 @@ type ActiveStream struct {
 	TerminalsFolder                     string
 	RequestFileContents                 map[string]string
 	RecentCompletedExecs                map[uint32]time.Time
-	BackgroundShells                    map[string]*BackgroundShellState
-	BackgroundShellsByMessageID         map[uint32]string
-	BackgroundShellsByExecID            map[string]string
-	BackgroundShellActions              map[string]time.Time
-	TerminalCleanupTimer                *time.Timer
-	TerminalCleanupSeq                  atomic.Uint64
+	// RecentCompletedExecIdentities 与 RecentCompletedExecs 并行保存真实 pending 完成时的 canonical 身份，
+	// 只用于证明“同编号近期完成”是否来自同一后台工具；生命周期与完成 map 相同。
+	RecentCompletedExecIdentities map[uint32]completedExecIdentity
+	BackgroundShells              map[string]*BackgroundShellState
+	BackgroundShellsByMessageID   map[uint32]string
+	BackgroundShellsByExecID      map[string]string
+	BackgroundShellActions        map[string]time.Time
+	TerminalCleanupTimer          *time.Timer
+	TerminalCleanupSeq            atomic.Uint64
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+// switchModePendingIdentity 记录准备 SwitchMode 提交时从当前 pending 捕获的完整身份，
+// 用于冲突重传与提交锁内复核“仍是同一 pending”。
+type switchModePendingIdentity struct {
+	InteractionID            string
+	ProviderPass             int
+	ModelCallID              string
+	ToolCallID               string
+	ArgsJSON                 string
+	InteractionKind          string
+	ReasoningContent         string
+	ReasoningSignature       string
+	ReasoningSignatureSource string
+	OpenedAt                 time.Time
+}
+
+// pendingSwitchModeCommit 是同一 SwitchMode pending 首次有效响应固定下来的目标/结果与整批条目。
+// Entries 与 ToolCall 在保存和读取时都深拷贝，重试复用不重新计算。
+type pendingSwitchModeCommit struct {
+	Generation     uint64
+	ConversationID string
+	RequestID      string
+	TurnSeq        int64
+	Approved       bool
+	TargetMode     agentv1.AgentMode
+	TargetAlias    string
+	OriginalMode   agentv1.AgentMode
+	ResultText     string
+	ToolCallID     string
+	ModelCallID    string
+	Identity       switchModePendingIdentity
+	Entries        []HistoryEntry
+	ToolCall       *agentv1.ToolCall
+}
+
+// completedExecIdentity 是 markExecCompleted 从真实 pending 捕获的完成身份，不从回执输入构造。
+type completedExecIdentity struct {
+	ExecID      string
+	ToolCallID  string
+	Generation  uint64
+	CompletedAt time.Time
 }
 
 type BackgroundShellState struct {
@@ -305,44 +366,6 @@ type checkpointTerminalAction struct {
 	ErrorCategory             string
 	ModelCallID               string
 	RequestID                 string
-}
-
-// pendingRetiredTombstoneLimit 限定 exec/interaction 各自保留的过期标识条目数上限。
-const pendingRetiredTombstoneLimit = 128
-
-// pendingIDTombstones 是按插入顺序淘汰的有界集合，仅保存标识字符串。
-type pendingIDTombstones struct {
-	order []string
-	set   map[string]struct{}
-}
-
-func (t *pendingIDTombstones) add(key string) {
-	key = strings.TrimSpace(key)
-	if t == nil || key == "" {
-		return
-	}
-	if t.set == nil {
-		t.set = make(map[string]struct{})
-	}
-	if _, exists := t.set[key]; exists {
-		return
-	}
-	if len(t.order) >= pendingRetiredTombstoneLimit {
-		oldest := t.order[0]
-		delete(t.set, oldest)
-		copy(t.order, t.order[1:])
-		t.order = t.order[:len(t.order)-1]
-	}
-	t.order = append(t.order, key)
-	t.set[key] = struct{}{}
-}
-
-func (t *pendingIDTombstones) contains(key string) bool {
-	if t == nil || len(t.set) == 0 {
-		return false
-	}
-	_, exists := t.set[strings.TrimSpace(key)]
-	return exists
 }
 
 type pendingCheckpointPublish struct {
@@ -699,6 +722,14 @@ type InboundIntent struct {
 	// 让 handler 在写入流状态前把“代次校验 + 状态写入”放在同一个 stream.mu 临界区内。
 	streamGeneration      uint64
 	streamGenerationBound bool
+	// expectedStream 由 actor 出队注入，代表该 intent 选中的源流对象；
+	// 即便同 request_id 已重建新对象，旧 intent 也不能按 request_id 重查后写入新对象。
+	expectedStream *ActiveStream
+	// execRecovery* 由 exec_result 首次目标选择固定并随生产 actor 命令传递；
+	// 绑定 handler 的迟到恢复只沿可信快照精确恢复，不重新查询 broker 或采用替代流。
+	execRecoverySnapshot subagentRecoverySnapshot
+	execRecoveryCaptured bool
+	execRecoveryErr      error
 }
 
 // markPersisted 通知序号账本本条 intent 已经越过落盘点，并带回真实 turn 序号；未注入回调时为空操作。

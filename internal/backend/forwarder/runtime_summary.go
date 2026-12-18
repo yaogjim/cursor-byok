@@ -145,18 +145,33 @@ func (service *Service) syncConversationRecord(conversationID string, conversati
 }
 
 func (service *Service) syncSummaryCarryForward(_ string, requestID string, modelCallID string) error {
+	return service.syncSummaryCarryForwardAtSource(nil, streamSource{}, requestID, modelCallID)
+}
+
+// syncSummaryCarryForwardAtSource 在同一 stream.mu 临界区内完成代次校验与会话快照，
+// 旧代命令不得把换代后的会话写入摘要携带状态。stream 为空时按 requestID 查找活动流。
+func (service *Service) syncSummaryCarryForwardAtSource(stream *ActiveStream, source streamSource, requestID string, modelCallID string) error {
 	if service == nil || strings.TrimSpace(requestID) == "" || strings.TrimSpace(modelCallID) == "" {
 		return nil
 	}
-	stream, ok := service.broker.Get(requestID)
-	if !ok || stream == nil {
-		return nil
+	target := stream
+	if target == nil {
+		got, ok := service.broker.Get(requestID)
+		if !ok || got == nil {
+			return nil
+		}
+		target = got
 	}
-	conversation, _, _, err := service.snapshotCheckpointConversation(stream)
-	if err != nil {
-		return err
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	if sourceRejectsLocked(target, source) {
+		return errStreamSourceSuperseded
 	}
-	return service.syncSummarySnapshot(stream, conversation, requestID, modelCallID)
+	if target.CheckpointConversation == nil {
+		return fmt.Errorf("checkpoint conversation is not initialized")
+	}
+	conversation := cloneConversationFile(target.CheckpointConversation)
+	return service.syncSummarySnapshot(target, conversation, requestID, modelCallID)
 }
 
 func (service *Service) syncSummarySnapshot(stream *ActiveStream, conversation *ConversationFile, requestID string, modelCallID string) error {

@@ -126,9 +126,17 @@ func markShellRecoveryScheduled(stream *ActiveStream, execID string) (runtimecor
 	return current, true
 }
 
+// recoverShellWithoutTerminalIfNeeded 保留给旧测试的兼容包装器。
 func (service *Service) recoverShellWithoutTerminalIfNeeded(stream *ActiveStream, execID string, messageID uint32, reason string) error {
+	return service.recoverShellWithoutTerminalIfNeededAtSource(stream, handlerSourceForStream(stream), execID, messageID, reason)
+}
+
+func (service *Service) recoverShellWithoutTerminalIfNeededAtSource(stream *ActiveStream, source streamSource, execID string, messageID uint32, reason string) error {
 	if stream == nil || strings.TrimSpace(execID) == "" {
 		return nil
+	}
+	if !source.bound || failIfSourceSuperseded(stream, source) != nil {
+		return errStreamSourceSuperseded
 	}
 	current, status, found := snapshotPendingExecWithStatus(stream, execID)
 	if !found || current.MessageID != messageID || strings.TrimSpace(current.ExecKind) != "shell" || isTerminalStreamStatus(status) {
@@ -141,19 +149,33 @@ func (service *Service) recoverShellWithoutTerminalIfNeeded(stream *ActiveStream
 	if reason == shellRecoveryReasonForegroundDeadline && !current.ShellForegroundDeadline.IsZero() && time.Now().UTC().Before(current.ShellForegroundDeadline) {
 		return nil
 	}
-	return service.recoverShellWithoutTerminal(stream, current, reason)
+	return service.recoverShellWithoutTerminalAtSource(stream, source, current, reason)
 }
 
+// recoverShellWithoutTerminal 保留给旧测试的兼容包装器。
 func (service *Service) recoverShellWithoutTerminal(stream *ActiveStream, pending runtimecore.PendingExec, reason string) error {
+	return service.recoverShellWithoutTerminalAtSource(stream, handlerSourceForStream(stream), pending, reason)
+}
+
+func (service *Service) recoverShellWithoutTerminalAtSource(stream *ActiveStream, source streamSource, pending runtimecore.PendingExec, reason string) error {
 	if stream == nil {
 		return nil
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
+	requestID, conversationID, turnSeq, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	pending.ShellRecoveryScheduled = true
-	markExecCompleted(stream, pending)
+	if !markExecCompletedAtSource(stream, source, pending) {
+		return errStreamSourceSuperseded
+	}
 	resultPayload := buildSyntheticShellResultPayload(pending, reason)
 	log.Printf(
 		"forwarder synthetic shell recovery request_id=%s tool_call_id=%s message_id=%d exec_id=%s reason=%s stream_state=%s",
-		strings.TrimSpace(stream.RequestID),
+		strings.TrimSpace(requestID),
 		strings.TrimSpace(pending.ToolCallID),
 		pending.MessageID,
 		strings.TrimSpace(pending.ExecID),
@@ -164,11 +186,11 @@ func (service *Service) recoverShellWithoutTerminal(stream *ActiveStream, pendin
 	if strings.TrimSpace(reason) == shellRecoveryReasonTransportClosed {
 		hint = executionEvidenceHintTransportClosed
 	}
-	if err := service.appendToolResultWithEvidence(stream, pending.ToolCallID, deriveToolNameFromPendingExec(pending), pending.ArgsJSON, resultPayload, pending.ReasoningContent, nil, pending.ModelCallID, hint, ""); err != nil {
+	if err := service.appendToolResultWithEvidenceAtSource(stream, source, pending.ToolCallID, deriveToolNameFromPendingExec(pending), pending.ArgsJSON, resultPayload, pending.ReasoningContent, nil, pending.ModelCallID, hint, ""); err != nil {
 		return err
 	}
-	if _, err := service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-		newMetadataEntry(stream.TurnSeq, stream.RequestID, "shell_stream_stalled", map[string]any{
+	if _, err := service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
+		newMetadataEntry(turnSeq, requestID, "shell_stream_stalled", map[string]any{
 			"tool_call_id":             pending.ToolCallID,
 			"message_id":               pending.MessageID,
 			"exec_id":                  pending.ExecID,
@@ -188,16 +210,16 @@ func (service *Service) recoverShellWithoutTerminal(stream *ActiveStream, pendin
 	}); err != nil {
 		return err
 	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, pending.ModelCallID); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, pending.ModelCallID); err != nil {
 		return err
 	}
-	if err := service.publishToolCallCompleted(stream.RequestID, pending.ToolCallID, pending.ModelCallID, nil); err != nil {
+	if err := service.publishToolCallCompletedAtSource(stream, source, pending.ToolCallID, pending.ModelCallID, nil); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.reconcileStream(stream)
+	return service.reconcileStreamAtSource(stream, source)
 }
 
 func buildSyntheticShellResultPayload(pending runtimecore.PendingExec, reason string) string {

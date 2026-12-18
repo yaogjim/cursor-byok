@@ -1166,3 +1166,122 @@ func countKind(entries []HistoryEntry, kind string) int {
 	}
 	return count
 }
+
+// R17：子任务结果已 prepare 后若同 request_id 换代，旧代提交必须拒绝；
+// 当前代则正常提交父历史并推进 run 状态。
+func TestR17SubagentPreparedThenGenerationSwitchControlsParentCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		switchGeneration bool
+	}{
+		{name: "stale source rejected", switchGeneration: true},
+		{name: "current generation commits", switchGeneration: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newR17Harness(t)
+			const (
+				requestID         = "req-r17-subagent-generation"
+				oldConversationID = "conv-r17-subagent-old"
+				newConversationID = "conv-r17-subagent-new"
+				runID             = "run-r17-subagent-generation"
+			)
+			if _, err := harness.store.CreateConversation(oldConversationID, agentv1.AgentMode_AGENT_MODE_AGENT, "", "", oldConversationID); err != nil {
+				t.Fatalf("CreateConversation(old) error = %v", err)
+			}
+			oldConversation, err := harness.store.LoadConversation(oldConversationID)
+			if err != nil || oldConversation == nil {
+				t.Fatalf("LoadConversation(old) error = %v record=%v", err, oldConversation)
+			}
+			stream, oldGeneration := openR17SourceStream(t, harness, requestID, oldConversationID)
+			stream.mu.Lock()
+			stream.CheckpointConversation = oldConversation
+			stream.mu.Unlock()
+
+			pending := makeTestPendingExec(runID)
+			pending.ToolCallID = "tc-r17-subagent-generation"
+			pending.ModelCallID = "call-old"
+			runRecord, err := harness.service.subagentRuns.CreateRun(SubagentIdentity{
+				SubagentRunID:        runID,
+				ParentConversationID: oldConversationID,
+				ParentRequestID:      requestID,
+				ParentToolCallID:     pending.ToolCallID,
+				ParentModelCallID:    pending.ModelCallID,
+				ParentTurnSeq:        1,
+			})
+			if err != nil {
+				t.Fatalf("CreateRun() error = %v", err)
+			}
+			const resultPayload = "prepared subagent result"
+			resultDigest := computeSubagentStringDigest(resultPayload)
+			prepared, err := harness.service.subagentRuns.PrepareTerminal(runID, runRecord.Version, &SubagentResultEnvelope{
+				SubagentRunID:     runID,
+				TerminalCategory:  SubagentTerminalSucceeded,
+				TerminalAt:        time.Now().UTC(),
+				ResultDigest:      resultDigest,
+				ToolResultPayload: resultPayload,
+				ToolName:          deriveToolNameFromPendingExec(pending),
+				ArgsJSON:          append([]byte(nil), pending.ArgsJSON...),
+				ParentCommitKey:   computeSubagentParentCommitKey(runID, pending.ToolCallID, resultDigest),
+			})
+			if err != nil || prepared == nil || prepared.Status != SubagentRunTerminalPrepared {
+				t.Fatalf("PrepareTerminal() error = %v record=%v", err, prepared)
+			}
+
+			if tc.switchGeneration {
+				supersedeStream(t, harness, stream, requestID, newConversationID, oldGeneration)
+			} else if !beginActorCommand(stream, oldGeneration) {
+				t.Fatal("beginActorCommand(old generation) = false")
+			} else {
+				t.Cleanup(func() { endActorCommand(stream) })
+			}
+
+			err = harness.service.appendSubagentToolResultIdempotent(stream, pending, pending.ToolCallID, resultPayload, nil, SubagentTerminalSucceeded)
+			store := harness.reopenStore()
+			if tc.switchGeneration {
+				if !errors.Is(err, errStreamSourceSuperseded) {
+					t.Fatalf("stale appendSubagentToolResultIdempotent() error = %v, want errStreamSourceSuperseded", err)
+				}
+				oldAfter, loadErr := store.LoadConversation(oldConversationID)
+				if loadErr != nil || oldAfter == nil {
+					t.Fatalf("LoadConversation(old) after stale commit error = %v record=%v", loadErr, oldAfter)
+				}
+				if got := countKind(oldAfter.Entries, "tool_result"); got != 0 {
+					t.Fatalf("old parent tool_result entries after stale commit = %d, want 0", got)
+				}
+				newAfter, loadErr := store.LoadConversation(newConversationID)
+				if loadErr != nil {
+					t.Fatalf("LoadConversation(new) error = %v", loadErr)
+				}
+				if newAfter != nil && countKind(newAfter.Entries, "tool_result") != 0 {
+					t.Fatalf("new parent tool_result entries after stale commit = %d, want 0", countKind(newAfter.Entries, "tool_result"))
+				}
+				stream.mu.Lock()
+				streamEntries := cloneHistoryEntries(stream.CheckpointConversation.Entries)
+				stream.mu.Unlock()
+				if got := countKind(streamEntries, "tool_result"); got != 0 {
+					t.Fatalf("stream tool_result entries after stale commit = %d, want 0", got)
+				}
+				after, loadErr := harness.service.subagentRuns.LoadRun(runID)
+				if loadErr != nil || after == nil || after.Status != SubagentRunTerminalPrepared {
+					t.Fatalf("stale commit changed run status: record=%v err=%v", after, loadErr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("current appendSubagentToolResultIdempotent() error = %v", err)
+			}
+			oldAfter, loadErr := store.LoadConversation(oldConversationID)
+			if loadErr != nil || oldAfter == nil {
+				t.Fatalf("LoadConversation(old) after commit error = %v record=%v", loadErr, oldAfter)
+			}
+			if got := countKind(oldAfter.Entries, "tool_result"); got != 1 {
+				t.Fatalf("old parent tool_result entries after current commit = %d, want 1", got)
+			}
+			after, loadErr := harness.service.subagentRuns.LoadRun(runID)
+			if loadErr != nil || after == nil || after.Status != SubagentRunParentCommitted {
+				t.Fatalf("current commit run status: record=%v err=%v", after, loadErr)
+			}
+		})
+	}
+}

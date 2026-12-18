@@ -39,9 +39,20 @@ func isHiddenWriteExecKind(kind string) bool {
 	}
 }
 
+// handleWriteToolInvocation 保留给旧测试的兼容包装器。
 func (service *Service) handleWriteToolInvocation(stream *ActiveStream, invocation runtimecore.ToolInvocation) error {
+	return service.handleWriteToolInvocationAtSource(stream, handlerSourceForStream(stream), invocation)
+}
+
+func (service *Service) handleWriteToolInvocationAtSource(stream *ActiveStream, source streamSource, invocation runtimecore.ToolInvocation) error {
 	if stream == nil {
 		return fmt.Errorf("write stream is required")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
+	if err := failIfSourceSuperseded(stream, source); err != nil {
+		return err
 	}
 
 	writeArgs, err := decodeWriteOperationArgs(invocation.ArgsJSON)
@@ -59,32 +70,40 @@ func (service *Service) handleWriteToolInvocation(stream *ActiveStream, invocati
 	invocation.ArgsJSON = visibleArgsJSON
 
 	startedToolCall := buildStartedToolCall(invocation)
+	requestID, conversationID, turnSeq, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	if startedToolCall != nil {
 		historyStartedToolCall := buildStartedWriteHistoryToolCall(writeArgs.Path)
 		toolCallPayload, err := protojson.Marshal(historyStartedToolCall)
 		if err != nil {
 			return err
 		}
-		_, err = service.appendConversationEntries(stream, stream.ConversationID, []HistoryEntry{
-			overlayHistoryReasoningOrigin(withHistoryModelCallID(newToolCallEntryWithProviderMetadata(stream.TurnSeq, stream.RequestID, invocation.CallID, invocation.ToolName, invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, invocation.ReasoningProviderItemID, invocation.ReasoningProviderStatus, invocation.ReasoningProviderSummary, invocation.ProviderItemID, invocation.ProviderCallID, invocation.ProviderStatus, toolCallPayload), invocation.ModelCallID), activeStreamReasoningOrigin(stream)),
+		_, err = service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
+			overlayHistoryReasoningOrigin(withHistoryModelCallID(newToolCallEntryWithProviderMetadata(turnSeq, requestID, invocation.CallID, invocation.ToolName, invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, invocation.ReasoningProviderItemID, invocation.ReasoningProviderStatus, invocation.ReasoningProviderSummary, invocation.ProviderItemID, invocation.ProviderCallID, invocation.ProviderStatus, toolCallPayload), invocation.ModelCallID), activeStreamReasoningOrigin(stream)),
 		})
 		if err != nil {
 			return err
 		}
 	}
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{
+	if err := service.broker.publishAtSource(stream, source, StreamEvent{
 		Message: buildToolCallStartedMessage(invocation.CallID, invocation.ModelCallID, startedToolCall),
 	}); err != nil {
 		return err
 	}
 
-	return service.startHiddenWriteRead(stream, invocation.CallID, invocation.ModelCallID, currentProviderPass(stream), invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, pendingWritePayload{
+	return service.startHiddenWriteRead(stream, source, invocation.CallID, invocation.ModelCallID, currentProviderPass(stream), invocation.ReasoningContent, invocation.ReasoningSignature, invocation.ReasoningSignatureSource, pendingWritePayload{
 		VisibleArgs:  writeArgs,
 		ResolvedPath: resolvedPath,
 	})
 }
 
-func (service *Service) startHiddenWriteRead(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingWritePayload) error {
+func (service *Service) startHiddenWriteRead(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingWritePayload) error {
+	_, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	readArgsJSON, err := json.Marshal(map[string]any{
 		"path": strings.TrimSpace(payload.ResolvedPath),
 	})
@@ -92,7 +111,7 @@ func (service *Service) startHiddenWriteRead(stream *ActiveStream, toolCallID st
 		return err
 	}
 	serverMessage, pendingExec, err := service.execBridge.OpenExec(execbridge.OpenExecContext{
-		ConversationID: stream.ConversationID,
+		ConversationID: conversationID,
 	}, runtimecore.ToolInvocation{
 		CallID:      strings.TrimSpace(toolCallID),
 		ToolName:    "Read",
@@ -100,7 +119,7 @@ func (service *Service) startHiddenWriteRead(stream *ActiveStream, toolCallID st
 		ModelCallID: strings.TrimSpace(modelCallID),
 	})
 	if err != nil {
-		return err
+		return service.finishWriteOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 	pendingArgsJSON, err := payload.MarshalJSON()
 	if err != nil {
@@ -115,15 +134,26 @@ func (service *Service) startHiddenWriteRead(stream *ActiveStream, toolCallID st
 	pendingExec.ExecKind = writeReadExecKind
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	registerPendingExecLocked(stream, pendingExec)
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return service.finishWriteOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+	}
 	stream.mu.Unlock()
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage})
 }
 
-func (service *Service) startHiddenWriteExec(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingWritePayload, beforeContent string) error {
+func (service *Service) startHiddenWriteExec(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingWritePayload, beforeContent string) error {
+	_, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	transportContents := prepareWriteContentsForClient(payload.ResolvedPath, payload.VisibleArgs.Contents)
 	writeArgsJSON, err := json.Marshal(map[string]any{
 		"path":     strings.TrimSpace(payload.ResolvedPath),
@@ -133,7 +163,7 @@ func (service *Service) startHiddenWriteExec(stream *ActiveStream, toolCallID st
 		return err
 	}
 	serverMessage, pendingExec, err := service.execBridge.OpenExec(execbridge.OpenExecContext{
-		ConversationID: stream.ConversationID,
+		ConversationID: conversationID,
 	}, runtimecore.ToolInvocation{
 		CallID:      strings.TrimSpace(toolCallID),
 		ToolName:    "Write",
@@ -141,7 +171,7 @@ func (service *Service) startHiddenWriteExec(stream *ActiveStream, toolCallID st
 		ModelCallID: strings.TrimSpace(modelCallID),
 	})
 	if err != nil {
-		return err
+		return service.finishWriteOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 	payload.BeforeContent = beforeContent
 	payload.AfterContent = payload.VisibleArgs.Contents
@@ -158,15 +188,26 @@ func (service *Service) startHiddenWriteExec(stream *ActiveStream, toolCallID st
 	pendingExec.ExecKind = writeWriteExecKind
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	registerPendingExecLocked(stream, pendingExec)
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return service.finishWriteOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+	}
 	stream.mu.Unlock()
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage})
 }
 
-func (service *Service) startHiddenWritePostRead(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingWritePayload) error {
+func (service *Service) startHiddenWritePostRead(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, reasoningSignature string, reasoningSignatureSource string, payload pendingWritePayload) error {
+	_, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
+	}
 	readArgsJSON, err := json.Marshal(map[string]any{
 		"path": strings.TrimSpace(payload.ResolvedPath),
 	})
@@ -174,7 +215,7 @@ func (service *Service) startHiddenWritePostRead(stream *ActiveStream, toolCallI
 		return err
 	}
 	serverMessage, pendingExec, err := service.execBridge.OpenExec(execbridge.OpenExecContext{
-		ConversationID: stream.ConversationID,
+		ConversationID: conversationID,
 	}, runtimecore.ToolInvocation{
 		CallID:      strings.TrimSpace(toolCallID),
 		ToolName:    "Read",
@@ -182,7 +223,7 @@ func (service *Service) startHiddenWritePostRead(stream *ActiveStream, toolCallI
 		ModelCallID: strings.TrimSpace(modelCallID),
 	})
 	if err != nil {
-		return err
+		return service.finishWriteOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, err.Error()))
 	}
 	pendingArgsJSON, err := payload.MarshalJSON()
 	if err != nil {
@@ -197,17 +238,32 @@ func (service *Service) startHiddenWritePostRead(stream *ActiveStream, toolCallI
 	pendingExec.ExecKind = writePostReadExecKind
 	pendingExec.ArgsJSON = pendingArgsJSON
 	stream.mu.Lock()
-	registerPendingExecLocked(stream, pendingExec)
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if err := reservePendingExecLocked(stream, pendingExec); err != nil {
+		stream.mu.Unlock()
+		return service.finishWriteOperation(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), providerPass, reasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, err.Error()))
+	}
 	stream.mu.Unlock()
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.broker.Publish(stream.RequestID, StreamEvent{Message: serverMessage})
+	return service.broker.publishAtSource(stream, source, StreamEvent{Message: serverMessage})
 }
 
+// handleHiddenWriteExecResult 保留给旧测试的兼容包装器。
 func (service *Service) handleHiddenWriteExecResult(stream *ActiveStream, pending runtimecore.PendingExec, message *agentv1.ExecClientMessage) error {
+	return service.handleHiddenWriteExecResultAtSource(stream, handlerSourceForStream(stream), pending, message)
+}
+
+func (service *Service) handleHiddenWriteExecResultAtSource(stream *ActiveStream, source streamSource, pending runtimecore.PendingExec, message *agentv1.ExecClientMessage) error {
 	if stream == nil || message == nil {
 		return fmt.Errorf("write exec result requires stream and message")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
 	}
 	payload, err := decodePendingWritePayload(pending.ArgsJSON)
 	if err != nil {
@@ -216,26 +272,30 @@ func (service *Service) handleHiddenWriteExecResult(stream *ActiveStream, pendin
 
 	switch strings.TrimSpace(pending.ExecKind) {
 	case writeReadExecKind:
-		markExecCompleted(stream, pending)
+		if !markExecCompletedAtSource(stream, source, pending) {
+			return errStreamSourceSuperseded
+		}
 		readResult := message.GetReadResult()
 		if readResult == nil {
-			return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, "write read result missing"))
+			return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, "write read result missing"))
 		}
 		switch readResult.GetResult().(type) {
 		case *agentv1.ReadResult_FileNotFound:
-			return service.startHiddenWriteExec(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload, "")
+			return service.startHiddenWriteExec(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload, "")
 		default:
 			content, ok := extractReadContentForEdit(readResult)
 			if !ok {
-				return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditResultFromReadResult(payload.ResolvedPath, readResult))
+				return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditResultFromReadResult(payload.ResolvedPath, readResult))
 			}
-			return service.startHiddenWriteExec(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload, content)
+			return service.startHiddenWriteExec(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload, content)
 		}
 	case writeWriteExecKind:
-		markExecCompleted(stream, pending)
+		if !markExecCompletedAtSource(stream, source, pending) {
+			return errStreamSourceSuperseded
+		}
 		writeResult := message.GetWriteResult()
 		if writeResult == nil {
-			return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, "write result missing"))
+			return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, "write result missing"))
 		}
 		switch item := writeResult.GetResult().(type) {
 		case *agentv1.WriteResult_Success:
@@ -244,34 +304,44 @@ func (service *Service) handleHiddenWriteExecResult(stream *ActiveStream, pendin
 				payload.AfterContent, _ = reconcilePostWriteObservedContent(payload.AfterContent, item.Success.GetFileContentAfterWrite())
 			}
 			payload.VisibleArgs.Path = payload.ResolvedPath
-			return service.startHiddenWritePostRead(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload)
+			return service.startHiddenWritePostRead(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, pending.ReasoningSignature, pending.ReasoningSignatureSource, payload)
 		default:
-			return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditResultFromWriteResult(payload.ResolvedPath, writeResult))
+			return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditResultFromWriteResult(payload.ResolvedPath, writeResult))
 		}
 	case writePostReadExecKind:
-		markExecCompleted(stream, pending)
+		if !markExecCompletedAtSource(stream, source, pending) {
+			return errStreamSourceSuperseded
+		}
 		writeArgs := payload.VisibleArgs
 		writeArgs.Path = firstNonEmpty(strings.TrimSpace(payload.ResolvedPath), strings.TrimSpace(writeArgs.Path))
 		readResult := message.GetReadResult()
 		if readResult == nil {
-			return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, writeArgs, buildSuccessfulWriteResult(writeArgs.Path, payload.BeforeContent, payload.AfterContent))
+			return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, writeArgs, buildSuccessfulWriteResult(writeArgs.Path, payload.BeforeContent, payload.AfterContent))
 		}
 		if content, ok := extractReadContentForEdit(readResult); ok {
 			if success := readResult.GetSuccess(); success != nil {
 				writeArgs.Path = firstNonEmpty(strings.TrimSpace(success.GetPath()), writeArgs.Path)
 			}
 			finalAfterContent, _ := reconcilePostWriteObservedContent(payload.AfterContent, content)
-			return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, writeArgs, buildSuccessfulWriteResult(writeArgs.Path, payload.BeforeContent, finalAfterContent))
+			return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, writeArgs, buildSuccessfulWriteResult(writeArgs.Path, payload.BeforeContent, finalAfterContent))
 		}
-		return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, writeArgs, buildSuccessfulWriteResult(writeArgs.Path, payload.BeforeContent, payload.AfterContent))
+		return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, writeArgs, buildSuccessfulWriteResult(writeArgs.Path, payload.BeforeContent, payload.AfterContent))
 	default:
 		return fmt.Errorf("unsupported hidden write exec kind: %s", pending.ExecKind)
 	}
 }
 
+// handleHiddenWriteExecControl 保留给旧测试的兼容包装器。
 func (service *Service) handleHiddenWriteExecControl(stream *ActiveStream, pending runtimecore.PendingExec, message *agentv1.ExecClientControlMessage) error {
+	return service.handleHiddenWriteExecControlAtSource(stream, handlerSourceForStream(stream), pending, message)
+}
+
+func (service *Service) handleHiddenWriteExecControlAtSource(stream *ActiveStream, source streamSource, pending runtimecore.PendingExec, message *agentv1.ExecClientControlMessage) error {
 	if stream == nil || message == nil {
 		return fmt.Errorf("write exec control requires stream and message")
+	}
+	if !source.bound {
+		return errStreamSourceSuperseded
 	}
 	if _, ok := message.GetMessage().(*agentv1.ExecClientControlMessage_Heartbeat); ok {
 		return nil
@@ -283,16 +353,22 @@ func (service *Service) handleHiddenWriteExecControl(stream *ActiveStream, pendi
 	if err != nil {
 		return err
 	}
-	markExecCompleted(stream, pending)
-	if strings.TrimSpace(pending.ExecKind) == writePostReadExecKind {
-		return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildSuccessfulWriteResult(payload.ResolvedPath, payload.BeforeContent, payload.AfterContent))
+	if !markExecCompletedAtSource(stream, source, pending) {
+		return errStreamSourceSuperseded
 	}
-	return service.finishWriteOperation(stream, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, hiddenWriteControlError(message)))
+	if strings.TrimSpace(pending.ExecKind) == writePostReadExecKind {
+		return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildSuccessfulWriteResult(payload.ResolvedPath, payload.BeforeContent, payload.AfterContent))
+	}
+	return service.finishWriteOperation(stream, source, pending.ToolCallID, pending.ModelCallID, pending.ProviderPass, pending.ReasoningContent, payload.VisibleArgs, buildEditErrorResult(payload.ResolvedPath, hiddenWriteControlError(message)))
 }
 
-func (service *Service) finishWriteOperation(stream *ActiveStream, toolCallID string, modelCallID string, providerPass int, reasoningContent string, writeArgs writeOperationArgs, result *agentv1.EditResult) error {
+func (service *Service) finishWriteOperation(stream *ActiveStream, source streamSource, toolCallID string, modelCallID string, providerPass int, reasoningContent string, writeArgs writeOperationArgs, result *agentv1.EditResult) error {
 	if stream == nil {
 		return nil
+	}
+	requestID, conversationID, _, _, ok := sourceIdentitySnapshot(stream, source)
+	if !ok {
+		return errStreamSourceSuperseded
 	}
 	if result == nil {
 		result = buildEditErrorResult(writeArgs.Path, "write result missing")
@@ -304,19 +380,19 @@ func (service *Service) finishWriteOperation(stream *ActiveStream, toolCallID st
 	}
 	toolCall := buildCompletedWriteToolCall(writeArgs.Path, writeArgs.Contents, result)
 	historyToolCall := buildCompletedWriteHistoryToolCall(writeArgs.Path, result)
-	if err := service.appendToolResult(stream, strings.TrimSpace(toolCallID), "Write", historyArgsJSON, summarizeWriteHistoryResult(writeArgs.Path, result), reasoningContent, historyToolCall, modelCallID); err != nil {
+	if err := service.appendToolResultAtSource(stream, source, strings.TrimSpace(toolCallID), "Write", historyArgsJSON, summarizeWriteHistoryResult(writeArgs.Path, result), reasoningContent, historyToolCall, modelCallID); err != nil {
 		return err
 	}
-	if err := service.publishToolCallCompleted(stream.RequestID, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), toolCall); err != nil {
+	if err := service.publishToolCallCompletedAtSource(stream, source, strings.TrimSpace(toolCallID), strings.TrimSpace(modelCallID), toolCall); err != nil {
 		return err
 	}
-	if err := service.syncSummaryCarryForward(stream.ConversationID, stream.RequestID, strings.TrimSpace(modelCallID)); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, strings.TrimSpace(modelCallID)); err != nil {
 		return err
 	}
-	if err := service.publishCheckpoint(stream.RequestID, stream.ConversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return err
 	}
-	return service.reconcileStream(stream)
+	return service.reconcileStreamAtSource(stream, source)
 }
 
 func decodeWriteOperationArgs(raw []byte) (writeOperationArgs, error) {

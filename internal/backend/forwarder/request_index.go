@@ -19,13 +19,25 @@ func (service *Service) recordRequestIndex(stream *ActiveStream, requestID strin
 		return
 	}
 	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if stream.commandSupersededLocked() {
+		return
+	}
+	service.recordRequestIndexLocked(stream, requestID, modelCallID, status, usage, recordedAt)
+}
+
+// recordRequestIndexLocked 要求调用方已持有 stream.mu 并完成代次校验：
+// 所有字段来自同一临界区内的流快照，不得混入换代后的 purpose/stats。
+func (service *Service) recordRequestIndexLocked(stream *ActiveStream, requestID string, modelCallID string, status string, usage turnUsageSnapshot, recordedAt time.Time) {
+	if service == nil || service.requestIndex == nil || stream == nil {
+		return
+	}
 	purpose := stream.CurrentProviderPurpose
 	conversationID := strings.TrimSpace(stream.ConversationID)
 	requestModel := strings.TrimSpace(stream.ModelID)
 	requestModelName := strings.TrimSpace(stream.ModelName)
 	createdAt := stream.CreatedAt
 	stats := stream.ProviderStreamStats
-	stream.mu.Unlock()
 
 	if !purpose.requestIndexEligible() {
 		return
@@ -49,8 +61,8 @@ func (service *Service) recordRequestIndex(stream *ActiveStream, requestID strin
 		OutputTokens:     usage.OutputTokens,
 		CacheReadTokens:  usage.CacheReadTokens,
 		CacheWriteTokens: usage.CacheWriteTokens,
-		TTFTMS:           requestIndexTTFT(stream, stats),
-		DurationMS:       requestIndexDuration(stream, stats, createdAt, recordedAt),
+		TTFTMS:           requestIndexTTFT(stats, createdAt),
+		DurationMS:       requestIndexDuration(stats, createdAt, recordedAt),
 		StatusCode:       requestIndexStatusCode(stats.HTTPStatus),
 		ErrorCategory:    strings.TrimSpace(stats.ErrorCategory),
 		Status:           strings.TrimSpace(status),
@@ -62,7 +74,7 @@ func (service *Service) recordRequestIndex(stream *ActiveStream, requestID strin
 }
 
 // requestIndexDuration 优先使用观测到的流时长；缺失时退回流创建时刻到收口时刻。
-func requestIndexDuration(stream *ActiveStream, stats ProviderStreamStats, createdAt time.Time, recordedAt time.Time) int64 {
+func requestIndexDuration(stats ProviderStreamStats, createdAt time.Time, recordedAt time.Time) int64 {
 	duration := stats.StreamDuration
 	if duration <= 0 && !stats.StartedAt.IsZero() && !stats.FinishedAt.IsZero() {
 		duration = stats.FinishedAt.Sub(stats.StartedAt)
@@ -77,10 +89,10 @@ func requestIndexDuration(stream *ActiveStream, stats ProviderStreamStats, creat
 }
 
 // requestIndexTTFT 返回首个 provider 事件相对 provider 起点的耗时；两者缺一即视为未知。
-func requestIndexTTFT(stream *ActiveStream, stats ProviderStreamStats) int64 {
+func requestIndexTTFT(stats ProviderStreamStats, createdAt time.Time) int64 {
 	startedAt := stats.StartedAt
-	if startedAt.IsZero() && stream != nil {
-		startedAt = stream.CreatedAt
+	if startedAt.IsZero() {
+		startedAt = createdAt
 	}
 	if startedAt.IsZero() || stats.FirstEventAt.IsZero() {
 		return 0

@@ -650,11 +650,16 @@ func TestAppendToolResultTransportClosedDoesNotWriteEvidence(t *testing.T) {
 func TestRecoverNonStreamingExecAfterStreamCloseDoesNotWriteEvidence(t *testing.T) {
 	service, stream := testExecutionEvidenceStream(t)
 	pending := runtimecore.PendingExec{
+		MessageID:   501,
+		ExecID:      "exec-closed-write",
 		ToolCallID:  "call-closed-write",
 		ExecKind:    "write",
 		ArgsJSON:    []byte(`{"path":"` + evidencePathCanary + `","contents":"` + evidenceFileBodyCanary + `"}`),
 		ModelCallID: "model-call-1",
 	}
+	stream.mu.Lock()
+	registerPendingExecLocked(stream, pending)
+	stream.mu.Unlock()
 	if err := service.recoverNonStreamingExecAfterStreamClose(stream, pending); err != nil {
 		t.Fatalf("recoverNonStreamingExecAfterStreamClose() error = %v", err)
 	}
@@ -676,11 +681,16 @@ func TestRecoverNonStreamingExecAfterStreamCloseDoesNotWriteEvidence(t *testing.
 func TestRecoverShellWithoutTerminalDoesNotWriteSuccessEvidence(t *testing.T) {
 	service, stream := testExecutionEvidenceStream(t)
 	pending := runtimecore.PendingExec{
+		MessageID:   502,
+		ExecID:      "exec-shell-stalled",
 		ToolCallID:  "call-shell-stalled",
 		ExecKind:    "shell",
 		ArgsJSON:    []byte(`{"command":"` + evidenceCommandCanary + `"}`),
 		ModelCallID: "model-call-1",
 	}
+	stream.mu.Lock()
+	registerPendingExecLocked(stream, pending)
+	stream.mu.Unlock()
 	if err := service.recoverShellWithoutTerminal(stream, pending, shellRecoveryReasonTransportClosed); err != nil {
 		t.Fatalf("recoverShellWithoutTerminal() error = %v", err)
 	}
@@ -779,8 +789,27 @@ func TestAppendToolResultCrossTurnSameToolCallIDIsNotDeduped(t *testing.T) {
 	if err := service.appendToolResult(stream, "shared-call", "Write", []byte(`{"path":"a.go"}`), "ok", "", evidenceEditSuccessToolCall("a.go"), "model-call-1"); err != nil {
 		t.Fatalf("turn 1 append: %v", err)
 	}
-	stream.TurnSeq = 2
-	stream.RequestID = "request-2"
+	firstConversation, _, _, err := service.snapshotCheckpointConversation(stream)
+	if err != nil {
+		t.Fatalf("snapshot turn 1 conversation: %v", err)
+	}
+	stream.mu.Lock()
+	conversationID := stream.ConversationID
+	modelID := stream.ModelID
+	modelName := stream.ModelName
+	mode := stream.Mode
+	latestUserText := stream.LatestUserText
+	stream.mu.Unlock()
+	replacement, err := service.broker.OpenStream(
+		"request-2", conversationID, 2, modelID, modelName, mode, latestUserText,
+	)
+	if err != nil || replacement == nil {
+		t.Fatalf("OpenStream(request-2) error = %v", err)
+	}
+	if err := service.replaceCheckpointConversation(replacement, firstConversation); err != nil {
+		t.Fatalf("replaceCheckpointConversation(request-2) error = %v", err)
+	}
+	stream = replacement
 	if err := service.appendToolResult(stream, "shared-call", "Write", []byte(`{"path":"b.go"}`), "ok", "", evidenceEditSuccessToolCall("b.go"), "model-call-2"); err != nil {
 		t.Fatalf("turn 2 append: %v", err)
 	}

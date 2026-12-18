@@ -43,6 +43,10 @@ func (service *Service) tryAcceptOverflowRecovery(stream *ActiveStream, cause er
 		return false, nil
 	}
 	stream.mu.Lock()
+	if stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return false, errStreamSourceSuperseded
+	}
 	if isTerminalStreamStatus(stream.Status) || stream.OverflowRecoveryAttempted {
 		stream.mu.Unlock()
 		return false, compactionTerminalError{

@@ -74,11 +74,19 @@ func compactionDiagnosticFieldKeys() []string {
 }
 
 // recordCompactionDecision records one compaction decision for the analyzer.
-// The stream lock is released before LogRuntime, because the recorder resolves
-// the conversation through the broker and re-locks the stream. Callers pass
-// only counters and enum reasons; body, user text, summaries, tool arguments
-// and credentials are dropped even if present.
+// It preserves the legacy call shape for non-actor callers; actor paths use
+// recordCompactionDecisionAtSource so a stale generation is skipped.
 func (service *Service) recordCompactionDecision(stream *ActiveStream, event string, fields map[string]any) {
+	service.recordCompactionDecisionAtSource(stream, streamSource{}, event, fields)
+}
+
+// recordCompactionDecisionAtSource records one compaction decision after
+// re-checking the request generation and snapshotting stream identity under
+// stream.mu. The lock is released before LogRuntime, because the recorder
+// resolves the conversation through the broker and re-locks the stream.
+// Callers pass only counters and enum reasons; body, user text, summaries,
+// tool arguments and credentials are dropped even if present.
+func (service *Service) recordCompactionDecisionAtSource(stream *ActiveStream, source streamSource, event string, fields map[string]any) {
 	if service == nil || stream == nil || service.debug == nil {
 		return
 	}
@@ -88,6 +96,10 @@ func (service *Service) recordCompactionDecision(stream *ActiveStream, event str
 		return
 	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) {
+		stream.mu.Unlock()
+		return
+	}
 	requestID := stream.RequestID
 	conversationID := stream.ConversationID
 	turnSeq := stream.TurnSeq

@@ -478,19 +478,20 @@ func gateRecordFromDecision(turnSeq int64, requestID string, decision completion
 	}
 }
 
-func (service *Service) applyCompletionEvidenceGate(stream *ActiveStream, completion pendingTurnCompletion) (bool, error) {
+func (service *Service) applyCompletionEvidenceGate(stream *ActiveStream, source streamSource, completion pendingTurnCompletion) (bool, error) {
 	if stream == nil || service == nil {
 		return false, nil
 	}
 	if pendingBridgeCount(stream) > 0 {
 		return false, nil
 	}
-	requestID := firstNonEmpty(strings.TrimSpace(completion.RequestID), strings.TrimSpace(stream.RequestID))
-	conversationID := firstNonEmpty(strings.TrimSpace(completion.ConversationID), strings.TrimSpace(stream.ConversationID))
-	modelCallID := firstNonEmpty(strings.TrimSpace(completion.ModelCallID), strings.TrimSpace(stream.CurrentModelCallID))
+	streamRequestID, streamConversationID, streamTurnSeq, streamModelCallID := streamIdentitySnapshot(stream)
+	requestID := firstNonEmpty(strings.TrimSpace(completion.RequestID), strings.TrimSpace(streamRequestID))
+	conversationID := firstNonEmpty(strings.TrimSpace(completion.ConversationID), strings.TrimSpace(streamConversationID))
+	modelCallID := firstNonEmpty(strings.TrimSpace(completion.ModelCallID), strings.TrimSpace(streamModelCallID))
 	turnSeq := completion.TurnSeq
 	if turnSeq <= 0 {
-		turnSeq = stream.TurnSeq
+		turnSeq = streamTurnSeq
 	}
 	conversation, pendingExecs, pendingInteractions, err := service.snapshotCheckpointConversation(stream)
 	if err != nil {
@@ -515,16 +516,16 @@ func (service *Service) applyCompletionEvidenceGate(stream *ActiveStream, comple
 	})
 	switch decision.Status {
 	case completionGateStatusInsufficientFirst:
-		if err := service.persistCompletionGateRetry(stream, conversationID, turnSeq, requestID, decision); err != nil {
+		if err := service.persistCompletionGateRetryAtSource(stream, source, conversationID, turnSeq, requestID, decision); err != nil {
 			return true, err
 		}
-		if err := service.syncSummaryCarryForward(conversationID, requestID, modelCallID); err != nil {
+		if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, modelCallID); err != nil {
 			return true, err
 		}
-		if err := service.publishCheckpoint(requestID, conversationID); err != nil {
+		if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 			return true, err
 		}
-		if err := service.requestProviderAction(stream, providerActionResume); err != nil {
+		if err := service.requestProviderActionAtSource(stream, source, providerActionResume); err != nil {
 			return true, err
 		}
 		service.recordModelCallFinal(stream, "succeeded")
@@ -533,7 +534,7 @@ func (service *Service) applyCompletionEvidenceGate(stream *ActiveStream, comple
 		if resumePending {
 			return true, nil
 		}
-		if err := service.persistCompletionGateDiagnostic(stream, conversationID, turnSeq, requestID, decision); err != nil {
+		if err := service.persistCompletionGateDiagnosticAtSource(stream, source, conversationID, turnSeq, requestID, decision); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -542,17 +543,27 @@ func (service *Service) applyCompletionEvidenceGate(stream *ActiveStream, comple
 	}
 }
 
+// persistCompletionGateRetry 保留给旧测试的兼容包装器。
 func (service *Service) persistCompletionGateRetry(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, decision completionGateDecision) error {
+	return service.persistCompletionGateRetryAtSource(stream, handlerSourceForStream(stream), conversationID, turnSeq, requestID, decision)
+}
+
+func (service *Service) persistCompletionGateRetryAtSource(stream *ActiveStream, source streamSource, conversationID string, turnSeq int64, requestID string, decision completionGateDecision) error {
 	entries := []HistoryEntry{
 		newCompletionGateEntry(gateRecordFromDecision(turnSeq, requestID, decision)),
 		newCompletionGatePromptContext(turnSeq, requestID),
 	}
-	_, err := service.appendConversationEntries(stream, conversationID, entries)
+	_, err := service.appendConversationEntriesAtSource(stream, source, conversationID, entries)
 	return err
 }
 
+// persistCompletionGateDiagnostic 保留给旧测试的兼容包装器。
 func (service *Service) persistCompletionGateDiagnostic(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, decision completionGateDecision) error {
-	_, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{
+	return service.persistCompletionGateDiagnosticAtSource(stream, handlerSourceForStream(stream), conversationID, turnSeq, requestID, decision)
+}
+
+func (service *Service) persistCompletionGateDiagnosticAtSource(stream *ActiveStream, source streamSource, conversationID string, turnSeq int64, requestID string, decision completionGateDecision) error {
+	_, err := service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
 		newCompletionGateEntry(gateRecordFromDecision(turnSeq, requestID, decision)),
 	})
 	return err

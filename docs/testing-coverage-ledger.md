@@ -1,0 +1,81 @@
+# 自动化覆盖清单（核查记录）
+
+本清单配合 [按改动选择自动化回归测试](testing.md) 使用：对 [过程记录](process.md) 的 R01–R18、长会话与 Tab/隐私路线图、[缺口台账](../task/todo.md) 逐项核对“有没有对应断言”，并给出选测理由和扩测条件。它记录的是**测试代码的存在与本轮定向运行结果**，不是真机或真实服务商的验收结论。
+
+## 阅读约定
+
+- **状态**：`已有断言` 仓库里有独立预期的离线用例；`部分覆盖` 只覆盖其中一部分行为；`缺失` 没找到对应断言；`待决策` 产品策略尚未定，不写成预期；`超出本次范围` 需要真机、真实账号/模型或授权。
+- “历史通过”（process.md 中当时的退出码）不计作本次通过。只有“本轮实测”列写了命令和耗时的才是 2026-12-16 本次运行结果。
+- 标 ⚠ 的测试文件在当前工作区尚未提交（`git status` 为 `??` 或 `M`），其结论依赖当前工作区；单独拿旧基线运行可能找不到这些用例。
+- 耗时均为 macOS arm64、依赖与缓存已准备、单次墙钟时间，仅作量级参考，不是跨机器保证。链接警告 `ld: ... built for newer 'macOS'` 与测试结果无关。
+- 所有新增用例只用本机模拟接收方、合成数据和 `t.TempDir()`，不读个人配置，不含真实凭据；“请求前缀”用例验证的是出站请求的结构，**不是真实缓存命中率**。
+
+## 1. 逐项覆盖（R01–R18）
+
+| 编号 | 用户行为 | 适用改动（选测理由） | 正常 / 失败场景与测试入口 | 状态 | 扩测条件 | 本轮实测 |
+| --- | --- | --- | --- | --- | --- | --- |
+| R01 | 升级后旧数据迁移，不丢未知文件 | 改 `internal/appdata`、配置路径、迁移 | `internal/appdata`（26 个测试）：冲突保留、链接、并发目标、失败重试 | 已有断言；Windows 仅交叉编译 | 改平台专属替换行为：在对应平台跑同一合同测试 | 随组：`appdata requestlog bridge`，约 11 s（三包合计） |
+| R02 | 同一首包重投、取消后重送不串轮 | 改 `forwarder` BidiAppend/序号 | `BidiAppend|BidiRun|AppendSequence|SequenceDuplicate|Rewind` 共 46 个 | 已有断言 | 改 actor/并发：对相关用例 `-race -count` | 本轮未单独跑；整包 `forwarder` 通过（见 §4） |
+| R03 | 长度截断、原生 `incomplete` 不被报成成功/失败 | 改网关、模型适配器终态/用量 | `internal/gateway`（55）、`internal/backend/agent/model` | 已有断言 | 改重发/fallback：加 forwarder 续写与诊断用例 | `gateway` 8.9 s、`agent/model` 6.5 s |
+| R04 | 续写请求的历史前缀稳定、尾部指令唯一 | 改历史回放/续写/压缩 | `Continuation|PromptReplay|PromptContext|Prefix` 共 67 个；新增 §3 的出站前缀用例 | 已有断言；真实缓存命中率不证明 | 改请求投影：加 `agent/prompt`、`agent/model` | 整包通过 |
+| R05 | 保存设置不被旧快照覆盖 | 改 `appState.js` 保存 | `test-config-save-race.mjs`、`test-config-projection.mjs` | 已有断言 | 改持久化字段：加 `internal/client`、`backend/server/config` | `npm --prefix frontend test` 17 项 5.4 s |
+| R06 | 日志尾部追加不漏 | 改 `internal/requestlog` | 包内 32 个测试：跨块、跨日、坏行、并发追加 | 已有断言 | 改索引/分页/汇总：前后端一起跑；并发加 `-race` | `requestlog` 6.1 s |
+| R07 | 先发后到的报表不覆盖新结果 | 改首页统计状态 | `test-home-metrics-race.mjs`、`test-request-list.mjs` | 已有断言 | 改时间区间/图表：加 `homeMetrics.test.js` | 同前端套件 |
+| R08 | 四语文案无空值、占位符一致 | 改 i18n 目录 | `test-i18n-catalog.mjs`、`test-i18n-reactivity.mjs` | 已有断言；母语复核超出范围 | 改扫描/构建：加 `npm run build` | 同前端套件 |
+| R09 | 请求列表默认索引与空列表分页 | 改 `internal/bridge` 列表 | `TestListRequest*`（5） | 已有断言 | 改公共分页字段：加前端列表测试 | `bridge` 0.4 s |
+| R10 | 窗口默认/最小尺寸与窄窗口布局 | 改布局/窗口常量 | `test-ui-density.mjs` | 已有断言；真实桌面窗口超出范围 | 改色值不跑 Go | 同前端套件 |
+| R11 | 保存 A 不丢 B | 改模型卡保存 | `test-model-single-save.mjs` | 已有断言 | 改模型 ID/默认模型：加 Go 配置包 | 同前端套件 |
+| R12 | 异步预读时输入不被旧快照覆盖 | 改模型编辑组件 | `test-model-editor-component.mjs`（内存 Vue 组件） | 已有断言；真实桌面界面未用 | 同 R11 | 同前端套件 |
+| R13 | 半截参数/图片项的终态正确 | 改 Responses 适配器 | `go test ./internal/gateway -run 'TestGatewayResponsesRealOpenAIAdapter'` | 已有断言 | 同 R03 | 同 R03 |
+| R14 | 取消后续写只带正确历史 | 改取消与续写 | `TestStreamContinuationCancelReusesFlushRulesAndNextCompile`、`TestCancelWithoutContinuationStillPersistsFullOutputAndSignature` | 已有断言 | 改落盘/切换：加会话隔离与恢复组 | 整包通过 |
+| R15 | 24 小时查询含昨日分片、时区边界 | 改日志时间过滤 | `internal/requestlog` 时区/夏令时用例 | 已有断言 | 同 R06 | 同 R06 |
+| R16 | 统一入口发现全部前端测试 | 改前端测试入口 | `frontend/scripts/run-tests.mjs`：11 脚本 + 6 个 `node:test` | 已有断言 | 改依赖/构建：加 `npm run build` | 5.4 s |
+| R17 | 流换轮、取消、回执、子任务、SwitchMode 不串 | 改 forwarder actor/broker/落盘/协议身份 | `TestR17*` 共 81 个，分布在 ⚠ `r17_review_*_test.go`、`bidi_append_interleave_test.go`、`cancel_batch_test.go`、`compaction_generation_test.go`、`receipt_identity_test.go`、`stream_source_test.go` 等 | 已有断言（⚠ 依赖当前工作区） | 改并发/落盘：相关用例 `-race -count`；改消息身份：加 `agent/bridge/...`、`agent/core` 与整个 forwarder 包 | 整包 `./internal/backend/forwarder` 通过，155.8 s |
+| R18 | 空流/429 下的 fallback 重发行为 | 改 fallback/托管工具 | `agent/model` `^TestR18`（3 个），**仅刻画现状，不是修复验收** | 部分覆盖（策略未改，GAP-18） | 需用户授权改 fallback 判定 | 通过，含在 `agent/model` 6.5 s |
+
+## 2. 路线图与缺口台账（task/todo.md GAP-01..19）
+
+| GAP | 本次处理 | 现状 |
+| --- | --- | --- |
+| GAP-04 `RunSSE.Send` 失败未注入 | 已补 ⚠ `runsse_send_failure_test.go` | 已有断言：响应写端失败时 `RunSSE` 返回错误并释放该订阅，不终止流、不进入 checkpoint 同步失败分支，其它会话不受影响；与发布失败（`checkpoint_timing_fixture_test.go` 的发布失败对照）是不同分支 |
+| GAP-08 Blob 损坏、预取优先级、空预取 | 已补 ⚠ `imported_blob_sources_test.go` | 已有断言：本机损坏→按缺失折叠且有本机兜底时会话保留；预取优先于本机；nil/空 ID 预取项被安全跳过；错误长度 ID 被拒；必需引用缺失经 `BidiAppend` 不启动模型、不写盘 |
+| GAP-09 缺引用图的 GUI 表现 | 离线部分同 GAP-08 | 离线模型启动边界已断言；桌面 GUI 表现 **超出本次范围** |
+| GAP-10 写失败注入仅 darwin | 已补 ⚠ `metadata_sync_portable_failure_test.go` | 已有断言（可移植：把目标文件换成目录使重命名失败，不依赖 `chflags`/ACL）：失败保留旧 state 与流镜像，临时文件无残留，修复后重试可提交。**边界**：服务级注入落在读取阶段；真正的“写阶段”失败注入在存储级。仍未覆盖断电和 `context.json`/`state.json` 跨文件原子性 |
+| GAP-14 等价证据不含请求序列化 | 已补 ⚠ `request_prefix_http_test.go` | 已有断言：本机 HTTP 接收方捕获连续两轮出站请求，第二轮前缀字节稳定、工具定义稳定、动态提示只在最新一轮的末尾；对 `tool_catalog` 变异（第 3 次变异）能使其失败。**不**证明真实缓存命中；工具只测了 Edit 类夹具 |
+| GAP-01/02/03/05/06/07/11/13 | 未处理 | 需要真机、真实流量、授权或发布，**超出本次范围** |
+| GAP-12/15 | 未处理 | 产品决定/范围说明，不写成自动化失败 |
+| GAP-16/17/19 | 未处理 | 仍为 `verified-partial`；真实样本和 Codex/畸形 item 用例未补 |
+| GAP-18 | 未处理 | **待决策**：fallback 判定需用户授权修改，R18 只刻画现状 |
+
+### 新发现（未改生产代码）
+
+- **F-1**：导入时若本机某 Blob 已损坏、同 ID 的内容又由预取提供，读取阶段能取到预取内容，但落盘阶段重新校验本机副本时失败，请求整体失败（fail-closed）。这与“预取优先”的读取契约不一致，是否算缺陷需产品决定。现已在 `TestImportedCorruptPrefetchIsNotMaskedByValidLocalCopy` 的 `local-corrupt-same-id-fails-closed-at-persist` 子用例中**按现状刻画**，没有改动生产代码；若将来修正，这个子用例应随修复一起更新。
+
+## 3. 隐私与路由合同
+
+| 合同 | 测试 | 状态 |
+| --- | --- | --- |
+| 审计输出只含元数据；接收方收到的请求字节与发送方完全一致 | ⚠ `internal/backend/server/upstream/audit_privacy_contract_test.go`：`TestHandleDirectAuditOutputIsMetadataOnlyAndReceiverGetsExactBytes`（含字段白名单与正文、提示、路径、UUID、金丝雀的反向断言） | 已有断言；变异（把请求体写入 `ErrorMessage`）使 3 个用例失败，已还原 |
+| 范围外请求不写审计；解码失败只写 `decode_error` 不转储正文；审计关闭时照常转发且不写任何文件 | 同文件另 3 个用例 | 已有断言 |
+| Tab 中继只送到路由表选定目标；路由表外 404 且任何接收方都收不到；上游用中继配置的凭据而非客户端自带的；`Proxy-Authorization` 与内部追踪头不外发；中继日志不含正文、查询值、凭据；日志文件 `0600`、目录 `0700` | ⚠ `cursor-tab-server/main_privacy_test.go`：`TestRelayForwardsOnlyToSelectedTargetWithConfiguredCredentialAndKeepsLogMetadataOnly`、`TestFormatBearerAuthorizationDoesNotDoublePrefixConfiguredToken` | 已有断言；变异（保留客户端 `Authorization`）使其失败，已还原 |
+| Cookie 等其余客户端头、查询字符串是否应转发或脱敏 | 不断言 | **待决策**：中继目前原样转发查询字符串；其余头的外发策略未定。这些用例不会因补测试而改变产品路由 |
+| 真实 Cursor 客户端经隐私路径的端到端外发 | 无 | **超出本次范围**（需要真机/隔离环境授权） |
+
+## 4. 本轮实测（2026-12-16，macOS arm64，`-count=1`）
+
+| 命令 | 结果 | 耗时 |
+| --- | --- | --- |
+| `go test ./internal/backend/forwarder`（整包） | 通过 | 155.8 s（`real`，2:40 含编译） |
+| `go test -race -count=10 -run 'TestRunSSESendFailure\|Imported\|MetadataSyncPortable\|TestTwoTurnOutbound' ./internal/backend/forwarder` | 通过 | 约 43 s（测试）/ 50 s（含编译） |
+| `go test -race ./internal/backend/server/upstream` | 通过 | 约 3.3 s |
+| `go test ./internal/backend/server/upstream -run TestHandleDirect -v` | 5 个用例全部通过 | 0.6 s |
+| `(cd cursor-tab-server && go test ./...)` | 3 个用例通过 | 0.4 s |
+| `go test ./internal/appdata ./internal/requestlog ./internal/bridge ./internal/gateway ./internal/backend/agent/model ./internal/audit ./internal/mitm` | 通过 | 约 11 s（requestlog 6.1、gateway 8.9、model 6.5、audit 1.3、mitm 1.5） |
+| `npm --prefix frontend test` | 17 项通过（11 脚本 + 6 个 `node:test`） | 约 5.4 s |
+| `go vet ./internal/backend/forwarder ./internal/backend/server/upstream`；`(cd cursor-tab-server && go vet ./...)`；`gofmt -l` | 无输出 | — |
+
+## 5. 仍然没有的东西
+
+- 真实 GUI、安装包、真实账号与模型、真实 Windows、跨机器恢复。
+- 真实缓存命中率、真实流量下的迟到/重复结果。
+- 选测入口脚本（`task test:select`）不在本清单范围，由后续任务处理。

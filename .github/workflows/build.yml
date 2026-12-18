@@ -193,6 +193,19 @@ jobs:
       - name: 生成 proto 代码
         run: wails3 task common:generate:proto
 
+      - name: 运行 appdata 迁移定向测试
+        run: |
+          set -euo pipefail
+          test_log="$(mktemp)"
+          trap 'rm -f "${test_log}"' EXIT
+          go test -count=1 -v -run '^TestEnsureAssistantHomePortable(Complete)?Migration$' ./internal/appdata | tee "${test_log}"
+          for test_name in TestEnsureAssistantHomePortableMigration TestEnsureAssistantHomePortableCompleteMigration; do
+            if ! grep -Eq "^--- PASS: ${test_name} \(" "${test_log}"; then
+              echo "::error::定向迁移测试未命中或未通过: ${test_name}"
+              exit 1
+            fi
+          done
+
       - name: 构建 Windows 发布资产（zip + NSIS 安装包）
         run: |
           set -euo pipefail

@@ -52,6 +52,7 @@ type streamCommandKind string
 
 const (
 	streamCommandRun               streamCommandKind = "run"
+	streamCommandResumeRun         streamCommandKind = "resume_run"
 	streamCommandCancel            streamCommandKind = "cancel"
 	streamCommandMetadata          streamCommandKind = "metadata"
 	streamCommandExecResult        streamCommandKind = "exec_result"
@@ -103,7 +104,16 @@ type streamCommand struct {
 	Provider   *streamProviderEvent
 	Timer      *streamTimerEvent
 	Compaction *streamCompactionEvent
-	Reason     string
+	// PersistedTurn 仅用于 streamCommandResumeRun：序号账本记录的已落盘 turn。
+	PersistedTurn int64
+	// bindingRevision/bindingRevisionBound 固定恢复命令选中目标时的流绑定边界，
+	// 只读校验期间若流被新轮重新 OpenStream 绑定，则拒绝刷新或在条件创建时拒绝绑定。
+	bindingRevision      uint64
+	bindingRevisionBound bool
+	Reason               string
+	// source 在启动、调度或选择目标时固定（provider、定时器、压缩、跨请求取消）；
+	// 绑定后入队沿用该代次，不再临时读取流的当前代次。普通命令保持未绑定，在入队时取当前代次。
+	source streamSource
 }
 
 type streamCommandEnvelope struct {
@@ -117,7 +127,7 @@ type streamCommandEnvelope struct {
 var errStreamCommandSuperseded = errors.New("stream command superseded by newer generation")
 
 func supersededCommandResult(command streamCommand) error {
-	if command.Kind == streamCommandRun {
+	if command.Kind == streamCommandRun || command.Kind == streamCommandResumeRun {
 		return errStreamCommandSuperseded
 	}
 	return nil
@@ -162,11 +172,13 @@ func (service *Service) dispatchInboundIntentWithSettle(trace *bidiRequestTrace,
 	}
 	trace.setStage("stream_lookup")
 	lookupStarted := time.Now()
-	stream, err := service.streamForIntent(intent)
+	target, err := service.streamForIntentTarget(intent)
+	stream, source := target.stream, target.source
 	trace.observe("stream_lookup", lookupStarted, err, nil)
 	if (err != nil || stream == nil) && strings.TrimSpace(intent.Kind) == "exec_result" {
 		trace.setStage("late_recovery")
-		if handled, recoveryErr := service.recoverLateSubagentResult(intent); handled || recoveryErr != nil {
+		service.notifyCommandStage(commandStageExecResultSelectionFailedBeforeRecovery, stream)
+		if handled, recoveryErr := service.recoverLateSubagentResultFromSelection(intent, target); handled || recoveryErr != nil {
 			if settle != nil {
 				settle(recoveryErr)
 			}
@@ -203,26 +215,113 @@ func (service *Service) dispatchInboundIntentWithSettle(trace *bidiRequestTrace,
 			"[canceled] Superseded by newer request",
 		)
 	}
+	if target.recoveryCaptured {
+		intent.execRecoverySnapshot = target.recoverySnapshot
+		intent.execRecoveryCaptured = true
+		intent.execRecoveryErr = target.recoveryErr
+	}
 	trace.setStage("actor_wait")
 	waitStarted := time.Now()
 	err = service.postStreamCommandWaitSettled(trace.requestContext(), stream, streamCommand{
 		Kind:   commandKind,
 		Intent: intent,
+		source: source,
 	}, settle)
 	trace.observe("actor_wait", waitStarted, err, map[string]any{"command_kind": string(commandKind)})
 	if errors.Is(err, errProviderLoopInterrupted) && commandKind == streamCommandExecResult {
 		trace.setStage("late_recovery")
-		if handled, recoveryErr := service.recoverLateSubagentResult(intent); handled || recoveryErr != nil {
+		service.notifyCommandStage(commandStageExecResultInterruptedBeforeRecovery, stream)
+		if handled, recoveryErr := service.recoverLateSubagentResultFromSelection(intent, target); handled || recoveryErr != nil {
 			return recoveryErr
 		}
 	}
 	return err
 }
 
-func (service *Service) streamForIntent(intent InboundIntent) (*ActiveStream, error) {
+// dispatchRecoverableRunWithSettle 处理序号账本 recoverable：只读捕获固定目标对象/source 与绑定边界，
+// 投递内部 resume 命令给 actor 由其只读校验落盘 turn 后再复用流；失效旧票据不得经 OpenStream 换代、
+// 取消当前 provider 或覆盖当前活动流。当前无注册流时先只读校验磁盘，再以“仍不存在”为条件创建。
+func (service *Service) dispatchRecoverableRunWithSettle(trace *bidiRequestTrace, intent InboundIntent, persistedTurn int64, settle func(error)) error {
+	if service == nil {
+		if settle != nil {
+			settle(fmt.Errorf("forwarder service is nil"))
+		}
+		return fmt.Errorf("forwarder service is nil")
+	}
+	if service.broker == nil {
+		err := fmt.Errorf("stream broker is nil")
+		if settle != nil {
+			settle(err)
+		}
+		return err
+	}
+	trace.setStage("stream_lookup")
+	lookupStarted := time.Now()
+	stream, source, revision, err := service.broker.selectExistingStreamForRecovery(intent.RequestID)
+	if err == nil && stream == nil {
+		// 只有当前没有注册流时才需要先做只读磁盘校验并在通过后条件创建；
+		// 校验期间若新轮已注册流，条件创建拒绝且不触碰该流。
+		if _, _, _, validateErr := service.validateResumePersistedRun(intent, persistedTurn); validateErr != nil {
+			err = validateErr
+		} else {
+			stream, source, revision, err = service.broker.openRecoveryStreamIfAbsent(
+				intent.RequestID,
+				intent.ConversationID,
+				intent.ModelID,
+				intent.ModelName,
+				intent.Mode,
+				userMessageText(intent.UserMessage),
+			)
+		}
+	}
+	trace.observe("stream_lookup", lookupStarted, err, nil)
+	if err != nil {
+		if settle != nil {
+			settle(err)
+		}
+		return err
+	}
+	if stream == nil {
+		err := fmt.Errorf("open stream failed")
+		if settle != nil {
+			settle(err)
+		}
+		return err
+	}
+	trace.setStage("actor_wait")
+	waitStarted := time.Now()
+	err = service.postStreamCommandWaitSettled(trace.requestContext(), stream, streamCommand{
+		Kind:                 streamCommandResumeRun,
+		Intent:               intent,
+		PersistedTurn:        persistedTurn,
+		bindingRevision:      revision,
+		bindingRevisionBound: true,
+		source:               source,
+	}, settle)
+	trace.observe("actor_wait", waitStarted, err, map[string]any{"command_kind": string(streamCommandResumeRun)})
+	return err
+}
+
+// streamIntentTarget 是 streamForIntent 一次目标选择固定的结果。exec_result 在首次选择同一
+// stream.mu 临界区内捕获可观测对象/来源/可信会话，供选择失败/无可用流及 actor 中断后的
+// 迟到恢复使用，不得在恢复时再次按 request_id 查询 broker 或使用替代流字段。
+type streamIntentTarget struct {
+	stream           *ActiveStream
+	source           streamSource
+	recoverySnapshot subagentRecoverySnapshot
+	recoveryCaptured bool
+	recoveryErr      error
+}
+
+func (service *Service) streamForIntent(intent InboundIntent) (*ActiveStream, streamSource, error) {
+	target, err := service.streamForIntentTarget(intent)
+	return target.stream, target.source, err
+}
+
+func (service *Service) streamForIntentTarget(intent InboundIntent) (streamIntentTarget, error) {
 	switch strings.TrimSpace(intent.Kind) {
 	case "run":
-		stream, err := service.broker.OpenStream(
+		stream, source, err := service.broker.openStreamWithSource(
 			intent.RequestID,
 			intent.ConversationID,
 			0,
@@ -232,42 +331,68 @@ func (service *Service) streamForIntent(intent InboundIntent) (*ActiveStream, er
 			userMessageText(intent.UserMessage),
 		)
 		if err != nil {
-			return nil, err
+			return streamIntentTarget{}, err
 		}
 		if stream == nil {
-			return nil, fmt.Errorf("open stream failed")
+			return streamIntentTarget{}, fmt.Errorf("open stream failed")
 		}
-		return stream, nil
+		return streamIntentTarget{stream: stream, source: source}, nil
 	case "metadata", "kv_result":
 		stream, ok := service.broker.Get(intent.RequestID)
 		if !ok || stream == nil {
 			if intent.HasExplicitMode || intent.StartsRun {
-				return nil, fmt.Errorf("metadata intent requires active request context: %s", intent.RequestID)
+				return streamIntentTarget{}, fmt.Errorf("metadata intent requires active request context: %s", intent.RequestID)
 			}
-			return nil, nil
+			return streamIntentTarget{}, nil
 		}
-		if isTerminalIntentStream(stream) {
-			return nil, nil
+		stream.mu.Lock()
+		if stream.Detached {
+			stream.mu.Unlock()
+			if intent.HasExplicitMode || intent.StartsRun {
+				return streamIntentTarget{}, fmt.Errorf("metadata intent requires active request context: %s", intent.RequestID)
+			}
+			return streamIntentTarget{}, nil
 		}
-		return stream, nil
+		terminal := isTerminalIntentStreamLocked(stream)
+		source := boundStreamSource(stream.Generation)
+		stream.mu.Unlock()
+		if terminal {
+			return streamIntentTarget{}, nil
+		}
+		return streamIntentTarget{stream: stream, source: source}, nil
 	default:
 		stream, ok := service.broker.Get(intent.RequestID)
 		if !ok || stream == nil {
-			return nil, fmt.Errorf("request is not active: %s", intent.RequestID)
+			return streamIntentTarget{}, fmt.Errorf("request is not active: %s", intent.RequestID)
 		}
-		if isTerminalIntentStream(stream) {
-			return nil, nil
+		stream.mu.Lock()
+		if stream.Detached {
+			stream.mu.Unlock()
+			return streamIntentTarget{}, fmt.Errorf("request is not active: %s", intent.RequestID)
 		}
-		return stream, nil
+		terminal := isTerminalIntentStreamLocked(stream)
+		source := boundStreamSource(stream.Generation)
+		target := streamIntentTarget{}
+		if strings.TrimSpace(intent.Kind) == "exec_result" {
+			snapshot, snapshotErr := captureSubagentRecoverySelectionSnapshotLocked(stream, source, intent)
+			target.recoverySnapshot = snapshot
+			target.recoveryCaptured = true
+			target.recoveryErr = snapshotErr
+		}
+		stream.mu.Unlock()
+		if terminal {
+			return target, nil
+		}
+		target.stream = stream
+		target.source = source
+		return target, nil
 	}
 }
 
-func isTerminalIntentStream(stream *ActiveStream) bool {
+func isTerminalIntentStreamLocked(stream *ActiveStream) bool {
 	if stream == nil {
 		return true
 	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
 	if isTerminalStreamStatus(stream.Status) {
 		return true
 	}
@@ -279,11 +404,24 @@ func isTerminalIntentStream(stream *ActiveStream) bool {
 	}
 }
 
+func isTerminalIntentStream(stream *ActiveStream) bool {
+	if stream == nil {
+		return true
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return isTerminalIntentStreamLocked(stream)
+}
+
 func (service *Service) ensureStreamActor(stream *ActiveStream) (chan streamCommandEnvelope, chan struct{}, error) {
 	if stream == nil {
 		return nil, nil, fmt.Errorf("active stream is required")
 	}
 	stream.mu.Lock()
+	if stream.Detached {
+		stream.mu.Unlock()
+		return nil, nil, errStreamSourceSuperseded
+	}
 	if stream.ActorMailbox != nil && stream.ActorDone != nil {
 		mailbox := stream.ActorMailbox
 		done := stream.ActorDone
@@ -337,17 +475,32 @@ func currentStreamGeneration(stream *ActiveStream) uint64 {
 	return stream.Generation
 }
 
+// commandEnvelopeGeneration 返回命令信封的来源代次：异步任务沿用启动/调度时固定的代次，
+// 其余命令在入队时读取流的当前代次。
+func commandEnvelopeGeneration(stream *ActiveStream, command streamCommand) uint64 {
+	if command.source.bound {
+		return command.source.generation
+	}
+	return currentStreamGeneration(stream)
+}
+
 func streamGenerationMatches(stream *ActiveStream, generation uint64) bool {
 	if stream == nil {
 		return false
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if stream.Detached {
+		return false
+	}
 	return stream.Generation == generation
 }
 
 func streamGenerationMatchesIntentLocked(stream *ActiveStream, intent InboundIntent) bool {
-	if stream == nil {
+	if stream == nil || stream.Detached {
+		return false
+	}
+	if intent.expectedStream != nil && intent.expectedStream != stream {
 		return false
 	}
 	if !intent.streamGenerationBound {
@@ -360,12 +513,18 @@ func streamIntentGenerationMatches(stream *ActiveStream, intent InboundIntent) b
 	if stream == nil {
 		return false
 	}
+	if intent.expectedStream != nil && intent.expectedStream != stream {
+		return false
+	}
 	if !intent.streamGenerationBound {
-		return true
+		stream.mu.Lock()
+		detached := stream.Detached
+		stream.mu.Unlock()
+		return !detached
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	return stream.Generation == intent.streamGeneration
+	return streamGenerationMatchesIntentLocked(stream, intent)
 }
 
 func (service *Service) postStreamCommandWaitInternal(ctx context.Context, stream *ActiveStream, command streamCommand, cancelBeforeEnqueue bool) error {
@@ -384,7 +543,7 @@ func (service *Service) postStreamCommandWaitInternal(ctx context.Context, strea
 	if err != nil {
 		return err
 	}
-	generation := currentStreamGeneration(stream)
+	generation := commandEnvelopeGeneration(stream, command)
 	result := make(chan error, 1)
 	envelope := streamCommandEnvelope{
 		command:    command,
@@ -436,7 +595,7 @@ func (service *Service) postStreamCommandWaitSettled(ctx context.Context, stream
 		settle(err)
 		return err
 	}
-	generation := currentStreamGeneration(stream)
+	generation := commandEnvelopeGeneration(stream, command)
 	result := make(chan error, 1)
 	envelope := streamCommandEnvelope{command: command, generation: generation, result: result}
 	select {
@@ -492,7 +651,7 @@ func (service *Service) postStreamCommandAsync(stream *ActiveStream, command str
 	if err != nil {
 		return err
 	}
-	envelope := streamCommandEnvelope{command: command, generation: currentStreamGeneration(stream)}
+	envelope := streamCommandEnvelope{command: command, generation: commandEnvelopeGeneration(stream, command)}
 	select {
 	case <-done:
 		return errProviderLoopInterrupted
@@ -510,6 +669,7 @@ func (service *Service) runStreamActor(stream *ActiveStream, mailbox <-chan stre
 		if !ok {
 			return
 		}
+		service.notifyActorDequeue(stream, envelope.command)
 		// 已出队但尚未执行的命令必须仍属于当前代次；跨代命令直接丢弃，
 		// 避免旧轮取消/旧工具回执/旧元数据污染新轮，也避免被当成协议错误。
 		if !streamGenerationMatches(stream, envelope.generation) {
@@ -521,9 +681,9 @@ func (service *Service) runStreamActor(stream *ActiveStream, mailbox <-chan stre
 			}
 			continue
 		}
-		// 真正进入 handler 前校验代次；同步点位于第二次校验之后，用于复现
-		// “校验通过后到 handler 写入前 OpenStream 换代”的窗口。
-		if !streamGenerationMatches(stream, envelope.generation) {
+		// 真正进入 handler 前在 stream.mu 内复核代次并登记当前命令来源；
+		// 同步点位于登记之后，用于复现“校验通过后到 handler 写入前 OpenStream 换代”的窗口。
+		if !beginActorCommand(stream, envelope.generation) {
 			if envelope.result != nil {
 				envelope.result <- supersededCommandResult(envelope.command)
 			}
@@ -538,18 +698,56 @@ func (service *Service) runStreamActor(stream *ActiveStream, mailbox <-chan stre
 		command := envelope.command
 		command.Intent.streamGeneration = envelope.generation
 		command.Intent.streamGenerationBound = true
+		command.Intent.expectedStream = stream
 		commandStarted := time.Now()
 		err := service.handleStreamCommand(stream, command)
 		service.observeActorCommandTiming(stream, command, time.Since(commandStarted), err)
+		// 终态收口必须发生在清除命令来源之前：仍属于本代的失败才能终止流，
+		// 已被换代取代的命令只会被丢弃，不得终止新一轮。
+		err = service.settleActorCommandError(stream, command, envelope.result != nil, err)
+		endActorCommand(stream)
 		if envelope.result != nil {
 			envelope.result <- err
-		} else if err != nil {
-			_ = service.failStream(stream, "unknown", err)
 		}
 		if service.releaseStreamActorIfDone(stream, mailbox, done) {
 			return
 		}
 	}
+}
+
+// settleActorCommandError 把 handler 返回的错误折叠为命令终态：
+//   - 来源已被换代取代的命令按 supersededCommandResult 静默丢弃（run 命令仍返回错误以便序号账本回滚）；
+//   - 没有调用方等待结果的异步命令（定时器、孤立订阅检查）出错时直接终止本代流；
+//   - provider 完成事件与压缩事件的处理失败由 actor 在命令作用域内终止本代流，
+//     provider/压缩 goroutine 不再在锁外无条件 failStream，避免旧回调终止新一轮。
+func (service *Service) settleActorCommandError(stream *ActiveStream, command streamCommand, hasResult bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	// 摘要启动 helper 已负责失败收口（或确认原 plan 已失效）：透传，绝不再走异步或通用自动失败。
+	if isCompactionStartSettledError(err) {
+		return err
+	}
+	if errors.Is(err, errStreamSourceSuperseded) {
+		return supersededCommandResult(command)
+	}
+	source := handlerSourceForStream(stream)
+	if !hasResult {
+		_ = service.failStreamAtSource(stream, source, "unknown", err)
+		return err
+	}
+	if errors.Is(err, errProviderLoopInterrupted) {
+		return err
+	}
+	switch command.Kind {
+	case streamCommandProviderEvent:
+		if command.Provider != nil && command.Provider.Done {
+			_ = service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
+		}
+	case streamCommandCompactionEvent:
+		_ = service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
+	}
+	return err
 }
 
 // releaseStreamActorIfDone 在持有流锁时同时判断停止条件并解除当前 actor 句柄，
@@ -598,11 +796,21 @@ func (service *Service) handleStreamCommand(stream *ActiveStream, command stream
 	switch command.Kind {
 	case streamCommandRun:
 		return service.handleRunIntent(command.Intent)
+	case streamCommandResumeRun:
+		stream := command.Intent.expectedStream
+		if stream == nil {
+			return errStreamSourceSuperseded
+		}
+		boundary := streamActivationBoundary{}
+		if command.bindingRevisionBound {
+			boundary = streamActivationBoundary{revision: command.bindingRevision, bound: true}
+		}
+		return service.resumePersistedRunAtSourceBoundary(stream, boundStreamSource(command.Intent.streamGeneration), command.Intent, command.PersistedTurn, boundary)
 	case streamCommandCancel:
 		return service.handleCancelIntent(command.Intent)
 	case streamCommandMetadata:
 		if strings.TrimSpace(command.Intent.Kind) == "kv_result" {
-			return service.handleCheckpointBlobResult(stream, command.Intent.KVClientMessage)
+			return service.handleCheckpointBlobResultAtSource(stream, handlerSourceForStream(stream), command.Intent.KVClientMessage)
 		}
 		return service.handleMetadataIntent(command.Intent)
 	case streamCommandExecResult:
@@ -614,9 +822,9 @@ func (service *Service) handleStreamCommand(stream *ActiveStream, command stream
 	case streamCommandProviderEvent:
 		return service.handleProviderEvent(stream, command.Provider)
 	case streamCommandTimerFired:
-		return service.handleTimerEvent(stream, command.Timer)
+		return service.handleTimerEventAtSource(stream, handlerSourceForStream(stream), command.Timer)
 	case streamCommandCompactionEvent:
-		return service.handleCompactionEvent(stream, command.Compaction)
+		return service.handleCompactionEventAtSource(stream, handlerSourceForStream(stream), command.Compaction)
 	case streamCommandMaybeOrphaned:
 		if stream == nil {
 			return nil
@@ -640,6 +848,35 @@ func (service *Service) requestProviderAction(stream *ActiveStream, action provi
 		return nil
 	}
 	stream.mu.Lock()
+	if stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	applyProviderActionLocked(stream, action)
+	stream.mu.Unlock()
+	return service.reconcileStream(stream)
+}
+
+// requestProviderActionAtSource 在重新加锁的同一临界区内复核捕获来源后再登记 provider 动作。
+func (service *Service) requestProviderActionAtSource(stream *ActiveStream, source streamSource, action providerAction) error {
+	if stream == nil {
+		return nil
+	}
+	stream.mu.Lock()
+	if !source.bound || sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		return newCompactionFailureClaimedSettledError()
+	}
+	applyProviderActionLocked(stream, action)
+	stream.mu.Unlock()
+	return service.reconcileStreamAtSource(stream, source)
+}
+
+func applyProviderActionLocked(stream *ActiveStream, action providerAction) {
 	switch action {
 	case providerActionStart:
 		stream.PendingProviderAction = providerActionStart
@@ -655,16 +892,30 @@ func (service *Service) requestProviderAction(stream *ActiveStream, action provi
 		stream.PendingProviderAction = providerActionNone
 	}
 	stream.UpdatedAt = time.Now().UTC()
-	stream.mu.Unlock()
-	return service.reconcileStream(stream)
 }
 
+// reconcileStream 保留给旧测试的兼容包装器。
 func (service *Service) reconcileStream(stream *ActiveStream) error {
+	return service.reconcileStreamAtSource(stream, handlerSourceForStream(stream))
+}
+
+func (service *Service) reconcileStreamAtSource(stream *ActiveStream, source streamSource) error {
 	if stream == nil {
 		return nil
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
+	if stream.CompactionStartFailureClaimed {
+		stream.mu.Unlock()
+		return newCompactionFailureClaimedSettledError()
+	}
 	if isTerminalStreamStatus(stream.Status) {
 		stream.mu.Unlock()
 		return nil
@@ -682,22 +933,26 @@ func (service *Service) reconcileStream(stream *ActiveStream) error {
 	}
 	if pendingExecCount+pendingInteractionCount > 0 {
 		if hasPendingAwaitingUserInteraction(stream) {
-			service.setTurnPhase(stream, TurnPhaseAwaitingUser)
+			service.setTurnPhaseAtGeneration(stream, TurnPhaseAwaitingUser, source.generation, true)
 		} else if hasPendingCompaction {
-			service.setTurnPhase(stream, TurnPhaseCompacting)
+			service.setTurnPhaseAtGeneration(stream, TurnPhaseCompacting, source.generation, true)
 		} else {
-			service.setTurnPhase(stream, TurnPhaseWaitingExternal)
+			service.setTurnPhaseAtGeneration(stream, TurnPhaseWaitingExternal, source.generation, true)
 		}
 		return nil
 	}
 	if hasPendingCompaction {
-		service.setTurnPhase(stream, TurnPhaseCompacting)
+		service.setTurnPhaseAtGeneration(stream, TurnPhaseCompacting, source.generation, true)
 		return nil
 	}
 
 	if completion != nil {
 		if completion.Disposition == completionDispositionResumeAfterExternal {
 			stream.mu.Lock()
+			if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+				stream.mu.Unlock()
+				return errStreamSourceSuperseded
+			}
 			stream.PendingProviderCompletion = nil
 			if stream.PendingProviderAction != providerActionStart {
 				stream.PendingProviderAction = providerActionResume
@@ -707,8 +962,11 @@ func (service *Service) reconcileStream(stream *ActiveStream) error {
 			action = providerActionResume
 		} else {
 			clearPendingProviderCompletion(stream)
-			if err := service.completeSuccessfulTurn(stream, *completion); err != nil {
-				return service.failStreamIfNonTerminal(stream, "unknown", err)
+			if err := service.completeSuccessfulTurnAtSource(stream, source, *completion); err != nil {
+				if isCompactionStartSettledError(err) {
+					return err
+				}
+				return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 			}
 			return nil
 		}
@@ -716,13 +974,13 @@ func (service *Service) reconcileStream(stream *ActiveStream) error {
 
 	switch action {
 	case providerActionStart, providerActionContinue:
-		return service.driveProvider(stream)
+		return service.driveProviderAtSource(stream, source)
 	case providerActionResume:
-		service.setTurnPhase(stream, TurnPhaseWaitingExternal)
+		service.setTurnPhaseAtGeneration(stream, TurnPhaseWaitingExternal, source.generation, true)
 		service.scheduleStreamTimer(stream, providerTimerKey(streamTimerProviderResume, ""), providerResumeDebounce, streamTimerProviderResume, "", 0, "")
 		return nil
 	default:
-		service.setTurnPhase(stream, TurnPhaseIdle)
+		service.setTurnPhaseAtGeneration(stream, TurnPhaseIdle, source.generation, true)
 		return nil
 	}
 }
@@ -734,10 +992,13 @@ func (service *Service) handleProviderEvent(stream *ActiveStream, payload *strea
 	if !providerTokenMatches(stream, payload.Token) {
 		return nil
 	}
+	// 进入 provider 处理前一次性捕获 actor 命令来源；后续事件发布/终态/checkpoint 全部透传该来源。
+	source := handlerSourceForStream(stream)
+	service.notifyCommandStage(commandStageProviderTokenPassed, stream)
 	if payload.Done {
-		return service.handleProviderDoneEvent(stream, payload)
+		return service.handleProviderDoneEventAtSource(stream, source, payload)
 	}
-	return service.applyProviderModelEvent(stream, payload.Event)
+	return service.applyProviderModelEventAtSource(stream, source, payload.Event)
 }
 
 func streamProviderCompletionMarker(stream *ActiveStream) bool {
@@ -822,20 +1083,32 @@ func isEffectiveProviderContent(event modeladapter.ModelEvent) bool {
 }
 
 func markProviderDownstreamPublished(stream *ActiveStream) {
-	if stream == nil {
+	markProviderDownstreamPublishedAtSource(stream, handlerSourceForStream(stream))
+}
+
+func markProviderDownstreamPublishedAtSource(stream *ActiveStream, source streamSource) {
+	if stream == nil || !source.bound {
 		return
 	}
 	stream.mu.Lock()
-	stream.ProviderStreamStats.DownstreamPublished = true
+	if !sourceRejectsLocked(stream, source) && !stream.commandSupersededLocked() {
+		stream.ProviderStreamStats.DownstreamPublished = true
+	}
 	stream.mu.Unlock()
 }
 
 func markProviderPublishedToolArgs(stream *ActiveStream) {
-	if stream == nil {
+	markProviderPublishedToolArgsAtSource(stream, handlerSourceForStream(stream))
+}
+
+func markProviderPublishedToolArgsAtSource(stream *ActiveStream, source streamSource) {
+	if stream == nil || !source.bound {
 		return
 	}
 	stream.mu.Lock()
-	stream.ProviderPublishedToolArgs = true
+	if !sourceRejectsLocked(stream, source) && !stream.commandSupersededLocked() {
+		stream.ProviderPublishedToolArgs = true
+	}
 	stream.mu.Unlock()
 }
 
@@ -1207,7 +1480,7 @@ func (service *Service) recordProviderTerminalAtGeneration(stream *ActiveStream,
 		return false
 	}
 	stream.mu.Lock()
-	if bound && stream.Generation != generation {
+	if generationRejectsLocked(stream, generation, bound) {
 		stream.mu.Unlock()
 		return false
 	}
@@ -1237,7 +1510,7 @@ func (service *Service) recordModelCallFinalAtGeneration(stream *ActiveStream, b
 		businessOutcome = "failed"
 	}
 	stream.mu.Lock()
-	if bound && stream.Generation != generation {
+	if generationRejectsLocked(stream, generation, bound) {
 		stream.mu.Unlock()
 		return false
 	}
@@ -1304,14 +1577,30 @@ func providerTokenMatches(stream *ActiveStream, token uint64) bool {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if stream.commandSupersededLocked() {
+		return false
+	}
 	return stream.CurrentProviderToken == token
 }
 
+// applyProviderModelEvent 保留给旧测试的兼容包装器。
 func (service *Service) applyProviderModelEvent(stream *ActiveStream, event modeladapter.ModelEvent) error {
+	return service.applyProviderModelEventAtSource(stream, handlerSourceForStream(stream), event)
+}
+
+func (service *Service) applyProviderModelEventAtSource(stream *ActiveStream, source streamSource, event modeladapter.ModelEvent) error {
 	if stream == nil {
 		return nil
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) {
+		// 令牌校验通过后到应用事件之前已被换代：旧模型的事件不得进入新一代的统计、累计文本或事件流。
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	requestID := stream.RequestID
 	conversationID := stream.ConversationID
 	turnSeq := stream.TurnSeq
@@ -1333,6 +1622,10 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 	switch event.Kind {
 	case modeladapter.ModelEventKindTextDelta:
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		stream.ProviderAccumulatedText += event.Text
 		publishText := event.Text
 		suppressPublish := false
@@ -1345,13 +1638,17 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		if mismatch || suppressPublish || publishText == "" {
 			return nil
 		}
-		if err := service.broker.Publish(requestID, StreamEvent{Message: buildTextDeltaMessage(publishText)}); err != nil {
+		if err := service.broker.publishAtSource(stream, source, StreamEvent{Message: buildTextDeltaMessage(publishText)}); err != nil {
 			return err
 		}
-		markProviderDownstreamPublished(stream)
+		markProviderDownstreamPublishedAtSource(stream, source)
 		return nil
 	case modeladapter.ModelEventKindThinkingDelta:
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		stream.ProviderAccumulatedReasoning += event.Text
 		publishText := event.Text
 		suppressPublish := false
@@ -1364,10 +1661,10 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		if mismatch || suppressPublish || publishText == "" {
 			return nil
 		}
-		if err := service.broker.Publish(requestID, StreamEvent{Message: buildThinkingDeltaMessage(publishText, event.ThinkingStyle)}); err != nil {
+		if err := service.broker.publishAtSource(stream, source, StreamEvent{Message: buildThinkingDeltaMessage(publishText, event.ThinkingStyle)}); err != nil {
 			return err
 		}
-		markProviderDownstreamPublished(stream)
+		markProviderDownstreamPublishedAtSource(stream, source)
 		return nil
 	case modeladapter.ModelEventKindThinkingCompleted:
 		shouldEmitSyntheticThinking := false
@@ -1375,6 +1672,10 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		completedDuration := event.ThinkingDurationMS
 		if strings.TrimSpace(event.ThinkingSignature) != "" {
 			stream.mu.Lock()
+			if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+				stream.mu.Unlock()
+				return errStreamSourceSuperseded
+			}
 			stream.ProviderAccumulatedReasoningSignature = strings.TrimSpace(event.ThinkingSignature)
 			stream.ProviderAccumulatedReasoningSignatureSource = strings.TrimSpace(event.ThinkingSignatureSource)
 			stream.ProviderAccumulatedReasoningItemID = strings.TrimSpace(event.ProviderItemID)
@@ -1406,23 +1707,27 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 			stream.mu.Unlock()
 		} else if !event.ReasoningOrigin.IsZero() {
 			stream.mu.Lock()
+			if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+				stream.mu.Unlock()
+				return errStreamSourceSuperseded
+			}
 			stream.ProviderAccumulatedReasoningOrigin = event.ReasoningOrigin
 			stream.UpdatedAt = time.Now().UTC()
 			stream.mu.Unlock()
 		}
 		if shouldEmitSyntheticThinking {
-			if err := service.broker.Publish(requestID, StreamEvent{Message: buildThinkingDeltaMessage("The reasoning process is encrypted. Please wait a moment. (This message does not affect any functionality; it only indicates the current reasoning status.)", event.ThinkingStyle)}); err != nil {
+			if err := service.broker.publishAtSource(stream, source, StreamEvent{Message: buildThinkingDeltaMessage("The reasoning process is encrypted. Please wait a moment. (This message does not affect any functionality; it only indicates the current reasoning status.)", event.ThinkingStyle)}); err != nil {
 				return err
 			}
-			markProviderDownstreamPublished(stream)
+			markProviderDownstreamPublishedAtSource(stream, source)
 		}
 		if suppressThinkingCompleted {
 			return nil
 		}
-		if err := service.broker.Publish(requestID, StreamEvent{Message: buildThinkingCompletedMessage(completedDuration)}); err != nil {
+		if err := service.broker.publishAtSource(stream, source, StreamEvent{Message: buildThinkingCompletedMessage(completedDuration)}); err != nil {
 			return err
 		}
-		markProviderDownstreamPublished(stream)
+		markProviderDownstreamPublishedAtSource(stream, source)
 		return nil
 	case modeladapter.ModelEventKindPartialToolCall:
 		toolCallID := strings.TrimSpace(event.ToolCallID)
@@ -1431,6 +1736,10 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		}
 		displayToolCall := service.rewriteTaskToolCallModelForDisplay(stream, event.ToolCall)
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		if stream.PartialToolCallIDs == nil {
 			stream.PartialToolCallIDs = make(map[string]struct{})
 		}
@@ -1439,30 +1748,30 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		stream.mu.Unlock()
 		var publishErr error
 		if inferToolName(displayToolCall) == "GenerateImage" {
-			publishErr = service.broker.Publish(requestID, StreamEvent{
+			publishErr = service.broker.publishAtSource(stream, source, StreamEvent{
 				Message: buildToolCallStartedMessage(toolCallID, modelCallID, displayToolCall),
 			})
 		} else {
-			publishErr = service.broker.Publish(requestID, StreamEvent{
+			publishErr = service.broker.publishAtSource(stream, source, StreamEvent{
 				Message: buildPartialToolCallMessage(toolCallID, modelCallID, displayToolCall, event.ArgsTextDelta),
 			})
 		}
 		if publishErr != nil {
 			return publishErr
 		}
-		markProviderDownstreamPublished(stream)
+		markProviderDownstreamPublishedAtSource(stream, source)
 		return nil
 	case modeladapter.ModelEventKindToolCallDelta:
 		if strings.TrimSpace(event.ToolCallID) == "" || event.ToolCallDelta == nil {
 			return nil
 		}
-		if err := service.broker.Publish(requestID, StreamEvent{
+		if err := service.broker.publishAtSource(stream, source, StreamEvent{
 			Message: buildToolCallDeltaMessage(event.ToolCallID, modelCallID, event.ToolCallDelta),
 		}); err != nil {
 			return err
 		}
-		markProviderPublishedToolArgs(stream)
-		markProviderDownstreamPublished(stream)
+		markProviderPublishedToolArgsAtSource(stream, source)
+		markProviderDownstreamPublishedAtSource(stream, source)
 		return nil
 	case modeladapter.ModelEventKindToolLikeCompleted:
 		reasoningForTool := accumulatedReasoning
@@ -1472,13 +1781,17 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		reasoningStatusForTool := accumulatedReasoningStatus
 		reasoningSummaryForTool := append([]byte(nil), accumulatedReasoningSummary...)
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		if !event.ReasoningOrigin.IsZero() {
 			stream.ProviderAccumulatedReasoningOrigin = event.ReasoningOrigin
 		}
 		flushOrigin := stream.ProviderAccumulatedReasoningOrigin
 		stream.mu.Unlock()
 		if strings.TrimSpace(accumulatedText) != "" {
-			if err := service.flushAssistantText(stream, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, false, flushOrigin); err != nil {
+			if err := service.flushAssistantText(stream, source, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, false, flushOrigin); err != nil {
 				return err
 			}
 		}
@@ -1495,13 +1808,21 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		invocation.ReasoningProviderSummary = reasoningSummaryForTool
 		invocation.ModelCallID = modelCallID
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		stream.ProviderAccumulatedText = ""
 		stream.UpdatedAt = time.Now().UTC()
 		stream.mu.Unlock()
-		if err := service.handleToolInvocation(stream, invocation); err != nil {
+		if err := service.handleToolInvocationAtSource(stream, source, invocation); err != nil {
 			return err
 		}
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		stream.ProviderStreamStats.DispatchedToolCount++
 		stream.ProviderStreamStats.ToolDispatchState = "dispatched"
 		stream.ProviderStreamStats.PotentialSideEffect = "possible"
@@ -1509,6 +1830,10 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		return nil
 	case modeladapter.ModelEventKindTurnFinished:
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		stream.ProviderFinishReason = strings.TrimSpace(event.FinishReason)
 		stream.ProviderUsage = turnUsageSnapshot{
 			Provider:          event.Provider,
@@ -1595,12 +1920,26 @@ func effectiveTaskDisplayModelID(subagentType string, parentModelID string, over
 	return ""
 }
 
+// handleProviderDoneEvent 保留给旧测试的兼容包装器。
 func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *streamProviderEvent) error {
+	return service.handleProviderDoneEventAtSource(stream, handlerSourceForStream(stream), payload)
+}
+
+func (service *Service) handleProviderDoneEventAtSource(stream *ActiveStream, source streamSource, payload *streamProviderEvent) error {
 	if stream == nil || payload == nil || errors.Is(payload.Err, errProviderLoopInterrupted) {
 		return nil
 	}
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
 
 	stream.mu.Lock()
+	if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+		// 令牌校验通过后到收尾之前已被换代：旧 provider 的完成事件不得修改新一代的统计、
+		// 不得清空新一代的累计输出，也不得写历史、改相位或启动下一轮。
+		stream.mu.Unlock()
+		return errStreamSourceSuperseded
+	}
 	if isTerminalStreamStatus(stream.Status) {
 		stream.mu.Unlock()
 		return nil
@@ -1707,19 +2046,19 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	service.recordProviderTerminal(stream)
 	if payload.Err != nil {
 		spawned, spawnErr := service.trySpawnStreamContinuation(
-			stream, payload, conversationID, turnSeq, requestID, modelCallID, providerPass,
+			stream, source, payload, conversationID, turnSeq, requestID, modelCallID, providerPass,
 			accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource,
 			accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, accumulatedReasoningOrigin, usage, hadToolInvocation,
 		)
 		if spawnErr != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", spawnErr)
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", spawnErr)
 		}
 		if spawned {
 			return nil
 		}
 		accepted, recoverErr := service.tryAcceptOverflowRecovery(stream, payload.Err, overflowState, usage)
 		if recoverErr != nil {
-			return service.failStreamIfNonTerminal(stream, overflowRecoveryFailureCode(recoverErr), recoverErr)
+			return service.failStreamIfNonTerminalAtSource(stream, source, overflowRecoveryFailureCode(recoverErr), recoverErr)
 		}
 		if accepted {
 			return nil
@@ -1739,13 +2078,13 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		var providerErr providerTerminalError
 		if errors.As(payload.Err, &providerErr) {
 			service.setTurnPhase(stream, TurnPhaseFailed)
-			terminalErr = service.closeStreamWithProviderError(stream, conversationID, turnSeq, requestID, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, usage, providerErr, !hadToolInvocation, accumulatedReasoningOrigin)
+			terminalErr = service.closeStreamWithProviderErrorAtSource(stream, source, conversationID, turnSeq, requestID, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, usage, providerErr, !hadToolInvocation, accumulatedReasoningOrigin)
 		} else {
-			if err := service.flushFailedProviderOutput(stream, conversationID, turnSeq, requestID, modelCallID, providerPass, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation, accumulatedReasoningOrigin); err != nil {
-				terminalErr = service.failStream(stream, "unknown", fmt.Errorf("flush failed provider output: %w", err))
+			if err := service.flushFailedProviderOutput(stream, source, conversationID, turnSeq, requestID, modelCallID, providerPass, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation, accumulatedReasoningOrigin); err != nil {
+				terminalErr = service.failStreamAtSource(stream, source, "unknown", fmt.Errorf("flush failed provider output: %w", err))
 			} else {
 				service.setTurnPhase(stream, TurnPhaseFailed)
-				terminalErr = service.failStream(stream, "unknown", payload.Err)
+				terminalErr = service.failStreamAtSource(stream, source, "unknown", payload.Err)
 			}
 		}
 		service.recordModelCallFinal(stream, businessOutcome)
@@ -1758,29 +2097,29 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		})
 		flushText := continuationFlushText(continuationIndex, continuationMismatch, accumulatedText, continuationRemainderText)
 		flushReasoning := continuationFlushText(continuationIndex, continuationMismatch, accumulatedReasoning, continuationRemainderReasoning)
-		if err := service.flushFailedProviderOutput(stream, conversationID, turnSeq, requestID, modelCallID, providerPass, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation, accumulatedReasoningOrigin); err != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		if err := service.flushFailedProviderOutput(stream, source, conversationID, turnSeq, requestID, modelCallID, providerPass, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation, accumulatedReasoningOrigin); err != nil {
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 		}
 		if err := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "partial", usage, reason, false); err != nil {
-			return service.failStreamIfNonTerminal(stream, "usage_persistence_error", err)
+			return service.failStreamIfNonTerminalAtSource(stream, source, "usage_persistence_error", err)
 		}
 		service.recordModelCallFinal(stream, "partial")
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "provider_error", errors.New(reason))
+		return service.failStreamAtSource(stream, source, "provider_error", errors.New(reason))
 	}
 	flushText := continuationFlushText(continuationIndex, continuationMismatch, accumulatedText, continuationRemainderText)
 	flushReasoning := continuationFlushText(continuationIndex, continuationMismatch, accumulatedReasoning, continuationRemainderReasoning)
-	if err := service.flushAssistantText(stream, conversationID, turnSeq, requestID, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation, accumulatedReasoningOrigin); err != nil {
-		return service.failStreamIfNonTerminal(stream, "unknown", err)
+	if err := service.flushAssistantText(stream, source, conversationID, turnSeq, requestID, flushText, flushReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation, accumulatedReasoningOrigin); err != nil {
+		return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 	}
 	if err := service.recordTurnUsageSnapshot(stream, conversationID, turnSeq, requestID, modelCallID, "completed", usage, "", false); err != nil {
-		return service.failStreamIfNonTerminal(stream, "usage_persistence_error", err)
+		return service.failStreamIfNonTerminalAtSource(stream, source, "usage_persistence_error", err)
 	}
 	if err := service.updateConversationTokenState(stream, conversationID, usage, modelCallID, true); err != nil {
-		return service.failStreamIfNonTerminal(stream, "unknown", err)
+		return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 	}
-	if err := service.syncSummaryCarryForward(conversationID, requestID, modelCallID); err != nil {
-		return service.failStreamIfNonTerminal(stream, "unknown", err)
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, modelCallID); err != nil {
+		return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 	}
 
 	pendingCount := pendingBridgeCount(stream)
@@ -1802,8 +2141,8 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		} else {
 			service.setTurnPhase(stream, TurnPhaseWaitingExternal)
 		}
-		if err := service.publishCheckpoint(requestID, conversationID); err != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 		}
 		// For terminal disposition, model_call_final recorded in finishSuccessfulTurnAfterCheckpoint
 		// For resume disposition, current model call succeeded before next pass
@@ -1814,9 +2153,9 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	}
 
 	if existingCompletion == nil {
-		handled, err := service.handleSubagentEmptyStopAfterToolResult(stream, conversationID, turnSeq, requestID, modelCallID, finishReason, accumulatedText)
+		handled, err := service.handleSubagentEmptyStopAfterToolResultAtSource(stream, source, conversationID, turnSeq, requestID, modelCallID, finishReason, accumulatedText)
 		if err != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", err)
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 		}
 		if handled {
 			// Subagent empty stop: either failed (model_call_final in failStream) or resumed (not final yet)
@@ -1835,29 +2174,29 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		completion.Usage = usage
 		clearPendingProviderCompletion(stream)
 		if completion.Disposition == completionDispositionResumeAfterExternal {
-			if err := service.publishCheckpoint(requestID, conversationID); err != nil {
-				return service.failStreamIfNonTerminal(stream, "unknown", err)
+			if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
+				return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 			}
-			if err := service.requestProviderAction(stream, providerActionResume); err != nil {
-				return service.failStreamIfNonTerminal(stream, "unknown", err)
+			if err := service.requestProviderActionAtSource(stream, source, providerActionResume); err != nil {
+				return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 			}
 			// Current model call completed successfully before next pass starts
 			service.recordModelCallFinal(stream, "succeeded")
 			return nil
 		}
 		// Terminal completion: delegate to completeSuccessfulTurn which will queue checkpoint and finalize in finishSuccessfulTurnAfterCheckpoint
-		if err := service.completeSuccessfulTurn(stream, completion); err != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		if err := service.completeSuccessfulTurnAtSource(stream, source, completion); err != nil {
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 		}
 		return nil
 	}
 
 	if (hadToolInvocation || shouldResumeAfterToolResults(finishReason)) && !terminalToolInvocation {
-		if err := service.publishCheckpoint(requestID, conversationID); err != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 		}
-		if err := service.requestProviderAction(stream, providerActionResume); err != nil {
-			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		if err := service.requestProviderActionAtSource(stream, source, providerActionResume); err != nil {
+			return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 		}
 		// Current model call completed successfully before next pass starts
 		service.recordModelCallFinal(stream, "succeeded")
@@ -1865,7 +2204,7 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	}
 
 	clearPendingProviderCompletion(stream)
-	if err := service.completeSuccessfulTurn(stream, pendingTurnCompletion{
+	if err := service.completeSuccessfulTurnAtSource(stream, source, pendingTurnCompletion{
 		ConversationID: conversationID,
 		RequestID:      requestID,
 		TurnSeq:        turnSeq,
@@ -1873,16 +2212,24 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		ProviderPass:   currentProviderPass(stream),
 		Usage:          usage,
 	}); err != nil {
-		return service.failStreamIfNonTerminal(stream, "unknown", err)
+		return service.failStreamIfNonTerminalAtSource(stream, source, "unknown", err)
 	}
 	return nil
 }
 
 const subagentEmptyStopErrorText = "subagent returned empty response after tool result"
 
+// handleSubagentEmptyStopAfterToolResult 保留给旧测试的兼容包装器。
 func (service *Service) handleSubagentEmptyStopAfterToolResult(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, modelCallID string, finishReason string, accumulatedText string) (bool, error) {
+	return service.handleSubagentEmptyStopAfterToolResultAtSource(stream, handlerSourceForStream(stream), conversationID, turnSeq, requestID, modelCallID, finishReason, accumulatedText)
+}
+
+func (service *Service) handleSubagentEmptyStopAfterToolResultAtSource(stream *ActiveStream, source streamSource, conversationID string, turnSeq int64, requestID string, modelCallID string, finishReason string, accumulatedText string) (bool, error) {
 	if stream == nil || strings.TrimSpace(finishReason) != "stop" || strings.TrimSpace(accumulatedText) != "" {
 		return false, nil
+	}
+	if !source.bound {
+		return true, errStreamSourceSuperseded
 	}
 	conversation, _, _, err := service.snapshotCheckpointConversation(stream)
 	if err != nil {
@@ -1893,21 +2240,21 @@ func (service *Service) handleSubagentEmptyStopAfterToolResult(stream *ActiveStr
 	}
 	if currentTurnHasPromptContextSource(conversation, turnSeq, promptContextSourceSubagentEmptyStopRecovery) {
 		service.setTurnPhase(stream, TurnPhaseFailed)
-		return true, service.failStream(stream, "empty_response", errors.New(subagentEmptyStopErrorText))
+		return true, service.failStreamAtSource(stream, source, "empty_response", errors.New(subagentEmptyStopErrorText))
 	}
 	context := newPromptContextReminder(promptContextSourceSubagentEmptyStopRecovery, subagentEmptyStopRecoveryText())
-	if _, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{
+	if _, err := service.appendConversationEntriesAtSource(stream, source, conversationID, []HistoryEntry{
 		newPromptContextEntry(turnSeq, requestID, context),
 	}); err != nil {
 		return true, err
 	}
-	if err := service.syncSummaryCarryForward(conversationID, requestID, modelCallID); err != nil {
+	if err := service.syncSummaryCarryForwardAtSource(stream, source, requestID, modelCallID); err != nil {
 		return true, err
 	}
-	if err := service.publishCheckpoint(requestID, conversationID); err != nil {
+	if err := service.publishCheckpointAtSource(stream, source, conversationID); err != nil {
 		return true, err
 	}
-	if err := service.requestProviderAction(stream, providerActionResume); err != nil {
+	if err := service.requestProviderActionAtSource(stream, source, providerActionResume); err != nil {
 		return true, err
 	}
 	// Current model call (empty stop) completed, recovery prompt injected, next pass will start
@@ -1979,12 +2326,19 @@ func (service *Service) scheduleStreamTimer(stream *ActiveStream, key string, de
 		return
 	}
 	stream.mu.Lock()
+	if stream.commandSupersededLocked() {
+		// 旧命令不得为新一代登记定时器令牌。
+		stream.mu.Unlock()
+		return
+	}
 	if stream.TimerTokens == nil {
 		stream.TimerTokens = make(map[string]uint64)
 	}
 	stream.NextTimerToken++
 	token := stream.NextTimerToken
 	stream.TimerTokens[key] = token
+	// 调度时固定来源代次：定时器触发后沿用该代次投递，不临时读取新代号。
+	source := boundStreamSource(stream.Generation)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 
@@ -1995,7 +2349,8 @@ func (service *Service) scheduleStreamTimer(stream *ActiveStream, key string, de
 			<-timer.C
 		}
 		if err := service.postStreamCommandAsync(stream, streamCommand{
-			Kind: streamCommandTimerFired,
+			Kind:   streamCommandTimerFired,
+			source: source,
 			Timer: &streamTimerEvent{
 				Key:       key,
 				Kind:      kind,
@@ -2024,23 +2379,39 @@ func clearStreamTimer(stream *ActiveStream, key string) {
 		return
 	}
 	stream.mu.Lock()
-	delete(stream.TimerTokens, key)
-	stream.UpdatedAt = time.Now().UTC()
+	// 已被换代的旧命令不得删除新一代的同名定时器令牌。
+	if !stream.commandSupersededLocked() {
+		delete(stream.TimerTokens, key)
+		stream.UpdatedAt = time.Now().UTC()
+	}
 	stream.mu.Unlock()
 }
 
+// handleTimerEvent 保留给旧测试的兼容包装器。
 func (service *Service) handleTimerEvent(stream *ActiveStream, payload *streamTimerEvent) error {
+	return service.handleTimerEventAtSource(stream, handlerSourceForStream(stream), payload)
+}
+
+func (service *Service) handleTimerEventAtSource(stream *ActiveStream, source streamSource, payload *streamTimerEvent) error {
 	if stream == nil || payload == nil {
 		return nil
 	}
-	if !timerEventMatches(stream, payload) {
+	if !source.bound {
+		return errStreamSourceSuperseded
+	}
+	// 令牌比较与删除必须与代次校验在同一个临界区内完成。
+	if !claimStreamTimer(stream, payload) {
 		return nil
 	}
-	clearStreamTimer(stream, payload.Key)
+	service.notifyCommandStage(commandStageTimerValidated, stream)
 
 	switch payload.Kind {
 	case streamTimerProviderResume:
 		stream.mu.Lock()
+		if sourceRejectsLocked(stream, source) || stream.commandSupersededLocked() {
+			stream.mu.Unlock()
+			return errStreamSourceSuperseded
+		}
 		providerActive := stream.ProviderActive
 		action := stream.PendingProviderAction
 		status := stream.Status
@@ -2048,23 +2419,23 @@ func (service *Service) handleTimerEvent(stream *ActiveStream, payload *streamTi
 		if providerActive || isTerminalStreamStatus(status) || action != providerActionResume || pendingBridgeCount(stream) > 0 {
 			return nil
 		}
-		return service.driveProvider(stream)
+		return service.driveProviderAtSource(stream, source)
 	case streamTimerNonStreamingRecovery:
 		current, ok := snapshotPendingExec(stream, payload.ExecID)
 		if !ok || current.MessageID != payload.MessageID || current.StreamState != "transport_closed" {
 			return nil
 		}
-		return service.recoverNonStreamingExecAfterStreamClose(stream, current)
+		return service.recoverNonStreamingExecAfterStreamCloseAtSource(stream, source, current)
 	case streamTimerShellForeground:
-		return service.recoverShellWithoutTerminalIfNeeded(stream, payload.ExecID, payload.MessageID, shellRecoveryReasonForegroundDeadline)
+		return service.recoverShellWithoutTerminalIfNeededAtSource(stream, source, payload.ExecID, payload.MessageID, shellRecoveryReasonForegroundDeadline)
 	case streamTimerShellTransportClose:
 		current, status, found := snapshotPendingExecWithStatus(stream, payload.ExecID)
 		if !found || current.MessageID != payload.MessageID || current.StreamState != "transport_closed" || isTerminalStreamStatus(status) {
 			return nil
 		}
-		return service.recoverShellWithoutTerminal(stream, current, shellRecoveryReasonTransportClosed)
+		return service.recoverShellWithoutTerminalAtSource(stream, source, current, shellRecoveryReasonTransportClosed)
 	case streamTimerCheckpointBlobs:
-		return service.handleCheckpointBlobTimeout(stream)
+		return service.handleCheckpointBlobTimeoutAtSource(stream, source)
 	case streamTimerOrphanCancel:
 		stream.mu.Lock()
 		subscriberCount := len(stream.Subscribers)
@@ -2073,37 +2444,47 @@ func (service *Service) handleTimerEvent(stream *ActiveStream, payload *streamTi
 		if subscriberCount > 0 || isTerminalStreamStatus(status) {
 			return nil
 		}
+		// 孤立订阅取消继承定时器的原代次与对象身份：换代或删除后不得取消新一轮。
 		return service.handleCancelIntent(InboundIntent{
-			Kind:         "cancel",
-			RequestID:    stream.RequestID,
-			CancelReason: firstNonEmpty(payload.Reason, "[canceled] RunSSE client disconnected"),
+			Kind:                  "cancel",
+			RequestID:             stream.RequestID,
+			CancelReason:          firstNonEmpty(payload.Reason, "[canceled] RunSSE client disconnected"),
+			streamGeneration:      source.generation,
+			streamGenerationBound: source.bound,
+			expectedStream:        stream,
 		})
 	default:
 		return nil
 	}
 }
 
-func (service *Service) scheduleOrphanCancelActor(requestID string, reason string) bool {
-	if service == nil || service.broker == nil {
+func (service *Service) scheduleOrphanCancelActor(expected *ActiveStream, reason string) bool {
+	if service == nil || service.broker == nil || expected == nil {
 		return false
 	}
-	stream, ok := service.broker.Get(requestID)
-	if !ok || stream == nil {
+	if !service.broker.expectedRegistered(expected) {
 		return false
 	}
-	stream.mu.Lock()
-	placeholder := strings.TrimSpace(stream.ConversationID) == "" &&
-		!stream.ProviderActive &&
-		currentPendingExecCountLocked(stream) == 0 &&
-		currentPendingInteractionCountLocked(stream) == 0 &&
-		len(stream.Backlog) == 0
-	terminal := isTerminalStreamStatus(stream.Status)
-	stream.mu.Unlock()
+	expected.mu.Lock()
+	if expected.Detached {
+		expected.mu.Unlock()
+		return false
+	}
+	// 在判定孤立的同一临界区内固定来源代次，入队时沿用，不临时取新代号。
+	orphanSource := boundStreamSource(expected.Generation)
+	placeholder := strings.TrimSpace(expected.ConversationID) == "" &&
+		!expected.ProviderActive &&
+		currentPendingExecCountLocked(expected) == 0 &&
+		currentPendingInteractionCountLocked(expected) == 0 &&
+		len(expected.Backlog) == 0
+	terminal := isTerminalStreamStatus(expected.Status)
+	expected.mu.Unlock()
 	if placeholder || terminal {
 		return false
 	}
-	if err := service.postStreamCommandAsync(stream, streamCommand{
+	if err := service.postStreamCommandAsync(expected, streamCommand{
 		Kind:   streamCommandMaybeOrphaned,
+		source: orphanSource,
 		Reason: firstNonEmpty(strings.TrimSpace(reason), "[canceled] RunSSE client disconnected"),
 	}); err != nil {
 		return false
@@ -2112,29 +2493,51 @@ func (service *Service) scheduleOrphanCancelActor(requestID string, reason strin
 }
 
 func (service *Service) cancelOtherConversationActors(ctx context.Context, conversationID string, keepRequestID string, reason string) {
-	if service == nil || service.broker == nil || strings.TrimSpace(conversationID) == "" {
+	normalizedConversationID := strings.TrimSpace(conversationID)
+	if service == nil || service.broker == nil || normalizedConversationID == "" {
 		return
 	}
-	for _, requestID := range service.broker.OtherConversationRequestIDs(conversationID, keepRequestID) {
-		stream, ok := service.broker.Get(requestID)
-		if !ok || stream == nil {
+	normalizedKeepRequestID := strings.TrimSpace(keepRequestID)
+	for _, requestID := range service.broker.OtherConversationRequestIDs(normalizedConversationID, normalizedKeepRequestID) {
+		// 候选枚举不构成最终授权：按 §3.2 先在 broker 读锁取 expected 指针并释放，
+		// 再仅持 expected 流锁做一次最终目标捕获（未 Detached、原目标会话、非 keep、
+		// 非终态且有在途工作），同时固定该对象的来源代次；之后不再重新捕获。
+		expected, ok := service.broker.Get(requestID)
+		if !ok || expected == nil {
 			continue
 		}
-		// 只取消真正有在途工作的 stream；仅占位、尚未开始 run 的 stream 跳过，
-		// 由各自的 run 正常入队，避免并发的两个新 run 互发取消。
-		if !streamHasInFlightWork(stream) {
+		expected.mu.Lock()
+		terminalPhase := expected.Phase == TurnPhaseCanceled || expected.Phase == TurnPhaseCompleted || expected.Phase == TurnPhaseFailed
+		if expected.Detached ||
+			strings.TrimSpace(expected.ConversationID) != normalizedConversationID ||
+			strings.TrimSpace(expected.RequestID) == normalizedKeepRequestID ||
+			isTerminalStreamStatus(expected.Status) ||
+			terminalPhase ||
+			!streamHasInFlightWorkLocked(expected) {
+			expected.mu.Unlock()
 			continue
 		}
-		// 取消命令必须先入队（调用方取消也不丢失），入队后再按请求 ctx 有界等待。
-		if err := service.postStreamCommandWaitContextEnqueue(ctx, stream, streamCommand{
+		source := boundStreamSource(expected.Generation)
+		expected.mu.Unlock()
+		command := streamCommand{
 			Kind: streamCommandCancel,
 			Intent: InboundIntent{
-				Kind:         "cancel",
-				RequestID:    requestID,
-				CancelReason: reason,
+				Kind:           "cancel",
+				RequestID:      requestID,
+				ConversationID: normalizedConversationID,
+				CancelReason:   reason,
 			},
-		}); err != nil && !errors.Is(err, errProviderLoopInterrupted) &&
-			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			source: source,
+		}
+		// 最终快照已完成（expected 与 source 均已固定），在入队之前于锁外调用测试 stage。
+		service.notifyCancelTargetCaptured(expected, source)
+		// 取消命令必须先入队（调用方取消也不丢失），入队后再按请求 ctx 有界等待；
+		// 只投递到捕获的 expected，删除/换代由 D-01 来源校验拒绝。
+		if err := service.postStreamCommandWaitContextEnqueue(ctx, expected, command); err != nil &&
+			!errors.Is(err, errProviderLoopInterrupted) &&
+			!errors.Is(err, errStreamSourceSuperseded) &&
+			!errors.Is(err, context.Canceled) &&
+			!errors.Is(err, context.DeadlineExceeded) {
 			log.Printf("forwarder cancel superseded stream failed request_id=%s err=%v", strings.TrimSpace(requestID), err)
 		}
 	}
@@ -2146,6 +2549,14 @@ func streamHasInFlightWork(stream *ActiveStream) bool {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	return streamHasInFlightWorkLocked(stream)
+}
+
+// streamHasInFlightWorkLocked 要求调用方持有 stream.mu。
+func streamHasInFlightWorkLocked(stream *ActiveStream) bool {
+	if stream == nil {
+		return false
+	}
 	if isTerminalStreamStatus(stream.Status) {
 		return false
 	}
@@ -2171,7 +2582,7 @@ func (service *Service) setTurnPhaseAtGeneration(stream *ActiveStream, phase Tur
 		return false
 	}
 	stream.mu.Lock()
-	if bound && stream.Generation != generation {
+	if generationRejectsLocked(stream, generation, bound) {
 		stream.mu.Unlock()
 		return false
 	}
@@ -2186,9 +2597,11 @@ func rememberPendingProviderCompletion(stream *ActiveStream, completion pendingT
 		return
 	}
 	stream.mu.Lock()
-	copy := mergePendingProviderCompletion(stream.PendingProviderCompletion, completion)
-	stream.PendingProviderCompletion = &copy
-	stream.UpdatedAt = time.Now().UTC()
+	if !stream.commandSupersededLocked() {
+		copy := mergePendingProviderCompletion(stream.PendingProviderCompletion, completion)
+		stream.PendingProviderCompletion = &copy
+		stream.UpdatedAt = time.Now().UTC()
+	}
 	stream.mu.Unlock()
 }
 
@@ -2253,7 +2666,7 @@ func clearPendingProviderCompletionAtGeneration(stream *ActiveStream, generation
 		return false
 	}
 	stream.mu.Lock()
-	if bound && stream.Generation != generation {
+	if generationRejectsLocked(stream, generation, bound) {
 		stream.mu.Unlock()
 		return false
 	}

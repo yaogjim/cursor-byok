@@ -12,7 +12,6 @@ import (
 	_ "image/png"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -72,8 +71,8 @@ type ExecBridge interface {
 
 // Bridge 实现当前 MVP 阶段的执行桥。
 type Bridge struct {
-	// nextMessageID 生成 uint32 级别的桥消息编号。
-	nextMessageID atomic.Uint32
+	// messageIDs 生成 uint32 级别的桥消息编号，内部不回绕，耗尽时显式失败。
+	messageIDs runtimecore.MessageIDAllocator
 }
 
 // NewBridge 创建一个执行桥实例。
@@ -122,7 +121,10 @@ func (bridge *Bridge) OpenExecuteHook(request *agentv1.ExecuteHookRequest, execK
 	if request == nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("execute hook request is required")
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-hook-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -359,13 +361,9 @@ func isStreamingExecKind(kind string) bool {
 	}
 }
 
-// nextID 返回下一个桥消息编号。
-func (bridge *Bridge) nextID() uint32 {
-	current := bridge.nextMessageID.Add(1)
-	if current == 0 {
-		current = bridge.nextMessageID.Add(1)
-	}
-	return current
+// nextID 返回下一个桥消息编号：严格递增、非零、不回绕；编号耗尽时显式失败。
+func (bridge *Bridge) nextID() (uint32, error) {
+	return bridge.messageIDs.Next()
 }
 
 type readExecArgs struct {
@@ -404,7 +402,10 @@ func (bridge *Bridge) openRead(toolCall runtimecore.ToolInvocation) (*agentv1.Ag
 	if err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode Read args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-read-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -442,7 +443,10 @@ func (bridge *Bridge) openWrite(toolCall runtimecore.ToolInvocation) (*agentv1.A
 	if err := json.Unmarshal(toolCall.ArgsJSON, &args); err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode Write args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-write-%d", time.Now().UnixNano())
 	encodingHint := "utf-8"
 	serverMessage := &agentv1.AgentServerMessage{
@@ -480,7 +484,10 @@ func (bridge *Bridge) openDelete(toolCall runtimecore.ToolInvocation) (*agentv1.
 	if err := json.Unmarshal(toolCall.ArgsJSON, &args); err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode Delete args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-delete-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -516,7 +523,10 @@ func (bridge *Bridge) openGlob(toolCall runtimecore.ToolInvocation) (*agentv1.Ag
 	if globPattern == "" {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("glob pattern is required")
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-glob-%d", time.Now().UnixNano())
 	outputMode := "files_with_matches"
 	serverMessage := &agentv1.AgentServerMessage{
@@ -636,7 +646,10 @@ func (bridge *Bridge) openShell(toolCall runtimecore.ToolInvocation) (*agentv1.A
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode Shell args failed: %w", err)
 	}
 	timeout := shellTimeoutFromArgs(args)
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-shell-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -705,7 +718,10 @@ func (bridge *Bridge) openWriteShellStdin(toolCall runtimecore.ToolInvocation) (
 	if err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode WriteShellStdin args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-write-shell-stdin-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -753,7 +769,10 @@ func (bridge *Bridge) openForceBackgroundShell(toolCall runtimecore.ToolInvocati
 	if err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode ForceBackgroundShell args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-force-background-shell-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -789,7 +808,10 @@ func (bridge *Bridge) openTask(openContext OpenExecContext, toolCall runtimecore
 	if subagentType == "" {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("task subagent_type is required")
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	now := time.Now().UTC()
 	execID := fmt.Sprintf("exec-subagent-%d", now.UnixNano())
 	readonly := readBoolArg(args, "readonly", "readOnly")
@@ -851,7 +873,10 @@ func (bridge *Bridge) openGrep(toolCall runtimecore.ToolInvocation) (*agentv1.Ag
 	if err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode Grep args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-grep-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -886,7 +911,10 @@ func (bridge *Bridge) openReadLints(toolCall runtimecore.ToolInvocation) (*agent
 	if len(paths) > 0 {
 		path = strings.TrimSpace(paths[0])
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-diagnostics-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -921,7 +949,10 @@ func (bridge *Bridge) openLs(toolCall runtimecore.ToolInvocation) (*agentv1.Agen
 	if err := json.Unmarshal(toolCall.ArgsJSON, &input); err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode Ls args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-ls-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -966,7 +997,10 @@ func (bridge *Bridge) openMcp(toolCall runtimecore.ToolInvocation) (*agentv1.Age
 	if serverIdentifier == "" && strings.TrimSpace(input.Name) != "" {
 		serverIdentifier = runtimecore.InferMCPServerIdentifier(input.Name)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-mcp-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -1003,7 +1037,10 @@ func (bridge *Bridge) openListMcpResources(toolCall runtimecore.ToolInvocation) 
 	if err := json.Unmarshal(toolCall.ArgsJSON, &input); err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode ListMcpResources args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-list-mcp-resources-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
@@ -1038,7 +1075,10 @@ func (bridge *Bridge) openReadMcpResource(toolCall runtimecore.ToolInvocation) (
 	if err := json.Unmarshal(toolCall.ArgsJSON, &input); err != nil {
 		return nil, runtimecore.PendingExec{}, fmt.Errorf("decode FetchMcpResource args failed: %w", err)
 	}
-	messageID := bridge.nextID()
+	messageID, err := bridge.nextID()
+	if err != nil {
+		return nil, runtimecore.PendingExec{}, err
+	}
 	execID := fmt.Sprintf("exec-read-mcp-resource-%d", time.Now().UnixNano())
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{

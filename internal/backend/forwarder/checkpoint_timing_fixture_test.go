@@ -712,8 +712,10 @@ func TestCheckpointTimingFixtureReconnectReplaysBacklog(t *testing.T) {
 
 // TestCheckpointTimingFixturePublishFailureSkipsSnapshot 用现有 broker 能力制造
 // 发布目标缺失：服务端 broker.Publish 失败进入 checkpoint 同步失败降级，不发布快照。
-// 说明：真实 HTTP RunSSE 的 Send 失败是订阅侧传输错误，不进入该同步失败分支，
-// 当前测试结构无法稳定注入；本用例只覆盖 broker.Publish 失败，两者不等价。
+// 说明：真实 HTTP RunSSE 的 Send 失败是订阅侧传输错误，不进入该同步失败分支；
+// 本用例只覆盖 broker.Publish 失败，两者不等价。发送失败由
+// runsse_send_failure_test.go 的 TestRunSSESendFailureClosesConnectionAndKeepsOtherSessionsIntact
+// 经响应写端单独注入。
 func TestCheckpointTimingFixturePublishFailureSkipsSnapshot(t *testing.T) {
 	fixture := newCheckpointTimingFixture(t)
 	conversation, _, _, err := fixture.service.snapshotCheckpointConversation(fixture.stream)
