@@ -138,7 +138,7 @@ func migrateLegacyAssistantHome() {
 	var rulesInfo os.FileInfo
 	if present[legacyRulesName] {
 		var rulesFiles []confirmedLegacyFile
-		rulesFiles, rulesComplete, rulesInfo = migrateLegacyRulesDir(legacyRoot, target)
+		rulesFiles, rulesComplete, rulesInfo = migrateLegacyRulesDir(legacyRoot)
 		confirmed = append(confirmed, rulesFiles...)
 		if !rulesComplete {
 			unresolved = true
@@ -195,7 +195,7 @@ func openLegacyTargetRoot() (*os.Root, error) {
 
 // migrateLegacyRulesDir 复制旧版 rules 目录的直接子文件。
 // 返回已确证文件、是否全部确证，以及扫描时的目录身份。
-func migrateLegacyRulesDir(legacyRoot *os.Root, targetRoot *os.Root) ([]confirmedLegacyFile, bool, os.FileInfo) {
+func migrateLegacyRulesDir(legacyRoot *os.Root) ([]confirmedLegacyFile, bool, os.FileInfo) {
 	info, err := legacyRoot.Lstat(legacyRulesName)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, true, nil
@@ -214,7 +214,9 @@ func migrateLegacyRulesDir(legacyRoot *os.Root, targetRoot *os.Root) ([]confirme
 		return nil, false, info
 	}
 	defer sourceRoot.Close()
-	targetRulesRoot, err := targetRoot.OpenRoot(legacyRulesName)
+	// 以绝对路径打开目标 rules 根：Go 1.25 在 Windows 上对
+	// Root.OpenRoot("rules") 返回相对 Name()，会导致后续临时文件路径落到进程工作目录。
+	targetRulesRoot, err := os.OpenRoot(RulesRootPath())
 	if err != nil {
 		reportLegacyEvent("rules-target-unavailable", legacyRulesName, legacyRulesName, 0, err)
 		return nil, false, info
