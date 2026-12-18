@@ -1,17 +1,21 @@
 <script setup>
 import Button from "@/components/ui/Button.vue";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { useDialogFocus } from "@/composables/useDialogFocus";
+import { renderMarkdown } from "@/utils/markdown";
 
 const props = defineProps({
   visible: { type: Boolean, default: false },
   title: { type: String, default: "提示" },
   content: { type: String, default: "" },
+  markdown: { type: Boolean, default: false },
   confirmText: { type: String, default: "确定" },
   cancelText: { type: String, default: "取消" },
   showCancel: { type: Boolean, default: true },
   confirmDisabled: { type: Boolean, default: false },
 });
+
+const renderedMarkdown = computed(() => renderMarkdown(props.content));
 
 const emit = defineEmits(["update:visible", "confirm", "cancel"]);
 const panelRef = ref(null);
@@ -60,7 +64,15 @@ function onMaskClick() {
               <h3 class="mb-3 text-base font-medium text-[var(--color-text)]">
                 {{ title }}
               </h3>
-              <p class="mb-5 max-h-[55vh] overflow-y-auto whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-secondary)]">
+              <div
+                v-if="markdown"
+                class="modal-markdown mb-5 max-h-[55vh] overflow-y-auto break-words text-sm leading-relaxed text-[var(--color-text-secondary)]"
+                v-html="renderedMarkdown"
+              />
+              <p
+                v-else
+                class="mb-5 max-h-[55vh] overflow-y-auto whitespace-pre-wrap text-sm leading-relaxed text-[var(--color-text-secondary)]"
+              >
                 {{ content }}
               </p>
               <div class="flex justify-end gap-2">
@@ -94,5 +106,143 @@ function onMaskClick() {
 .modal-content-leave-to {
   opacity: 0;
   transform: scale(0.9) translateY(-10px);
+}
+
+.modal-markdown :deep(> :first-child) {
+  margin-top: 0;
+}
+
+.modal-markdown :deep(> :last-child) {
+  margin-bottom: 0;
+}
+
+.modal-markdown :deep(h1),
+.modal-markdown :deep(h2),
+.modal-markdown :deep(h3),
+.modal-markdown :deep(h4),
+.modal-markdown :deep(h5),
+.modal-markdown :deep(h6) {
+  margin: 0 0 8px;
+  color: var(--color-text);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.modal-markdown :deep(h1) {
+  font-size: 16px;
+}
+
+.modal-markdown :deep(h2) {
+  font-size: 14px;
+}
+
+.modal-markdown :deep(h3),
+.modal-markdown :deep(h4),
+.modal-markdown :deep(h5),
+.modal-markdown :deep(h6) {
+  font-size: 13px;
+}
+
+.modal-markdown :deep(p) {
+  margin: 0 0 8px;
+}
+
+.modal-markdown :deep(ul),
+.modal-markdown :deep(ol) {
+  margin: 0 0 8px;
+  padding-left: 1.25rem;
+}
+
+.modal-markdown :deep(ul) {
+  list-style: disc;
+}
+
+.modal-markdown :deep(ol) {
+  list-style: decimal;
+}
+
+.modal-markdown :deep(li) {
+  margin: 2px 0;
+}
+
+.modal-markdown :deep(li > ul),
+.modal-markdown :deep(li > ol) {
+  margin: 2px 0 0;
+}
+
+.modal-markdown :deep(table) {
+  width: 100%;
+  margin: 0 0 8px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.modal-markdown :deep(th),
+.modal-markdown :deep(td) {
+  padding: 4px 6px;
+  border: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.modal-markdown :deep(th[align="center"]),
+.modal-markdown :deep(td[align="center"]) {
+  text-align: center;
+}
+
+.modal-markdown :deep(th[align="right"]),
+.modal-markdown :deep(td[align="right"]) {
+  text-align: right;
+}
+
+.modal-markdown :deep(th) {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.modal-markdown :deep(blockquote) {
+  margin: 0 0 8px;
+  padding-left: 10px;
+  border-left: 2px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+
+.modal-markdown :deep(hr) {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.modal-markdown :deep(strong) {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.modal-markdown :deep(code) {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--color-surface-muted);
+  font-family: var(--font-num);
+  font-size: 12px;
+}
+
+.modal-markdown :deep(pre) {
+  margin: 0 0 8px;
+  padding: 10px;
+  overflow-x: auto;
+  border-radius: 6px;
+  background: var(--color-surface-muted);
+}
+
+.modal-markdown :deep(pre code) {
+  padding: 0;
+  background: transparent;
+}
+
+.modal-markdown :deep(a) {
+  color: var(--color-primary);
+  text-decoration: underline;
+  word-break: break-all;
 }
 </style>

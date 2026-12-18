@@ -106,9 +106,14 @@ const defaults = normalizeClientPreferences({
 const expectedDefaults = {
   appearance: { theme: "light", palette: "nuanbai" },
   advertising: { enabled: false },
-  updates: { checkOnStartup: false },
+  updates: { checkOnStartup: true },
 };
 assertEqual(defaults, expectedDefaults, "preference defaults mismatch");
+assertEqual(
+  normalizeClientPreferences({ updates: { checkOnStartup: false } }).updates.checkOnStartup,
+  false,
+  "explicitly disabled startup update checks must be preserved",
+);
 
 const systemProjected = buildClientPreferencesFromState({
   appearanceTheme: " SYSTEM ",

@@ -223,6 +223,7 @@ func decodeImportedUserConfig(data []byte) (serverconfig.Config, error) {
 	} else if !errors.Is(err, io.EOF) {
 		return serverconfig.Config{}, fmt.Errorf("解析导入配置尾部失败: %w", err)
 	}
+	serverconfig.ApplyConfigMigrationDefaults(data, &document.Config)
 	normalized, err := serverconfig.NormalizeConfig(document.Config)
 	if err != nil {
 		return serverconfig.Config{}, fmt.Errorf("导入配置校验失败: %w", err)

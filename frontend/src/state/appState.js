@@ -740,7 +740,7 @@ function normalizeConfig(source) {
       hideWindowOnStartup: asBoolean(raw.desktop?.hideWindowOnStartup),
     },
     updates: {
-      checkOnStartup: asBoolean(updates.checkOnStartup),
+      checkOnStartup: asBoolean(updates.checkOnStartup, true),
     },
     subagentReschedule: normalizeSubagentRescheduleConfig(raw.subagentReschedule),
     lastAgentModelHash: asString(raw.lastAgentModelHash),
@@ -1832,8 +1832,11 @@ function localizeReadyContent() {
 
   return [
     `版本：v${version}`,
+    "",
     `发布时间：${date}`,
     actionHint,
+    "",
+    "---",
     "",
     notes || "无更新说明",
   ].join("\n");
@@ -1870,6 +1873,9 @@ export const updateViewState = reactive({
         return localizeUpdateMessage(appState.updateMessage) || localizeUpdateMessage(`当前已是最新版本（v${appState.appVersion || "..."}）。`);
     }
   }),
+  promptMarkdown: computed(() => (
+    appState.updatePromptKind === "available" || appState.updatePromptKind === "ready"
+  )),
   promptConfirmText: computed(() => {
     if (appState.updatePromptKind === "available") {
       return "下载更新";

@@ -32,7 +32,7 @@ export const OBSERVABILITY_LIMITS = Object.freeze({
 export const DEFAULT_CLIENT_PREFERENCES = Object.freeze({
   appearance: { theme: "light", palette: DEFAULT_APPEARANCE_PALETTE },
   advertising: { enabled: false },
-  updates: { checkOnStartup: false },
+  updates: { checkOnStartup: true },
 });
 
 export const DEFAULT_SUBAGENT_RESCHEDULE = Object.freeze({
@@ -271,7 +271,9 @@ export function normalizeClientPreferences(source = {}) {
       enabled: asBoolean(advertising.enabled),
     },
     updates: {
-      checkOnStartup: asBoolean(updates.checkOnStartup),
+      checkOnStartup: updates.checkOnStartup === undefined || updates.checkOnStartup === null
+        ? DEFAULT_CLIENT_PREFERENCES.updates.checkOnStartup
+        : asBoolean(updates.checkOnStartup),
     },
   };
 }

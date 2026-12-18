@@ -27,8 +27,8 @@ func TestDefaultConfigUsesSafeClientPreferences(t *testing.T) {
 	if cfg.Advertising.Enabled {
 		t.Fatal("advertising must be disabled by default")
 	}
-	if cfg.Updates.CheckOnStartup {
-		t.Fatal("startup update checks must be disabled by default")
+	if !cfg.Updates.CheckOnStartup {
+		t.Fatal("startup update checks must be enabled by default")
 	}
 	if cfg.StreamContinuation.Enabled {
 		t.Fatal("streamContinuation must be disabled by default")
@@ -54,6 +54,16 @@ func TestNormalizeConfigNormalizesThemeAndPreservesPreferences(t *testing.T) {
 	if !normalized.Advertising.Enabled || !normalized.Updates.CheckOnStartup {
 		t.Fatal("client preferences were not preserved")
 	}
+
+	input.Updates.CheckOnStartup = false
+	normalized, err = NormalizeConfig(input)
+	if err != nil {
+		t.Fatalf("NormalizeConfig() explicit disable error = %v", err)
+	}
+	if normalized.Updates.CheckOnStartup {
+		t.Fatal("explicitly disabled startup update checks were not preserved")
+	}
+	input.Updates.CheckOnStartup = true
 
 	input.Appearance.Theme = "unsupported"
 	normalized, err = NormalizeConfig(input)
@@ -148,7 +158,7 @@ func TestStoreLoadMigratesMissingClientPreferences(t *testing.T) {
 	if cfg.Observability.Mode != "off" {
 		t.Fatalf("legacy log=false mode = %q, want off", cfg.Observability.Mode)
 	}
-	if cfg.Appearance.Theme != "light" || cfg.Advertising.Enabled || cfg.Updates.CheckOnStartup {
+	if cfg.Appearance.Theme != "light" || cfg.Advertising.Enabled || !cfg.Updates.CheckOnStartup {
 		t.Fatalf("unexpected migrated preferences: %+v", cfg)
 	}
 
@@ -163,6 +173,133 @@ func TestStoreLoadMigratesMissingClientPreferences(t *testing.T) {
 	}
 	if strings.Contains(string(persisted), "\nlog:") || strings.HasPrefix(string(persisted), "log:") {
 		t.Fatalf("migrated config retained legacy log field:\n%s", persisted)
+	}
+	if !strings.Contains(string(persisted), "checkOnStartup: true") {
+		t.Fatalf("migrated config did not persist default startup update check:\n%s", persisted)
+	}
+	if !strings.Contains(string(persisted), "schemaVersion:") {
+		t.Fatalf("migrated config did not persist schema version:\n%s", persisted)
+	}
+}
+
+func TestStoreLoadDefaultsMissingCheckOnStartupToEnabled(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.yaml")
+	legacy := strings.Join([]string{
+		"schemaVersion: 2",
+		"updates: {}",
+		"appearance:",
+		"  theme: dark",
+		"advertising:",
+		"  enabled: false",
+		"",
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	store := NewStore(configPath, filepath.Join(root, "logs"))
+	cfg, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Updates.CheckOnStartup {
+		t.Fatal("missing updates.checkOnStartup should default to enabled")
+	}
+	if cfg.Appearance.Theme != "dark" {
+		t.Fatalf("explicit appearance.theme = %q, want dark", cfg.Appearance.Theme)
+	}
+}
+
+func TestStoreLoadPreservesExplicitlyDisabledCheckOnStartup(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.yaml")
+	legacy := strings.Join([]string{
+		"schemaVersion: 2",
+		"updates:",
+		"  checkOnStartup: false",
+		"appearance:",
+		"  theme: light",
+		"advertising:",
+		"  enabled: false",
+		"",
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	store := NewStore(configPath, filepath.Join(root, "logs"))
+	cfg, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Updates.CheckOnStartup {
+		t.Fatal("explicitly disabled startup update checks must stay disabled")
+	}
+}
+
+func TestStoreLoadMigratesLegacyDisabledCheckOnStartupToEnabled(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.yaml")
+	legacy := strings.Join([]string{
+		"updates:",
+		"  checkOnStartup: false",
+		"appearance:",
+		"  theme: light",
+		"advertising:",
+		"  enabled: false",
+		"",
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	store := NewStore(configPath, filepath.Join(root, "logs"))
+	cfg, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Updates.CheckOnStartup {
+		t.Fatal("legacy config without schemaVersion should migrate startup update checks to enabled")
+	}
+	if cfg.SchemaVersion != CurrentConfigSchemaVersion {
+		t.Fatalf("schemaVersion = %d, want %d", cfg.SchemaVersion, CurrentConfigSchemaVersion)
+	}
+	persisted, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read migrated config: %v", err)
+	}
+	if !strings.Contains(string(persisted), "checkOnStartup: true") || !strings.Contains(string(persisted), "schemaVersion: 2") {
+		t.Fatalf("legacy migration was not persisted:\n%s", persisted)
+	}
+}
+
+func TestStorePartialSaveAppliesLegacyMigrationDefaults(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.yaml")
+	legacy := strings.Join([]string{
+		"updates:",
+		"  checkOnStartup: false",
+		"appearance:",
+		"  theme: light",
+		"advertising:",
+		"  enabled: false",
+		"",
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	store := NewStore(configPath, filepath.Join(root, "logs"))
+	if _, err := store.SaveModelAdapters(context.Background(), []ModelAdapterConfig{}); err != nil {
+		t.Fatalf("SaveModelAdapters() error = %v", err)
+	}
+	cfg, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Updates.CheckOnStartup {
+		t.Fatal("partial save before Load must apply legacy startup update migration")
 	}
 }
 
@@ -195,6 +332,9 @@ func TestStoreLoadMigratesLegacyEnabledLogToFull(t *testing.T) {
 	}
 	if cfg.Observability.Mode != "full" {
 		t.Fatalf("legacy log=true mode = %q, want full", cfg.Observability.Mode)
+	}
+	if !cfg.Updates.CheckOnStartup {
+		t.Fatal("legacy log migration config without schemaVersion should enable startup update checks")
 	}
 
 	persisted, err := os.ReadFile(configPath)

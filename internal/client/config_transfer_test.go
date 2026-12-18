@@ -526,6 +526,26 @@ func TestDecodeImportedUserConfigRoutingContract(t *testing.T) {
 	}
 }
 
+func TestDecodeImportedUserConfigMigratesLegacyUpdateCheckDefault(t *testing.T) {
+	legacy := []byte("updates:\n  checkOnStartup: false\nappearance:\n  theme: light\nadvertising:\n  enabled: false\n")
+	got, err := decodeImportedUserConfig(legacy)
+	if err != nil {
+		t.Fatalf("decodeImportedUserConfig(legacy) error = %v", err)
+	}
+	if !got.Updates.CheckOnStartup {
+		t.Fatal("legacy import without schemaVersion should enable startup update checks")
+	}
+
+	current := []byte("schemaVersion: 2\nupdates:\n  checkOnStartup: false\nappearance:\n  theme: light\nadvertising:\n  enabled: false\n")
+	got, err = decodeImportedUserConfig(current)
+	if err != nil {
+		t.Fatalf("decodeImportedUserConfig(current) error = %v", err)
+	}
+	if got.Updates.CheckOnStartup {
+		t.Fatal("explicitly disabled startup update checks must be preserved when importing current config")
+	}
+}
+
 func newConfigTransferTestService(t *testing.T) *ProxyService {
 	t.Helper()
 	root := t.TempDir()

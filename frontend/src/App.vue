@@ -19,6 +19,7 @@
     :visible="appState.updatePromptVisible"
     :title="updateViewState.promptTitle"
     :content="updateViewState.promptContent"
+    :markdown="updateViewState.promptMarkdown"
     :confirm-text="updateViewState.promptConfirmText"
     :cancel-text="updateViewState.promptCancelText"
     :show-cancel="updateViewState.promptShowCancel"

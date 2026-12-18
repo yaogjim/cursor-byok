@@ -84,6 +84,7 @@ func (store *Store) Load(_ context.Context) (Config, error) {
 	if err := yaml.Unmarshal(data, &current); err != nil {
 		return DefaultConfig(), fmt.Errorf("解析用户配置失败: %w", err)
 	}
+	ApplyConfigMigrationDefaults(data, &current)
 	normalized, err := NormalizeConfig(current)
 	if err != nil {
 		return DefaultConfig(), err
@@ -362,6 +363,7 @@ func (store *Store) readLatestLocked() (Config, error) {
 	if err := yaml.Unmarshal(data, &current); err != nil {
 		return Config{}, fmt.Errorf("解析用户配置失败: %w", err)
 	}
+	ApplyConfigMigrationDefaults(data, &current)
 	return NormalizeConfig(current)
 }
 
@@ -434,6 +436,12 @@ func shouldPersistNormalizedConfig(raw []byte, current Config, normalized Config
 			return true
 		}
 	}
+	if !yamlHasKey(raw, "schemaVersion") || current.SchemaVersion != normalized.SchemaVersion {
+		return true
+	}
+	if !yamlHasNestedKey(raw, "updates", "checkOnStartup") {
+		return true
+	}
 	if yamlHasKey(raw, "log") || current.Observability != normalized.Observability {
 		return true
 	}
@@ -452,19 +460,51 @@ func shouldPersistNormalizedConfig(raw []byte, current Config, normalized Config
 	return false
 }
 
+// ApplyConfigMigrationDefaults 把原始 YAML 缺失的字段补成当前默认值。
+// 旧版配置没有 schemaVersion，无法区分“旧默认关闭”与用户显式关闭，
+// 因此一次性将启动时检查更新迁移为开启；新版本写入 schemaVersion 后，
+// 用户在设置中显式关闭会被保留。
+func ApplyConfigMigrationDefaults(raw []byte, cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if !yamlHasKey(raw, "schemaVersion") {
+		cfg.Updates.CheckOnStartup = DefaultConfig().Updates.CheckOnStartup
+		return
+	}
+	if !yamlHasNestedKey(raw, "updates", "checkOnStartup") {
+		cfg.Updates.CheckOnStartup = DefaultConfig().Updates.CheckOnStartup
+	}
+}
+
 func yamlHasKey(raw []byte, key string) bool {
+	return yamlHasNestedKey(raw, key)
+}
+
+func yamlHasNestedKey(raw []byte, keys ...string) bool {
 	var root yaml.Node
 	if err := yaml.Unmarshal(raw, &root); err != nil {
 		return false
 	}
-	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+	if len(root.Content) == 0 {
 		return false
 	}
-	mapping := root.Content[0]
-	for index := 0; index+1 < len(mapping.Content); index += 2 {
-		if mapping.Content[index].Value == key {
-			return true
+	node := root.Content[0]
+	for _, key := range keys {
+		if node.Kind != yaml.MappingNode {
+			return false
+		}
+		found := false
+		for index := 0; index+1 < len(node.Content); index += 2 {
+			if node.Content[index].Value == key {
+				node = node.Content[index+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
 		}
 	}
-	return false
+	return true
 }

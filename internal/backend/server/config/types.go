@@ -217,7 +217,12 @@ type SubagentRescheduleConfig struct {
 	Enabled bool `json:"enabled" yaml:"enabled"`
 }
 
+// CurrentConfigSchemaVersion 是落盘配置的当前 schema 版本。
+// 旧版本配置没有该字段，可据此区分旧默认值与用户显式选择。
+const CurrentConfigSchemaVersion = 2
+
 type Config struct {
+	SchemaVersion      int                      `json:"schemaVersion,omitempty" yaml:"schemaVersion,omitempty"`
 	LegacyLog          *bool                    `json:"-" yaml:"log,omitempty"`
 	Observability      ObservabilityConfig      `json:"observability" yaml:"observability"`
 	BackendListenAddr  string                   `json:"backendListenAddr" yaml:"backendListenAddr"`
@@ -239,6 +244,7 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
+		SchemaVersion: CurrentConfigSchemaVersion,
 		Observability: ObservabilityConfig{
 			Mode:          DefaultObservabilityMode,
 			RetentionDays: DefaultObservabilityRetentionDays,
@@ -263,7 +269,7 @@ func DefaultConfig() Config {
 			HideWindowOnStartup: false,
 		},
 		Updates: UpdatesConfig{
-			CheckOnStartup: false,
+			CheckOnStartup: true,
 		},
 		Gateway:       DefaultGatewayConfig(),
 		OutboundProxy: netproxy.Config{Enabled: false, URL: ""},
