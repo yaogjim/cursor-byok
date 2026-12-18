@@ -381,6 +381,11 @@ func finalizeLegacyRoot(legacyRoot *os.Root, legacyRootPath string, expected os.
 		reportLegacyEvent("legacy-root-retained", filepath.Base(legacyRootPath), "", 0, err)
 		return
 	}
+	// Windows 不允许删除仍被打开的目录句柄，移除前先释放旧根。
+	if err := legacyRoot.Close(); err != nil {
+		reportLegacyEvent("legacy-root-retained", filepath.Base(legacyRootPath), "", 0, err)
+		return
+	}
 	parent, err := os.OpenRoot(filepath.Dir(legacyRootPath))
 	if err != nil {
 		reportLegacyEvent("legacy-root-retained", filepath.Base(legacyRootPath), "", 0, err)
