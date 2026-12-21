@@ -11,6 +11,8 @@ import (
 )
 
 func newRequestIndexTestStream(historyRoot string) *ActiveStream {
+	// 请求索引按保留期裁剪旧记录；固定日历日期会在过期后让用例随时间失败，因此取相对“现在”的时间。
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	return &ActiveStream{
 		RequestID:      "request-1",
 		ConversationID: "conversation-1",
@@ -24,12 +26,12 @@ func newRequestIndexTestStream(historyRoot string) *ActiveStream {
 			RootConversationID: "conversation-1",
 			Mode:               "agent",
 		},
-		CreatedAt: time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC),
-		UpdatedAt: time.Date(2026, 11, 17, 10, 0, 5, 0, time.UTC),
+		CreatedAt: base,
+		UpdatedAt: base.Add(5 * time.Second),
 		ProviderStreamStats: ProviderStreamStats{
-			StartedAt:    time.Date(2026, 11, 17, 10, 0, 0, 500_000_000, time.UTC),
-			FirstEventAt: time.Date(2026, 11, 17, 10, 0, 1, 265_000_000, time.UTC),
-			FinishedAt:   time.Date(2026, 11, 17, 10, 0, 5, 0, time.UTC),
+			StartedAt:    base.Add(500 * time.Millisecond),
+			FirstEventAt: base.Add(1265 * time.Millisecond),
+			FinishedAt:   base.Add(5 * time.Second),
 			HTTPStatus:   "200",
 			Provider:     "openai",
 			Model:        "deepseek-flash",
