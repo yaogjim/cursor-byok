@@ -973,6 +973,9 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 		case *agentv1.ConversationAction_CancelAction:
 			intent.Kind = "cancel"
 			intent.CancelReason = strings.TrimSpace(item.CancelAction.GetReason())
+			// 显式 CancelAction 来自客户端：空原因是用户停止，客户端自带的已知原因
+			// （如 new_message_submitted）按其含义归类，无法识别则保持 unknown_cancel。
+			intent.CancelOrigin = classifyClientCancelOrigin(intent.CancelReason)
 		default:
 			if intent.StartsRun || intent.HasExplicitMode {
 				if stream, ok := service.broker.Get(intent.RequestID); ok && stream != nil {

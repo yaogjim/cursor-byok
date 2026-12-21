@@ -2449,6 +2449,7 @@ func (service *Service) handleTimerEventAtSource(stream *ActiveStream, source st
 			Kind:                  "cancel",
 			RequestID:             stream.RequestID,
 			CancelReason:          firstNonEmpty(payload.Reason, "[canceled] RunSSE client disconnected"),
+			CancelOrigin:          cancelSourceDisconnect,
 			streamGeneration:      source.generation,
 			streamGenerationBound: source.bound,
 			expectedStream:        stream,
@@ -2526,6 +2527,8 @@ func (service *Service) cancelOtherConversationActors(ctx context.Context, conve
 				RequestID:      requestID,
 				ConversationID: normalizedConversationID,
 				CancelReason:   reason,
+				// cancelOtherConversationActors 仅由同会话新 run 触发（actor.go 的 handleRun 前置取消）。
+				CancelOrigin: cancelSourceSuperseded,
 			},
 			source: source,
 		}
