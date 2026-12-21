@@ -12,7 +12,7 @@
 - 版本来源：`build/config.yml` 的 `info.version` 由 2.5.0 升至 2.6.0；执行 `PATH="$HOME/go/bin:$PATH" task common:update:build-assets` 同步 `build/darwin/Info.plist`、`Info.dev.plist`、`build/windows/info.json`、`wails_tools.nsh`、`wails.exe.manifest`、`build/linux/nfpm/nfpm.yaml`；`go run ./scripts/release version -config ./build/config.yml` 输出 2.6.0，回读 `build/` 均为 2.6.0、无 2.5.0 残留；`release-notes.md` 重写为 v2.6.0。
 - 随本次发布的内容：默认开启启动更新检查并以 Markdown 呈现更新说明；渠道切换与取消按代次隔离并记录实际渠道与回退；历史导入校验附件引用、支持取消与检查点保护；补充结构化诊断事件、测试基础设施与场景脚本、通道切换方案和评审文档。发布提交 `8201d51` 共 46 个文件，连同此前 9 个未推送提交一并推送 `main`。
 - 验证：本次未传 `--build`，本机未编译或打包；本次发布提交 `git diff --check` 通过，未复跑测试。功能验证记录见对应提交与文档；已安装桌面端与外部模型服务尚未实机验收。
-- 发布动作：推送 `main`（`df374c7..8201d51`），创建并推送注释 tag `v2.6.0`（指向 `8201d51`），由 tag 触发远端 CI 构建 macOS arm64/amd64、Windows、Linux 安装包并发布 GitHub Release。本机未构建安装包、未安装。
+- 发布动作：推送 `main`（`df374c7..8201d51`），创建并推送注释 tag `v2.6.0`（指向 `8201d51`），由 tag 触发远端 CI 构建 macOS arm64/amd64、Windows、Linux 安装包并发布 GitHub Release。本机未构建安装包、未安装。远端 CI 运行 [50774513067](https://github.com/yaogjim/cursor-byok/actions/runs/50774513067) 结论 `success`；GitHub Release [v2.6.0](https://github.com/yaogjim/cursor-byok/releases/tag/v2.6.0) 已发布，共 9 个资产（macOS arm64 tar.gz/DMG、macOS amd64 tar.gz、Windows zip/安装包、Linux tar.gz/deb/rpm、`update.json`）。发布记录文档随后以独立提交推送，tag 未移动。
 - 已知缺口不因发布改变：`release-notes.md` 的升级须知和未实机验收项继续有效；详见 `task/todo.md`。
 
 ### v2.5.0 发布（2026-12-17）
