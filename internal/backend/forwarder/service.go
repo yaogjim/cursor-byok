@@ -1075,8 +1075,12 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 		return errStreamCommandSuperseded
 	}
 	intent.UserMessage = normalizeUserMessageForStorage(intent.UserMessage)
-	conversation, effectiveMode, turnSeq, initialEntries, err := service.bootstrapRuntimeConversation(intent)
+	conversation, effectiveMode, turnSeq, initialEntries, err := service.bootstrapRuntimeConversationWithDiag(intent, service.newImportDiagContext(intent, source))
 	if err != nil {
+		// 历史导入失败是该请求的最终状态：在来源代次内提交失败终态，
+		// 之后到达的清理/迟到取消只会命中“已终态”，不能把失败改记成 User aborted request。
+		// 不写会话历史（导入必须原子失败），也不影响已换代的新请求。
+		service.commitImportFailureTerminal(intent, expected, source, err)
 		return err
 	}
 	if intent.RequestContext != nil {
@@ -1567,24 +1571,29 @@ func (service *Service) handleCancelIntent(intent InboundIntent) error {
 	}
 	source := intentStreamSource(intent, stream)
 	if !source.bound {
+		service.recordCancelDiagnostic(intent, requestCancelIgnoredEvent, "source_unbound")
 		return nil
 	}
 	stream.mu.Lock()
 	if !streamGenerationMatchesIntentLocked(stream, intent) || sourceRejectsLocked(stream, source) {
 		stream.mu.Unlock()
+		service.recordCancelDiagnostic(intent, requestCancelIgnoredEvent, "generation_mismatch")
 		return nil
 	}
 	if isTerminalStreamStatus(stream.Status) {
 		stream.mu.Unlock()
+		service.recordCancelDiagnostic(intent, requestCancelIgnoredEvent, "already_terminal")
 		return nil
 	}
 	if targetConversationID := strings.TrimSpace(intent.ConversationID); targetConversationID != "" &&
 		strings.TrimSpace(stream.ConversationID) != targetConversationID {
 		stream.mu.Unlock()
+		service.recordCancelDiagnostic(intent, requestCancelIgnoredEvent, "conversation_mismatch")
 		return nil
 	}
 	snap := snapshotCancelIntentLocked(stream, intent.RequestID, intent.ConversationID)
 	stream.mu.Unlock()
+	service.recordCancelDiagnostic(intent, requestCancelReceivedEvent, "accepted")
 	if hook := service.cancelAfterSnapshotTestHook.Load(); hook != nil {
 		(*hook)(stream)
 	}

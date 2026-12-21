@@ -38,6 +38,23 @@ func stageDiagnosticFieldKeys() []string {
 		"written_bytes",
 		"message_class",
 		"disposition",
+		"import_stage",
+		"attachment_type",
+		"blob_field",
+		"blob_source",
+		"data_size",
+		"imported_turns",
+		"cancel_source",
+		"terminal_reason",
+		"part_type",
+		"part_fields",
+		"turn_index",
+		"stream_generation",
+		"channel_id",
+		"attachment_count",
+		"resolved_attachment_count",
+		"deduplicated_attachment_count",
+		"reference_count",
 	}
 }
 
@@ -266,6 +283,10 @@ func (service *Service) recordStageCapture(ctx context.Context, event stageCaptu
 
 func stageSeverityAndOutcome(status string) (string, string) {
 	switch status {
+	case "started":
+		return observability.SeverityInfo, observability.OutcomeStarted
+	case "ok":
+		return observability.SeverityInfo, observability.OutcomeSucceeded
 	case "failed":
 		return observability.SeverityError, observability.OutcomeFailed
 	case "canceled", "timeout":

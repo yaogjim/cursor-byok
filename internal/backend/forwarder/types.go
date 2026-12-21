@@ -712,8 +712,11 @@ type InboundIntent struct {
 	InteractionResponse      *agentv1.InteractionResponse
 	KVClientMessage          *agentv1.KvClientMessage
 	CancelReason             string
-	IgnoredReason            string
-	Prewarm                  bool
+	// CancelOrigin 是取消来源枚举（cancelSource*），由产生取消的位置显式设置，仅用于诊断。
+	// 为空时 recordCancelDiagnostic 回退到按 CancelReason 文案归类。
+	CancelOrigin  string
+	IgnoredReason string
+	Prewarm       bool
 	// onPersisted 在本条 run 的用户消息与 turn entries 成功落盘后触发，参数是真实落盘的 turn 序号。
 	// 它把“已提交”事实交给 BidiAppend 的序号幂等账本：落盘后即使后续步骤失败，
 	// 客户端重传同一载荷也只能被识别为重复或按准确 turn 恢复，不会把同一个用户回合写第二遍。

@@ -30,6 +30,12 @@ func newRuntimeConversation(conversationID string, mode agentv1.AgentMode) (*Con
 }
 
 func (service *Service) bootstrapRuntimeConversation(intent InboundIntent) (*ConversationFile, agentv1.AgentMode, int64, []HistoryEntry, error) {
+	return service.bootstrapRuntimeConversationWithDiag(intent, importDiagContext{})
+}
+
+// bootstrapRuntimeConversationWithDiag 与 bootstrapRuntimeConversation 相同，
+// 并让历史导入诊断携带来源代次与最终渠道 ID。
+func (service *Service) bootstrapRuntimeConversationWithDiag(intent InboundIntent, diag importDiagContext) (*ConversationFile, agentv1.AgentMode, int64, []HistoryEntry, error) {
 	if service == nil {
 		return nil, agentv1.AgentMode_AGENT_MODE_AGENT, 0, nil, fmt.Errorf("forwarder service is nil")
 	}
@@ -50,10 +56,28 @@ func (service *Service) bootstrapRuntimeConversation(intent InboundIntent) (*Con
 	}
 	importedEntries := []HistoryEntry(nil)
 	if len(conversation.Entries) == 0 && intent.ConversationState != nil {
-		importedEntries, err = service.importConversationState(conversation, intent.ConversationState, intent.PreFetchedBlobs)
+		importStarted := time.Now()
+		diag = service.withImportChannel(diag, intent)
+		service.recordConversationImport(intent, diag, conversationImportStartedEvent, "started", "", 0, map[string]any{
+			"import_stage":   "conversation_state",
+			"imported_turns": len(intent.ConversationState.GetTurns()),
+		})
+		// 诊断关闭时不累积附件报告，保持导入路径零额外开销。
+		var report *importedAttachmentReport
+		if service.stageCapture() != nil {
+			report = newImportedAttachmentReport()
+		}
+		importedEntries, err = service.importConversationStateWithReport(conversation, intent.ConversationState, intent.PreFetchedBlobs, report)
 		if err != nil {
+			category, fields := importFailureDiagnostics(err)
+			fields["imported_turns"] = len(intent.ConversationState.GetTurns())
+			service.recordConversationImport(intent, diag, conversationImportFailedEvent, "failed", category, time.Since(importStarted), fields)
 			return nil, agentv1.AgentMode_AGENT_MODE_AGENT, 0, nil, err
 		}
+		completed := service.recordImportedAttachments(intent, diag, report)
+		completed["import_stage"] = "conversation_state"
+		completed["imported_turns"] = len(conversation.ImportedTurnIDs)
+		service.recordConversationImport(intent, diag, conversationImportCompletedEvent, "ok", "", time.Since(importStarted), completed)
 	}
 	if strings.TrimSpace(conversation.ConversationID) == "" {
 		conversation.ConversationID = strings.TrimSpace(intent.ConversationID)
