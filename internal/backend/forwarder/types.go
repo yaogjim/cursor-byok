@@ -479,6 +479,16 @@ type ProviderStreamStats struct {
 	ProviderErrorSummaryType string
 	ContinuedFromModelCallID string
 	ContinuationIndex        int
+	// 以下为 provider pass 实际使用的渠道事实，由 OnChannelResolved 回调写入（见 channel_facts.go）。
+	// 仅含渠道身份与尝试序号，不含密钥/BaseURL；每个新 provider pass 与新 generation 都从零值开始。
+	// 失败终态保留“最后一次实际尝试”的渠道。
+	ResolvedChannelID     string
+	ResolvedChannelName   string
+	ResolvedProvider      string
+	ResolvedProviderModel string
+	ChannelAttemptIndex   int
+	FallbackUsed          bool
+	FallbackFromChannelID string
 }
 
 // providerPurpose 标识一次上游模型调用的业务用途。
@@ -517,6 +527,9 @@ type ProviderRequest struct {
 	ArtifactPaths       *modeladapter.LLMArtifactPaths
 	RequestBodyOverride map[string]any
 	StreamDiagnostics   *modeladapter.StreamDiagnostics
+	// OnChannelResolved 在 provider 层每次真正向某个渠道发起调用前触发（fallback 时可多次）。
+	// 回调必须快速返回；forwarder 在回调内按 provider token + generation 校验后才写入流状态。
+	OnChannelResolved func(modeladapter.ChannelResolution)
 }
 
 type ProviderGateway interface {

@@ -57,7 +57,7 @@
 
 | 行为 | 测试 | 状态 |
 | --- | --- | --- |
-| 导入事件携带 `turn_index`、`stream_generation`、`channel_id`；`channel_id` 取自 resolver 选中的渠道 ID，不含 URL/密钥 | `import_diagnostics_test.go`：`TestImportBlobResolvedEventsReportSourceAndDeduplicate`、`TestImportFailureEventCarriesTurnIndexAndGeneration` | 已有断言 |
+| 导入事件携带 `turn_index`、`stream_generation`、`planned_channel_id`；`planned_channel_id` 取自 resolver 当前计划选中的渠道 ID（只代表计划，实际渠道见 provider 终态事件的 `actual_channel_id`），不含 URL/密钥 | `import_diagnostics_test.go`：`TestImportBlobResolvedEventsReportSourceAndDeduplicate`、`TestImportFailureEventCarriesTurnIndexAndGeneration` | 已有断言 |
 | `conversation_import_blob_resolved`：每个唯一 Blob 一条，只逐条记 `prefetched`/`local`，`inline` 只进汇总；有 32 条上限，汇总计数仍完整；事件不含内容、密钥或 URL | `TestImportBlobResolvedEventsReportSourceAndDeduplicate`、`TestImportBlobResolvedEventsAreCapped`、`TestImportedBlobSourcesReportOrigin` | 已有断言 |
 | 诊断关闭时不累积附件报告、不发事件 | `TestImportDiagnosticsOffDoesNotAccumulateOrEmit` | 已有断言 |
 | 取消来源由产生处显式设置（`CancelOrigin`），为空才回退到文案归类；`import_failed` 终态是 `cancel_source=not_applicable`，不是取消 | `TestCancelDiagnosticPrefersTypedOriginOverReasonText`、`TestClientCancelActionOriginIsClassifiedAtSource`、`TestImportFailureTerminalIsNotACancelSource` | 已有断言 |
@@ -66,9 +66,13 @@
 | 旧代次取消晚于新代次启动：被忽略并留下 `request_cancel_ignored(generation_mismatch)`，新流保持 active | `TestSameRequestGenerationStaleCancelAfterNewGenerationIsIgnoredWithDiagnostic` | 已有断言 |
 | 用户停止后立即同 `request_id` 重试：旧代次只有一个 canceled 终态，迟到 completed（重试前/后）不覆盖，新代次正常完成 | `TestSameRequestGenerationUserStopThenImmediateRetry`（2 个子用例） | 已有断言 |
 | 上游 completed 与 cancel 同时到达：单一终态，provider/model_call 终态事件各一次；completed 先到则取消命中 `already_terminal` | `TestSameRequestGenerationCancelAndProviderCompletedRaceYieldsSingleTerminal`、`TestSameRequestGenerationCancelAfterCompletedIsIgnored` | 已有断言 |
+| provider 层在每次真正向某个渠道发起调用前触发 `OnChannelResolved`：单渠道 1 次、fallback 每个尝试渠道 1 次（含 `attempt_index`/`fallback_from`）；全部失败保留最后尝试渠道；已有输出后不切换；托管凭据重试不重复上报；回调 panic 不影响请求；回调不含密钥/URL | `internal/backend/agent/model/channel_resolution_test.go`：`TestChannelResolution*` | 已有断言 |
+| forwarder 只接受当前 provider pass、当前 generation 的渠道回调；旧 pass/旧代迟到回调、已退役流一律丢弃；新 pass/新代从零开始，不继承旧渠道 | `channel_facts_test.go`：`TestRecordResolvedChannelRequiresCurrentTokenGenerationAndAttachment`、`TestProviderTerminalChannelFactsDoNotLeakIntoNextTurn`、`TestLateChannelCallbackFromOldGenerationDoesNotOverwriteNewGeneration` | 已有断言 |
+| `provider_stream_finished`/`model_call_final` 输出 `actual_channel_id/name`、`actual_provider(_model)`、`channel_attempt_index`、`fallback_used`、`fallback_from_channel_id`；fallback 成功显示最终渠道，失败终态保留最后尝试渠道，未上报时为 `not_recorded`（不回落到计划渠道）；网关透传回调 | `TestProviderTerminalFieldsReportActualChannelNotPlanned`、`TestProviderTerminalEventsReportFallbackSuccessChannel`、`TestProviderTerminalEventsKeepLastAttemptedChannelOnFailure`、`TestProviderGatewayForwardsOnChannelResolved` | 已有断言 |
+| 导入事件只含 `planned_channel_id`，不出现裸 `channel_id` 或 `actual_*`，计划与实际不混用 | `TestImportBlobResolvedEventsReportSourceAndDeduplicate` | 已有断言 |
 
 - **已知限制**：`provider_timeout` 不是取消路径（deadline/idle timeout 走 provider 失败），因此不放进 `cancel_source`，由终态原因表达；`channel_switch` 在后端没有明确信号，枚举仅预留，换通道目前表现为 `request_superseded`。
-- **预先存在的问题（与本改动无关）**：`TestRecordTurnUsageSnapshotWritesRequestIndexRow`、`TestRecordTurnUsageSnapshotRecordsProviderErrorStatus` 的夹具把时间写死为 2026-11-17，而请求索引默认保留 30 天，当前日期（2026-12-20）下读不到行，整包因此会失败。需要把夹具时间改为相对当前时间。
+- **预先存在的问题（已修复，与本改动无关）**：`TestRecordTurnUsageSnapshotWritesRequestIndexRow`、`TestRecordTurnUsageSnapshotRecordsProviderErrorStatus` 的夹具曾把时间写死为 2026-11-17，超出请求索引 30 天保留期后整包失败；已改为相对当前时间的夹具（独立提交），详见 [基线失败清单](features/通道切顺/基线失败清单.md)。
 - 验证：`go test -race -count=20 -run TestSameRequestGeneration ./internal/backend/forwarder` 通过；相关导入/取消/R17 用例 `-race -count=3` 通过。
 
 ## 3. 隐私与路由合同

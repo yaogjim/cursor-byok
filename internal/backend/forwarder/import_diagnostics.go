@@ -77,20 +77,22 @@ func importFailureDiagnostics(err error) (category string, fields map[string]any
 }
 
 // importDiagContext 是一次导入/终态诊断的关联上下文。
-// conversation_id 与 request_id 已在事件顶层；这里补充换代序号和最终选中的渠道 ID。
+// conversation_id 与 request_id 已在事件顶层；这里补充换代序号和“计划”渠道 ID（planned_channel_id，不是实际渠道）。
 type importDiagContext struct {
 	StreamGeneration uint64
 	GenerationBound  bool
-	// ChannelID 来自 resolver 对该模型选定的渠道（adapter ID，不含密钥/URL）；无法解析时为空。
-	ChannelID string
+	// PlannedChannelID 来自 resolver 对该模型当前计划选定的首选渠道（adapter ID，不含密钥/URL）；
+	// 无法解析时为空。它只代表“计划”：导入发生在 provider 调用之前，fallback 可能让实际渠道不同，
+	// 实际渠道以终态事件的 actual_channel_id 为准，二者不得混用。
+	PlannedChannelID string
 }
 
 func (diag importDiagContext) apply(fields map[string]any) {
 	if diag.GenerationBound {
 		fields["stream_generation"] = diag.StreamGeneration
 	}
-	if diag.ChannelID != "" {
-		fields["channel_id"] = diag.ChannelID
+	if diag.PlannedChannelID != "" {
+		fields["planned_channel_id"] = diag.PlannedChannelID
 	}
 }
 
@@ -100,14 +102,14 @@ func (service *Service) newImportDiagContext(intent InboundIntent, source stream
 }
 
 // withChannel 仅在诊断捕获开启且确实需要发事件时解析渠道 ID。
-// 绝不用模型 ID、Base URL 或密钥冒充 channel_id；解析失败就省略该字段。
+// 绝不用模型 ID、Base URL 或密钥冒充渠道 ID；解析失败就省略 planned_channel_id。
 func (service *Service) withImportChannel(diag importDiagContext, intent InboundIntent) importDiagContext {
-	if service == nil || service.stageCapture() == nil || service.resolver == nil || diag.ChannelID != "" {
+	if service == nil || service.stageCapture() == nil || service.resolver == nil || diag.PlannedChannelID != "" {
 		return diag
 	}
 	channel, err := service.resolver.SelectChannelForModel(context.Background(), strings.TrimSpace(intent.ModelID))
 	if err == nil && channel != nil {
-		diag.ChannelID = strings.TrimSpace(channel.ID)
+		diag.PlannedChannelID = strings.TrimSpace(channel.ID)
 	}
 	return diag
 }

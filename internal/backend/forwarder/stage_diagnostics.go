@@ -50,7 +50,7 @@ func stageDiagnosticFieldKeys() []string {
 		"part_fields",
 		"turn_index",
 		"stream_generation",
-		"channel_id",
+		"planned_channel_id",
 		"attachment_count",
 		"resolved_attachment_count",
 		"deduplicated_attachment_count",

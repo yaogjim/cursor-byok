@@ -1404,6 +1404,9 @@ func providerTerminalFields(modelCallID string, stats ProviderStreamStats) map[s
 	if stats.ContinuationIndex > 0 {
 		fields["continuation_index"] = stats.ContinuationIndex
 	}
+	for key, value := range providerChannelFields(stats) {
+		fields[key] = value
+	}
 	return fields
 }
 

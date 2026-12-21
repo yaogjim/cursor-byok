@@ -2636,6 +2636,9 @@ func (service *Service) driveProviderAtSource(stream *ActiveStream, source strea
 		Observer:           service.recorder,
 		ArtifactPaths:      &modeladapter.LLMArtifactPaths{},
 		StreamDiagnostics:  diagnostics,
+		OnChannelResolved: func(resolution modeladapter.ChannelResolution) {
+			service.recordResolvedChannel(stream, providerSource, currentToken, resolution)
+		},
 	}
 	providerRequest.ThinkingEffort = thinkingEffort
 	if service.debug != nil {

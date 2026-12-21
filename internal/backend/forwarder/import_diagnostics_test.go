@@ -12,7 +12,7 @@ import (
 	legacyruntime "cursor/internal/runtime"
 )
 
-// importDiagTestResolver 只返回固定渠道 ID，用来验证 channel_id 取自最终选中的渠道。
+// importDiagTestResolver 只返回固定渠道 ID，用来验证 planned_channel_id 取自 resolver 当前计划选中的渠道（不是实际 provider 渠道）。
 type importDiagTestResolver struct{ id string }
 
 func (resolver importDiagTestResolver) SelectChannelForModel(context.Context, string) (*legacyruntime.ResolvedChannel, error) {
@@ -80,8 +80,15 @@ func TestImportBlobResolvedEventsReportSourceAndDeduplicate(t *testing.T) {
 		if event.ConversationID != "conv-diag-resolved" || event.CursorRequestID != "req-diag" {
 			t.Fatalf("event missing request/conversation association: %#v", event)
 		}
-		if fmt.Sprint(event.Fields["stream_generation"]) != "7" || event.Fields["channel_id"] != "adapter-7" {
-			t.Fatalf("event missing stream_generation/channel_id: %#v", event.Fields)
+		if fmt.Sprint(event.Fields["stream_generation"]) != "7" || event.Fields["planned_channel_id"] != "adapter-7" {
+			t.Fatalf("event missing stream_generation/planned_channel_id: %#v", event.Fields)
+		}
+		// 导入发生在 provider 调用之前，只能给出“计划”渠道；不得出现易误解的裸 channel_id，
+		// 也不得冒充实际渠道（actual_channel_id 只属于 provider 终态事件）。
+		for _, forbidden := range []string{"channel_id", "actual_channel_id", "actual_channel_name", "fallback_used"} {
+			if _, exists := event.Fields[forbidden]; exists {
+				t.Fatalf("import event must not carry %q: %#v", forbidden, event.Fields)
+			}
 		}
 	}
 	prefetched, local := bySource["prefetched"], bySource["local"]

@@ -73,6 +73,7 @@ func (gateway *DefaultProviderGateway) StartStream(ctx context.Context, req Prov
 		ArtifactPaths:       req.ArtifactPaths,
 		RequestBodyOverride: req.RequestBodyOverride,
 		StreamDiagnostics:   req.StreamDiagnostics,
+		OnChannelResolved:   req.OnChannelResolved,
 	}, sink)
 	if err != nil {
 		return providerTerminalError{cause: err}
