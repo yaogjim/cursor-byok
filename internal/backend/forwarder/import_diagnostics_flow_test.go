@@ -11,21 +11,6 @@ import (
 	"cursor/gen/agentv1"
 )
 
-func TestClassifyCancelSource(t *testing.T) {
-	for reason, want := range map[string]string{
-		"":                                       cancelSourceUser,
-		"user aborted":                           cancelSourceUser,
-		"[canceled] Superseded by newer request": cancelSourceSuperseded,
-		"new_message_submitted":                  cancelSourceSuperseded,
-		"[canceled] RunSSE client disconnected":  cancelSourceDisconnect,
-		"something else entirely":                cancelSourceUnknown,
-	} {
-		if got := classifyCancelSource(reason); got != want {
-			t.Errorf("classifyCancelSource(%q)=%q want %q", reason, got, want)
-		}
-	}
-}
-
 func TestConversationImportDiagnosticsAreSafeAndCategorized(t *testing.T) {
 	secret := []byte("TOP-SECRET-IMAGE-BYTES")
 	for _, test := range []struct {

@@ -10,10 +10,14 @@ import (
 //
 // 回调运行在 provider goroutine 内，因此写入前必须在 stream.mu 内同时校验：
 //   - 流未退役（Detached）；
+//   - 流尚未进入终态（终态一旦提交，实际渠道事实不可再改）；
 //   - 来源代次仍是当前代次；
-//   - provider token 仍是当前 pass 的 token。
+//   - provider token 仍是当前 pass 的 token；
+//   - 当前代次尚未提交取消来源。取消一旦在入队时提交，provider 终态、请求终态与
+//     model_call 终态必须共享同一份渠道快照；否则 providerTerminal 先采字段、随后
+//     broker.cancelAtSource 才置终态之间的迟到 fallback 回调会让三个终态事件渠道不一致。
 //
-// 任一不满足说明这是旧代/旧 pass 的迟到回调，直接丢弃，不得污染新一代或新 pass 的渠道事实。
+// 任一不满足说明这是终态后/取消已提交后/旧代/旧 pass 的迟到回调，直接丢弃，不得改已提交终态或污染新一代/新 pass 的渠道事实。
 // fallback 时本函数会被调用多次，后一次覆盖前一次；失败终态因此保留“最后一次实际尝试”的渠道。
 func (service *Service) recordResolvedChannel(stream *ActiveStream, source streamSource, token uint64, resolution modeladapter.ChannelResolution) bool {
 	if service == nil || stream == nil || token == 0 {
@@ -21,10 +25,13 @@ func (service *Service) recordResolvedChannel(stream *ActiveStream, source strea
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	if stream.Detached || stream.CurrentProviderToken != token {
+	if stream.Detached || isTerminalStreamStatus(stream.Status) || stream.CurrentProviderToken != token {
 		return false
 	}
 	if source.bound && stream.Generation != source.generation {
+		return false
+	}
+	if currentCancellationLocked(stream) != nil {
 		return false
 	}
 	stats := &stream.ProviderStreamStats

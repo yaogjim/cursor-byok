@@ -13,7 +13,7 @@ const (
 	conversationImportStartedEvent   = "conversation_import_started"
 	conversationImportCompletedEvent = "conversation_import_completed"
 	conversationImportFailedEvent    = "conversation_import_failed"
-	// conversationImportBlobResolvedEvent 每个导入操作、每个唯一 Blob 至多一条（见 emitImportedBlobResolved）。
+	// conversationImportBlobResolvedEvent 每个导入操作、每个唯一 Blob 恰好一条（见 recordImportedAttachments），无数量上限。
 	conversationImportBlobResolvedEvent = "conversation_import_blob_resolved"
 	requestCancelReceivedEvent          = "request_cancel_received"
 	requestCancelIgnoredEvent           = "request_cancel_ignored"
@@ -26,10 +26,14 @@ const (
 	cancelSourceSuperseded = "request_superseded"
 	cancelSourceDisconnect = "client_disconnect"
 	cancelSourceUnknown    = "unknown_cancel"
-	// cancelSourceChannelSwitch 为预留值：后端目前没有明确的“换通道”信号，
-	// 换通道只表现为同会话新 run 的 request_superseded，因此不会主动产生该值。
+	// cancelSourceChannelSwitch：同会话新 run 取消旧流，且新模型的计划渠道与旧流本次
+	// 实际解析出的渠道都能确认并且不同。旧流渠道只取已上报的实际渠道；未实测到则退回
+	// request_superseded，绝不查询 resolver 把配置当旧实际，也不伪造。fallback 内部切换不是取消。
 	cancelSourceChannelSwitch = "channel_switch"
-	// cancelSourceContext 为预留值：context.Canceled 目前不经取消 intent 传播。
+	// cancelSourceProviderTimeout：网关 typed 超时（建连/首事件/整呼/流空闲）或 context.DeadlineExceeded。
+	cancelSourceProviderTimeout = "provider_timeout"
+	// cancelSourceContext：provider 因 context.Canceled 结束，但没有任何已提交的取消来源。
+	// 它不再被当作用户取消。
 	cancelSourceContext = "context_canceled"
 	// cancelSourceNotApplicable 用于并非取消的终态（如 import_failed）：
 	// 历史导入失败是请求失败，不是取消，不能伪造成取消来源。
@@ -39,6 +43,16 @@ const (
 // importFailureDiagnostics 把导入错误映射为安全的错误类别与诊断字段。
 func importFailureDiagnostics(err error) (category string, fields map[string]any) {
 	fields = map[string]any{"import_stage": "conversation_state"}
+	// 取消与被换代取代不是导入失败：类别分别是 canceled / superseded，来源取自已提交的取消状态。
+	if canceled, ok := importCanceledFromError(err); ok {
+		fields["cancel_source"] = canceled.Source
+		fields["cancel_reason_code"] = canceled.ReasonCode
+		fields["import_checkpoint"] = canceled.Stage
+		return "canceled", fields
+	}
+	if errors.Is(err, errStreamSourceSuperseded) {
+		return "superseded", fields
+	}
 	var attachment *importedAttachmentError
 	if errors.As(err, &attachment) {
 		fields["import_stage"] = "attachment"
@@ -138,15 +152,12 @@ func (service *Service) recordConversationImport(intent InboundIntent, diag impo
 	})
 }
 
-// maxImportedBlobResolvedEvents 限制单次导入逐条 blob 事件数量，防止带大量图片的长历史刷屏；
-// 超出部分仍计入完成事件的汇总计数。
-const maxImportedBlobResolvedEvents = 32
-
 // recordImportedAttachments 发出去重后的 conversation_import_blob_resolved 事件，并返回
 // 要合并进 conversation_import_completed 的汇总计数。
-//   - 每个唯一 Blob 一条（键为 blob id，同一附件被多个轮次引用只记一次并累计 reference_count）。
-//   - 只逐条记录 prefetched/local：跨通道失败最需要定位的来源；inline 仅计入汇总。
-//   - 事件不含 Blob 内容、完整摘要或错误串。
+//   - 每个唯一 Blob 一条（键为 blob id，同一附件被多个轮次引用只记一次并累计 reference_count），
+//     覆盖 prefetched / local / inline 三种来源，不设静默上限：任何附件数量下“每个附件都有诊断”。
+//   - 事件只含类型/字段/来源/大小/轮次，不含 Blob 内容、完整摘要或错误串，单条体量固定。
+//   - 汇总里 emitted_attachment_event_count 与 resolved_attachment_count 恒等，便于核对没有遗漏。
 func (service *Service) recordImportedAttachments(intent InboundIntent, diag importDiagContext, report *importedAttachmentReport) map[string]any {
 	summary := map[string]any{}
 	if report == nil {
@@ -160,15 +171,8 @@ func (service *Service) recordImportedAttachments(intent InboundIntent, diag imp
 	summary["attachment_count"] = references
 	summary["resolved_attachment_count"] = len(unique)
 	summary["deduplicated_attachment_count"] = references - len(unique)
-	emitted := 0
+	summary["emitted_attachment_event_count"] = len(unique)
 	for _, record := range unique {
-		if record.Source != importedBlobSourcePrefetched && record.Source != importedBlobSourceLocal {
-			continue
-		}
-		if emitted >= maxImportedBlobResolvedEvents {
-			break
-		}
-		emitted++
 		fields := map[string]any{
 			"import_stage":    "attachment",
 			"attachment_type": record.Kind,
@@ -185,39 +189,50 @@ func (service *Service) recordImportedAttachments(intent InboundIntent, diag imp
 	return summary
 }
 
-// classifyCancelSource 只依据既有取消原因枚举/文案归类。空原因来自客户端显式 CancelAction。
-func classifyCancelSource(reason string) string {
-	normalized := strings.ToLower(strings.TrimSpace(reason))
-	switch {
-	case normalized == "":
-		return cancelSourceUser
-	case strings.Contains(normalized, "superseded by newer request"), strings.Contains(normalized, "new_message_submitted"):
-		return cancelSourceSuperseded
-	case strings.Contains(normalized, "client disconnected"):
-		return cancelSourceDisconnect
-	case strings.Contains(normalized, "user aborted"), strings.Contains(normalized, "user stopped"):
-		return cancelSourceUser
+// classifyClientCancelOrigin 归类客户端显式 CancelAction 的来源。
+//
+// proto/agent_v1.proto 的 CancelAction 只有自由文本 reason（以及待处理工具调用解决方式），
+// 没有任何可验证的“用户主动停止”类型信号。空 reason、常见文案或猜测的枚举值都不构成证据，
+// 也无法在不核对已安装客户端的情况下区分用户停止与其他取消来源；因此客户端 CancelAction
+// 一律归为 unknown_cancel，诊断保持保守。显式内部 typed CancelOrigin（例如 user_cancel）仍由
+// 可信内部调用方直接携带，不经过这里。
+func classifyClientCancelOrigin(_ string) string {
+	return cancelSourceUnknown
+}
+
+// normalizeCancelSource 只接受正式取消来源枚举；无法识别或为空时统一落到 unknown_cancel，
+// 不把任意字符串透传到诊断字段。
+func normalizeCancelSource(source string) string {
+	switch strings.TrimSpace(source) {
+	case cancelSourceUser,
+		cancelSourceSuperseded,
+		cancelSourceDisconnect,
+		cancelSourceChannelSwitch,
+		cancelSourceProviderTimeout,
+		cancelSourceContext,
+		cancelSourceUnknown:
+		return strings.TrimSpace(source)
 	default:
 		return cancelSourceUnknown
 	}
 }
 
-// classifyClientCancelOrigin 归类客户端显式 CancelAction 的原因：空原因是用户停止；
-// 客户端自带的已知原因按含义归类；无法识别时为 unknown_cancel，而不是默认归因给用户。
-func classifyClientCancelOrigin(reason string) string {
-	return classifyCancelSource(reason)
-}
-
-// cancelSourceForIntent 优先使用产生取消的位置显式设置的 CancelOrigin，
-// 仅在未设置时回退到按 CancelReason 文案归类（兼容未迁移的调用方）。
+// cancelSourceForIntent 只信任产生取消的位置显式设置的 typed CancelOrigin。
+// 未设置或未识别的枚举一律归为 unknown_cancel，绝不从 CancelReason 自由文本或空值推断来源；
+// CancelReason 仍原样用于 replay/wire 行为，但不参与归因。
 func cancelSourceForIntent(intent InboundIntent) string {
 	if origin := strings.TrimSpace(intent.CancelOrigin); origin != "" {
-		return origin
+		return normalizeCancelSource(origin)
 	}
-	return classifyCancelSource(intent.CancelReason)
+	return cancelSourceUnknown
 }
 
 func (service *Service) recordCancelDiagnostic(intent InboundIntent, event string, result string) {
+	service.recordCancelDiagnosticWithSource(intent, event, result, cancelSourceForIntent(intent))
+}
+
+// recordCancelDiagnosticWithSource 记录取消诊断事件；cancelSource 是已提交的有效来源。
+func (service *Service) recordCancelDiagnosticWithSource(intent InboundIntent, event string, result string, cancelSource string) {
 	if service == nil || service.stageCapture() == nil {
 		return
 	}
@@ -234,9 +249,68 @@ func (service *Service) recordCancelDiagnostic(intent InboundIntent, event strin
 		Status:         status,
 		Fields: map[string]any{
 			"result":        result,
-			"cancel_source": cancelSourceForIntent(intent),
+			"cancel_source": cancelSource,
 		},
 	})
+}
+
+// commitCancelTerminalDiagnostic 在取消被提交为请求终态后记录唯一一条 request_terminal_committed。
+// 只有该代次的 Terminalized 标记首次由本调用置位且流确实处于 canceled 时才发事件，
+// 与 provider 完成/失败竞争时由 actor 串行化保证只有一个终态。
+func (service *Service) commitCancelTerminalDiagnostic(stream *ActiveStream, intent InboundIntent, generation uint64, extra map[string]any) {
+	if service == nil || stream == nil {
+		return
+	}
+	stream.mu.Lock()
+	state := currentCancellationLocked(stream)
+	if state == nil || state.Generation != generation || state.Terminalized || stream.Status != StreamStatusCanceled {
+		stream.mu.Unlock()
+		return
+	}
+	state.Terminalized = true
+	source, reasonCode := state.Source, state.ReasonCode
+	requestID := firstNonEmpty(intent.RequestID, stream.RequestID)
+	conversationID := firstNonEmpty(intent.ConversationID, stream.ConversationID)
+	// 与终态提交在同一临界区取得本次 request/generation 真实已解析的渠道事实
+	// （provider 通过 OnChannelResolved 上报，含 fallback 后最后一次实际尝试）。
+	// 从未解析则保留空字符串；recordResolvedChannel 已拒绝终态后的迟到回调。
+	actualChannelID := strings.TrimSpace(stream.ProviderStreamStats.ResolvedChannelID)
+	actualChannelName := strings.TrimSpace(stream.ProviderStreamStats.ResolvedChannelName)
+	stream.mu.Unlock()
+	if service.stageCapture() == nil {
+		return
+	}
+	fields := map[string]any{
+		"result":              "canceled",
+		"terminal_reason":     "canceled",
+		"cancel_source":       source,
+		"cancel_reason_code":  reasonCode,
+		"stream_generation":   generation,
+		"actual_channel_id":   actualChannelID,
+		"actual_channel_name": actualChannelName,
+	}
+	for key, value := range extra {
+		fields[key] = value
+	}
+	service.recordStageCapture(context.Background(), stageCaptureEvent{
+		Name:           requestTerminalCommittedEvent,
+		Operation:      "agent.cancel",
+		Protocol:       "connect_unary",
+		RequestID:      requestID,
+		ConversationID: conversationID,
+		Status:         "canceled",
+		Fields:         safeStageFields(fields),
+	})
+}
+
+func safeStageFields(fields map[string]any) map[string]any {
+	safe := make(map[string]any, len(fields))
+	for key, value := range fields {
+		if normalized, ok := stageDiagnosticFieldValue(key, value); ok {
+			safe[key] = normalized
+		}
+	}
+	return safe
 }
 
 // commitImportFailureTerminal 把历史导入失败提交为请求终态。只改流状态并发布失败 end，

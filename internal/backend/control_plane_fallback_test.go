@@ -16,6 +16,7 @@ func TestHostControlPlaneEmptyFallbacks(t *testing.T) {
 	for _, signedOut := range []bool{false, true} {
 		manager := newHostConfigTestManager(t)
 		host := &Host{configs: manager}
+		stopHostOnCleanup(t, host)
 		if signedOut {
 			host.controlPlaneAuth = unsignedControlPlaneAuth{}
 		}
@@ -99,6 +100,7 @@ func TestControlPlaneSignedInDoesNotUseEmptyFallback(t *testing.T) {
 func TestHostAnalyticsBatchSignedInStaysLocal(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	host := &Host{configs: manager, controlPlaneAuth: fallbackSignedInAuth{}}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(DefaultHostTestConfig(t, manager, nil)); err != nil {
 		t.Fatal(err)
 	}

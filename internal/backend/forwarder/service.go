@@ -11,6 +11,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +39,7 @@ const (
 	completedExecRetention         = 15 * time.Second
 	nonStreamingExecCloseGrace     = 1500 * time.Millisecond
 	defaultSummaryCompletedThought = "Chat context summarized"
+	defaultServiceCloseTimeout     = 2 * time.Second
 	providerDefaultMaxOutputTokens = 65536
 	providerOutputSafetyTokens     = 1024
 
@@ -273,6 +275,16 @@ type Service struct {
 	subagentRuns             *SubagentRunStore
 	streamContinuationSource streamContinuationSettingsSource
 	testStreamContinuation   *StreamContinuationSettings
+	backgroundCtx            context.Context
+	backgroundCancel         context.CancelFunc
+	backgroundWG             sync.WaitGroup
+	backgroundMu             sync.Mutex
+	backgroundStopped        chan struct{}
+	closeCompleted           chan struct{}
+	backgroundCloseTimeout   time.Duration
+	closeOnce                sync.Once
+	debugCloseOnce           sync.Once
+	closed                   atomic.Bool
 	// actorCommandTestHook 仅由测试注入，用于在 actor 命令执行前建立同步点；
 	// 使用原子指针保证测试设置/清理与 actor 读取在 -race 下安全。
 	actorCommandTestHook atomic.Pointer[actorCommandTestHookFunc]
@@ -421,6 +433,7 @@ func NewServiceWithCredentials(historyRoot string, resolver modeladapter.Channel
 		debugConfig = candidate
 	}
 	debug := newDebugRecorder(historyRoot, broker, debugConfig, captures...)
+	backgroundCtx, backgroundCancel := context.WithCancel(context.Background())
 	service := &Service{
 		store:              store,
 		contentBlobs:       contentBlobs,
@@ -441,6 +454,8 @@ func NewServiceWithCredentials(historyRoot string, resolver modeladapter.Channel
 		interactionBridge:  interactionbridge.NewBridge(),
 		appendSeq:          newAppendSequenceTracker(),
 		subagentRuns:       NewSubagentRunStore(historyRoot),
+		backgroundCtx:      backgroundCtx,
+		backgroundCancel:   backgroundCancel,
 	}
 	if store != nil {
 		store.observe = service.observeSessionStoreIO
@@ -455,10 +470,142 @@ func NewServiceWithCredentials(historyRoot string, resolver modeladapter.Channel
 }
 
 func (service *Service) Close() {
-	if service == nil || service.debug == nil {
+	if service == nil {
 		return
 	}
-	service.debug.Close()
+	if err := service.CloseContext(context.Background()); err != nil {
+		log.Printf("forwarder background workers did not stop: %v", err)
+	}
+}
+
+// BeginClose 仅启动停止（幂等、不等待）；后台任务退出状态用 BackgroundWorkersExited 查询。
+func (service *Service) BeginClose() {
+	if service == nil {
+		return
+	}
+	service.initiateBackgroundStop()
+}
+
+// CloseContext 启动停止（幂等）并按调用方 context 等待后台任务和诊断写入器退出。
+// 等待同时受 backgroundCloseTimeout 限制；超时或取消后可以再次调用等待。
+func (service *Service) CloseContext(ctx context.Context) error {
+	if service == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stopped := service.initiateBackgroundStop()
+	if service.debug != nil {
+		service.debugCloseOnce.Do(func() {
+			go func() {
+				<-stopped
+				service.debug.Close()
+				close(service.closeCompleted)
+			}()
+		})
+	}
+	return service.waitBackgroundWorkers(ctx, service.closeCompleted)
+}
+
+func (service *Service) initiateBackgroundStop() <-chan struct{} {
+	service.closeOnce.Do(func() {
+		service.backgroundMu.Lock()
+		service.closed.Store(true)
+		backgroundCancel := service.backgroundCancel
+		stopped := make(chan struct{})
+		service.backgroundStopped = stopped
+		service.closeCompleted = stopped
+		if service.debug != nil {
+			service.closeCompleted = make(chan struct{})
+		}
+		service.backgroundMu.Unlock()
+		if backgroundCancel != nil {
+			backgroundCancel()
+		}
+		go func() {
+			service.backgroundWG.Wait()
+			close(stopped)
+		}()
+	})
+	service.backgroundMu.Lock()
+	stopped := service.backgroundStopped
+	service.backgroundMu.Unlock()
+	return stopped
+}
+
+func (service *Service) waitBackgroundWorkers(ctx context.Context, stopped <-chan struct{}) error {
+	select {
+	case <-stopped:
+		return nil
+	default:
+	}
+	timeout := service.backgroundCloseTimeout
+	if timeout <= 0 {
+		timeout = defaultServiceCloseTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case <-stopped:
+		return nil
+	case <-waitCtx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
+		return waitCtx.Err()
+	}
+}
+
+// IsClosed 仅表示停止流程已开始；是否已完成需看 BackgroundWorkersExited。
+func (service *Service) IsClosed() bool {
+	return service != nil && service.closed.Load()
+}
+
+// BackgroundWorkersExited 仅在后台任务和诊断写入器均已退出后返回 true。
+func (service *Service) BackgroundWorkersExited() bool {
+	if service == nil {
+		return true
+	}
+	service.backgroundMu.Lock()
+	stopped := service.closeCompleted
+	service.backgroundMu.Unlock()
+	if stopped == nil {
+		return false
+	}
+	select {
+	case <-stopped:
+		return true
+	default:
+		return false
+	}
+}
+
+func (service *Service) startBackgroundWorker(worker func(context.Context)) {
+	if service == nil || worker == nil {
+		return
+	}
+	service.backgroundMu.Lock()
+	if service.closed.Load() {
+		service.backgroundMu.Unlock()
+		return
+	}
+	ctx := service.backgroundCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	service.backgroundWG.Add(1)
+	service.backgroundMu.Unlock()
+	go func() {
+		defer service.backgroundWG.Done()
+		worker(ctx)
+	}()
+}
+
+// StartBackgroundWorkerForTest 供跨包生命周期测试注入可控后台 worker；
+// 生产代码不调用，注册语义与内部后台 worker 完全一致。
+func (service *Service) StartBackgroundWorkerForTest(worker func(context.Context)) {
+	service.startBackgroundWorker(worker)
 }
 
 func (service *Service) ActiveProviderCount() int {
@@ -973,8 +1120,8 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 		case *agentv1.ConversationAction_CancelAction:
 			intent.Kind = "cancel"
 			intent.CancelReason = strings.TrimSpace(item.CancelAction.GetReason())
-			// 显式 CancelAction 来自客户端：空原因是用户停止，客户端自带的已知原因
-			// （如 new_message_submitted）按其含义归类，无法识别则保持 unknown_cancel。
+			// CancelAction 协议只有自由文本 reason，没有可验证的用户停止信号：
+			// CancelReason 保留原状用于 replay/wire 行为，诊断来源一律 unknown_cancel。
 			intent.CancelOrigin = classifyClientCancelOrigin(intent.CancelReason)
 		default:
 			if intent.StartsRun || intent.HasExplicitMode {
@@ -1078,8 +1225,21 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 		return errStreamCommandSuperseded
 	}
 	intent.UserMessage = normalizeUserMessageForStorage(intent.UserMessage)
-	conversation, effectiveMode, turnSeq, initialEntries, err := service.bootstrapRuntimeConversationWithDiag(intent, service.newImportDiagContext(intent, source))
+	guard := service.newImportGuard(expected, source)
+	conversation, effectiveMode, turnSeq, initialEntries, err := service.bootstrapRuntimeConversationWithCheckpoint(intent, service.newImportDiagContext(intent, source), guard.checkpointFunc())
 	if err != nil {
+		if canceled, ok := importCanceledFromError(err); ok {
+			// 导入被取消：终态是 canceled（不是 import_failed），不写任何历史条目；
+			// 之后排在邮箱里的取消命令只会命中 already_terminal。
+			// 请求已经收口为 canceled，命令按“已处理”返回 nil：序号账本记为已提交，
+			// 客户端对同一载荷的重传是重复而不会重启已被取消的导入。
+			service.commitImportCancelTerminal(intent, expected, source, canceled)
+			return nil
+		}
+		if errors.Is(err, errStreamSourceSuperseded) {
+			// 来源代次已被换代/流已退役：新一代拥有该请求，旧导入静默退出，不提交任何终态。
+			return err
+		}
 		// 历史导入失败是该请求的最终状态：在来源代次内提交失败终态，
 		// 之后到达的清理/迟到取消只会命中“已终态”，不能把失败改记成 User aborted request。
 		// 不写会话历史（导入必须原子失败），也不影响已换代的新请求。
@@ -1112,6 +1272,18 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 	if !streamGenerationMatchesIntentLocked(expected, intent) || !source.matchesLocked(expected) || isTerminalIntentStreamLocked(expected) {
 		expected.mu.Unlock()
 		return errStreamSourceSuperseded
+	}
+	// 本次运行执行过历史导入时，持久化前再复核一次取消：越过这里之后才写入导入历史与用户回合。
+	// （没有导入的普通运行保持既有行为：先落盘，随后的取消命令写 control 条目。）
+	if guard.executed() {
+		if err := guard.verifyLocked(importCheckpointBeforePersist); err != nil {
+			expected.mu.Unlock()
+			if canceled, ok := importCanceledFromError(err); ok {
+				service.commitImportCancelTerminal(intent, expected, source, canceled)
+				return nil
+			}
+			return err
+		}
 	}
 	if service.store != nil {
 		if rewindDecision.Apply {
@@ -1594,9 +1766,15 @@ func (service *Service) handleCancelIntent(intent InboundIntent) error {
 		service.recordCancelDiagnostic(intent, requestCancelIgnoredEvent, "conversation_mismatch")
 		return nil
 	}
+	// 取消来源先到先得：入队时已提交（如换渠道/被取代）的来源优先于本 intent 自带的来源；
+	// 没有入队前提交（orphan 定时器、直接调用 handler）时在此提交。
+	effectiveCancelSource := cancelSourceForIntent(intent)
+	if state, _ := commitCancellationLocked(stream, source.generation, effectiveCancelSource, time.Now()); state != nil {
+		effectiveCancelSource = state.Source
+	}
 	snap := snapshotCancelIntentLocked(stream, intent.RequestID, intent.ConversationID)
 	stream.mu.Unlock()
-	service.recordCancelDiagnostic(intent, requestCancelReceivedEvent, "accepted")
+	service.recordCancelDiagnosticWithSource(intent, requestCancelReceivedEvent, "accepted", effectiveCancelSource)
 	if hook := service.cancelAfterSnapshotTestHook.Load(); hook != nil {
 		(*hook)(stream)
 	}
@@ -1659,6 +1837,7 @@ func (service *Service) handleCancelIntent(intent InboundIntent) error {
 	stream.ProviderStreamStats.ProtocolFinalStatus = "canceled"
 	stream.ProviderStreamStats.ModelCallFinalStatus = "not_finalized"
 	stream.ProviderStreamStats.Attribution = "client"
+	stream.ProviderStreamStats.CancelSource = effectiveCancelSource
 	applyProviderStreamDiagnostics(&stream.ProviderStreamStats, stream.ProviderStreamDiagnostics, context.Canceled, len(stream.ConfirmedCheckpointBlobs) > 0)
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
@@ -1671,6 +1850,9 @@ func (service *Service) handleCancelIntent(intent InboundIntent) error {
 	cancelErr := service.broker.cancelAtSource(stream, source, firstNonEmpty(intent.CancelReason, "[canceled] User aborted request"))
 	if errors.Is(cancelErr, errStreamSourceSuperseded) {
 		return nil
+	}
+	if cancelErr == nil {
+		service.commitCancelTerminalDiagnostic(stream, intent, source.generation, nil)
 	}
 	if !service.recordModelCallFinalAtGeneration(stream, "canceled", source.generation, true) {
 		return cancelErr

@@ -167,6 +167,9 @@ type ActiveStream struct {
 
 	CurrentModelCallID string
 	Generation         uint64
+	// Cancellation 是当前代次已提交的取消来源（入队时置位，换代时清空）；
+	// 读取方必须经 currentCancellationLocked 再校验代次。
+	Cancellation *CancellationState
 	// bindingRevision 在已有流被 OpenStream 重新选中并刷新时递增；恢复路径捕获目标时
 	// 固定该边界，只读校验期间若流被新轮重新绑定则拒绝覆盖，不依赖易失的先后检查。
 	bindingRevision uint64
@@ -479,6 +482,9 @@ type ProviderStreamStats struct {
 	ProviderErrorSummaryType string
 	ContinuedFromModelCallID string
 	ContinuationIndex        int
+	// CancelSource 仅用于诊断：取消/超时终态的来源（cancelSource* 枚举）。
+	// 与 Attribution 相互独立——Attribution 被续写逻辑依赖，取值保持不变。
+	CancelSource string
 	// 以下为 provider pass 实际使用的渠道事实，由 OnChannelResolved 回调写入（见 channel_facts.go）。
 	// 仅含渠道身份与尝试序号，不含密钥/BaseURL；每个新 provider pass 与新 generation 都从零值开始。
 	// 失败终态保留“最后一次实际尝试”的渠道。
@@ -726,7 +732,7 @@ type InboundIntent struct {
 	KVClientMessage          *agentv1.KvClientMessage
 	CancelReason             string
 	// CancelOrigin 是取消来源枚举（cancelSource*），由产生取消的位置显式设置，仅用于诊断。
-	// 为空时 recordCancelDiagnostic 回退到按 CancelReason 文案归类。
+	// 为空或未识别时统一落到 unknown_cancel，绝不从 CancelReason 自由文本推断。
 	CancelOrigin  string
 	IgnoredReason string
 	Prewarm       bool

@@ -48,11 +48,22 @@ func (service *Service) importConversationState(item *ConversationFile, state *a
 // importConversationStateWithReport 与 importConversationState 相同，并把成功校验/解析的
 // 历史附件登记到 report（nil 表示不累积诊断）。
 func (service *Service) importConversationStateWithReport(item *ConversationFile, state *agentv1.ConversationStateStructure, prefetchedBlobs []*agentv1.PreFetchedBlob, report *importedAttachmentReport) ([]HistoryEntry, error) {
+	return service.importConversationStateWithCheckpoint(item, state, prefetchedBlobs, report, nil)
+}
+
+// importConversationStateWithCheckpoint 与 importConversationStateWithReport 相同，并在固定位置调用 checkpoint：
+// 读取预取 blob 后、root messages 解析后、model entries 构造后、每个 turn 解析前、
+// 每个内容 blob 写入前、返回前。checkpoint 返回错误时立即中止，且不修改 item（失败不留下半份导入）。
+// 已写入的内容寻址 blob 是可接受的孤儿（见 import_checkpoint.go）。
+func (service *Service) importConversationStateWithCheckpoint(item *ConversationFile, state *agentv1.ConversationStateStructure, prefetchedBlobs []*agentv1.PreFetchedBlob, report *importedAttachmentReport, checkpoint importCheckpointFunc) ([]HistoryEntry, error) {
 	if item == nil || state == nil {
 		return nil, nil
 	}
 	prefetched, err := newImportedBlobStore(prefetchedBlobs)
 	if err != nil {
+		return nil, err
+	}
+	if err := runImportCheckpoint(checkpoint, importCheckpointPrefetchedBlobs); err != nil {
 		return nil, err
 	}
 	blobs := importedBlobSources{prefetched: prefetched}
@@ -63,10 +74,16 @@ func (service *Service) importConversationStateWithReport(item *ConversationFile
 	if err != nil {
 		return nil, err
 	}
+	if err := runImportCheckpoint(checkpoint, importCheckpointRootMessages); err != nil {
+		return nil, err
+	}
 	nativeComplete := nativeRoot && len(rootMessages) > 0
 	entries := make([]HistoryEntry, 0, 2)
 	modelEntries, err := importedConversationStateModelEntries(state, blobs)
 	if err != nil {
+		return nil, err
+	}
+	if err := runImportCheckpoint(checkpoint, importCheckpointModelEntries); err != nil {
 		return nil, err
 	}
 	entries = append(entries, modelEntries...)
@@ -121,7 +138,7 @@ func (service *Service) importConversationStateWithReport(item *ConversationFile
 			Payload: payload,
 		})
 	}
-	importedIDs, nodes, err := collectImportedTurnGraphReport(state.GetTurns(), blobs, report)
+	importedIDs, nodes, err := collectImportedTurnGraphCheckpoint(state.GetTurns(), blobs, report, checkpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +147,10 @@ func (service *Service) importConversationStateWithReport(item *ConversationFile
 	if service != nil {
 		store = service.contentBlobs
 	}
-	if err := persistImportedTurnGraph(store, nodes); err != nil {
+	if err := persistImportedTurnGraphCheckpoint(store, nodes, checkpoint); err != nil {
+		return nil, err
+	}
+	if err := runImportCheckpoint(checkpoint, importCheckpointBeforeReturn); err != nil {
 		return nil, err
 	}
 	// 所有输入和 entry 编码成功后才更新调用者元数据，失败不留下半份导入。

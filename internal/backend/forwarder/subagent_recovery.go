@@ -12,6 +12,7 @@
 package forwarder
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,17 +33,23 @@ func (service *Service) startSubagentRecovery() {
 	if service == nil || service.subagentRuns == nil {
 		return
 	}
-	go func() {
-		records, err := service.subagentRuns.ScanRecovery()
+	service.startBackgroundWorker(func(ctx context.Context) {
+		records, err := service.subagentRuns.ScanRecoveryContext(ctx)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
 			log.Printf("subagent_recovery scan_failed err=%v", err)
 			return
 		}
-		if len(records) == 0 {
+		if ctx.Err() != nil || len(records) == 0 {
 			return
 		}
 		log.Printf("subagent_recovery recovering_runs count=%d", len(records))
 		for _, record := range records {
+			if ctx.Err() != nil {
+				return
+			}
 			if record == nil {
 				continue
 			}
@@ -51,7 +58,7 @@ func (service *Service) startSubagentRecovery() {
 					record.Identity.SubagentRunID, err)
 			}
 		}
-	}()
+	})
 }
 
 // recoverSubagentTerminalPrepared 对一个 terminal_prepared 的 run 执行

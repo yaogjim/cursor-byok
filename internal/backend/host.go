@@ -30,7 +30,10 @@ const healthPath = "/healthz"
 
 const tabServerBaseURL = "https://tab.leokun.cn"
 
-const shutdownDrainTimeout = 5 * time.Second
+const (
+	shutdownDrainTimeout           = 5 * time.Second
+	shutdownBackgroundCloseTimeout = 2 * time.Second
+)
 
 const (
 	ShutdownReasonAppQuit     = "app_quit"
@@ -45,6 +48,7 @@ const (
 	ShutdownOutcomeDrained        = "drained"
 	ShutdownOutcomeCanceled       = "canceled"
 	ShutdownOutcomeAlreadyStopped = "already_stopped"
+	ShutdownOutcomeTimedOut       = "timed_out"
 	ShutdownOutcomeError          = "error"
 )
 
@@ -54,12 +58,13 @@ type ShutdownCause struct {
 }
 
 type ShutdownReport struct {
-	Reason              string
-	Initiator           string
-	ActiveProviderCount int
-	DrainDuration       time.Duration
-	CancelCount         int
-	Outcome             string
+	Reason                  string
+	Initiator               string
+	ActiveProviderCount     int
+	DrainDuration           time.Duration
+	CancelCount             int
+	Outcome                 string
+	BackgroundWorkersExited bool
 }
 
 type Host struct {
@@ -72,10 +77,16 @@ type Host struct {
 	controlPlaneAuth   upstream.AuthorizationProvider
 	credentials        subscriptionauth.CredentialResolver
 
-	runMu         sync.RWMutex
-	httpServer    *http.Server
-	agentModule   *forwarder.Module
-	agentSessions *upstream.AgentSessionStore // Shared by handlers across configuration rebuilds.
+	runMu                 sync.RWMutex
+	stopInProgress        chan struct{}
+	drainTimeout          time.Duration
+	backgroundCloseBudget time.Duration
+	httpServer            *http.Server
+	agentModule           *forwarder.Module
+	// pendingCloseModules 保留已开始停止但后台任务尚未确认退出的模块，
+	// 使重复 Stop / 后续 wait 能继续等待同一批后台任务。
+	pendingCloseModules []*forwarder.Module
+	agentSessions       *upstream.AgentSessionStore // Shared by handlers across configuration rebuilds.
 
 	lastRunErr error
 
@@ -312,25 +323,74 @@ func (host *Host) StopWithCause(ctx context.Context, cause ShutdownCause) error 
 		cause.Initiator = ShutdownInitiatorStopProxy
 	}
 
-	drainCtx, cancelDrain := context.WithTimeout(ctx, shutdownDrainTimeout)
-	defer cancelDrain()
 	startedAt := time.Now()
+	var (
+		serverInstance        *http.Server
+		module                *forwarder.Module
+		pendingModules        []*forwarder.Module
+		drainTimeout          time.Duration
+		backgroundCloseBudget time.Duration
+		stopDone              chan struct{}
+	)
+	for {
+		host.runMu.Lock()
+		if inProgress := host.stopInProgress; inProgress != nil {
+			host.runMu.Unlock()
+			select {
+			case <-inProgress:
+				continue
+			case <-ctx.Done():
+				err := ctx.Err()
+				host.recordShutdown(cause, 0, time.Since(startedAt), 0, ShutdownOutcomeTimedOut, false)
+				return err
+			}
+		}
+		stopDone = make(chan struct{})
+		host.stopInProgress = stopDone
+		serverInstance = host.httpServer
+		module = host.agentModule
+		host.httpServer = nil
+		host.agentModule = nil
+		pendingModules = append([]*forwarder.Module(nil), host.pendingCloseModules...)
+		if module != nil {
+			pendingModules = appendPendingCloseModule(pendingModules, module)
+			host.pendingCloseModules = append([]*forwarder.Module(nil), pendingModules...)
+		}
+		drainTimeout = host.drainTimeout
+		backgroundCloseBudget = host.backgroundCloseBudget
+		host.runMu.Unlock()
+		break
+	}
+	defer func() {
+		host.runMu.Lock()
+		if host.stopInProgress == stopDone {
+			host.stopInProgress = nil
+		}
+		close(stopDone)
+		host.runMu.Unlock()
+	}()
 
-	host.runMu.Lock()
-	serverInstance := host.httpServer
-	module := host.agentModule
-	host.httpServer = nil
-	host.agentModule = nil
-	host.runMu.Unlock()
+	if drainTimeout <= 0 {
+		drainTimeout = shutdownDrainTimeout
+	}
+	drainCtx, cancelDrain := context.WithTimeout(ctx, drainTimeout)
+	defer cancelDrain()
+
+	if serverInstance == nil && module == nil && len(pendingModules) == 0 {
+		host.recordShutdown(cause, 0, time.Since(startedAt), 0, ShutdownOutcomeAlreadyStopped, true)
+		return nil
+	}
 
 	activeCount := 0
 	if module != nil {
 		activeCount = module.ActiveProviderCount()
 	}
-
-	if serverInstance == nil && module == nil {
-		host.recordShutdown(cause, 0, time.Since(startedAt), 0, ShutdownOutcomeAlreadyStopped)
-		return nil
+	// 后台维护/恢复任务与活跃 provider drain 相互独立：先启动后台停止，
+	// 让其在 drain 期间退出，随后再在同一 context/deadline 内等待并如实报告结果。
+	for _, pendingModule := range pendingModules {
+		if pendingModule != nil {
+			pendingModule.BeginClose()
+		}
 	}
 
 	var shutdownErr error
@@ -345,26 +405,164 @@ func (host *Host) StopWithCause(ctx context.Context, cause ShutdownCause) error 
 	if module != nil && module.ActiveProviderCount() > 0 {
 		cancelCount = module.CancelActiveProviders(shutdownCancelMessage(cause))
 	}
-	if module != nil {
-		module.Close()
+
+	backgroundBudget := backgroundCloseBudget
+	if backgroundBudget <= 0 {
+		backgroundBudget = shutdownBackgroundCloseTimeout
 	}
+	planCtx, cancelBackground := context.WithTimeout(ctx, backgroundBudget)
+	defer cancelBackground()
+
+	var backgroundErr error
+	stillPending := make([]*forwarder.Module, 0, len(pendingModules))
+	for _, pendingModule := range pendingModules {
+		if pendingModule == nil {
+			continue
+		}
+		if err := pendingModule.CloseContext(planCtx); err != nil {
+			stillPending = append(stillPending, pendingModule)
+			backgroundErr = errors.Join(backgroundErr, err)
+		}
+	}
+	host.runMu.Lock()
+	finalPending := mergePendingCloseModules(host.pendingCloseModules, pendingModules, stillPending)
+	if len(finalPending) == 0 {
+		host.pendingCloseModules = nil
+	} else {
+		host.pendingCloseModules = finalPending
+	}
+	host.runMu.Unlock()
 	if serverInstance != nil {
 		_ = serverInstance.Close()
 	}
 
+	backgroundExited := len(finalPending) == 0
 	drainDuration := time.Since(startedAt)
 	outcome := ShutdownOutcomeDrained
+	if serverInstance == nil && module == nil && backgroundExited {
+		outcome = ShutdownOutcomeAlreadyStopped
+	}
 	if cancelCount > 0 {
 		outcome = ShutdownOutcomeCanceled
 	}
-	if shutdownErr != nil && !errors.Is(shutdownErr, context.DeadlineExceeded) && !errors.Is(shutdownErr, context.Canceled) && !errors.Is(shutdownErr, http.ErrServerClosed) {
+	if shutdownErr != nil && !isIgnorableShutdownError(shutdownErr) {
 		outcome = ShutdownOutcomeError
 	}
-	host.recordShutdown(cause, activeCount, drainDuration, cancelCount, outcome)
-	if shutdownErr != nil && !errors.Is(shutdownErr, context.DeadlineExceeded) && !errors.Is(shutdownErr, context.Canceled) && !errors.Is(shutdownErr, http.ErrServerClosed) {
-		return shutdownErr
+	if backgroundErr != nil && outcome != ShutdownOutcomeError {
+		if errors.Is(backgroundErr, context.DeadlineExceeded) || errors.Is(backgroundErr, context.Canceled) {
+			outcome = ShutdownOutcomeTimedOut
+		} else {
+			outcome = ShutdownOutcomeError
+		}
 	}
-	return nil
+	host.recordShutdown(cause, activeCount, drainDuration, cancelCount, outcome, backgroundExited)
+	resultErr := shutdownErr
+	if resultErr != nil && isIgnorableShutdownError(resultErr) {
+		resultErr = nil
+	}
+	if backgroundErr != nil {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, backgroundErr)
+		} else {
+			resultErr = backgroundErr
+		}
+	}
+	return resultErr
+}
+
+func appendPendingCloseModule(modules []*forwarder.Module, module *forwarder.Module) []*forwarder.Module {
+	if module == nil {
+		return modules
+	}
+	for _, existing := range modules {
+		if existing == module {
+			return modules
+		}
+	}
+	return append(modules, module)
+}
+
+func mergePendingCloseModules(current, snapshot, stillPending []*forwarder.Module) []*forwarder.Module {
+	result := make([]*forwarder.Module, 0, len(stillPending)+len(current))
+	seen := make(map[*forwarder.Module]struct{}, len(stillPending)+len(current))
+	for _, module := range stillPending {
+		if module == nil {
+			continue
+		}
+		if _, ok := seen[module]; ok {
+			continue
+		}
+		result = append(result, module)
+		seen[module] = struct{}{}
+	}
+	inSnapshot := make(map[*forwarder.Module]struct{}, len(snapshot))
+	for _, module := range snapshot {
+		if module != nil {
+			inSnapshot[module] = struct{}{}
+		}
+	}
+	for _, module := range current {
+		if module == nil {
+			continue
+		}
+		if _, ok := seen[module]; ok {
+			continue
+		}
+		// 本次 Stop 快照里的模块已经由上面的等待结果决定去留。
+		if _, ok := inSnapshot[module]; ok {
+			continue
+		}
+		// 保留并行 rebuild 新登记且尚未退出的模块。
+		if module.BackgroundWorkersExited() {
+			continue
+		}
+		result = append(result, module)
+		seen[module] = struct{}{}
+	}
+	return result
+}
+
+func (host *Host) trackPendingCloseModuleLocked(module *forwarder.Module) {
+	if host == nil || module == nil {
+		return
+	}
+	host.pendingCloseModules = appendPendingCloseModule(host.pendingCloseModules, module)
+}
+
+func (host *Host) removePendingCloseModuleLocked(module *forwarder.Module) {
+	if host == nil || module == nil {
+		return
+	}
+	filtered := host.pendingCloseModules[:0]
+	for _, pending := range host.pendingCloseModules {
+		if pending != nil && pending != module {
+			filtered = append(filtered, pending)
+		}
+	}
+	if len(filtered) == 0 {
+		host.pendingCloseModules = nil
+		return
+	}
+	host.pendingCloseModules = append([]*forwarder.Module(nil), filtered...)
+}
+
+func (host *Host) finishPendingModuleClose(module *forwarder.Module) {
+	if host == nil || module == nil {
+		return
+	}
+	if err := module.CloseContext(context.Background()); err != nil {
+		return
+	}
+	host.runMu.Lock()
+	host.removePendingCloseModuleLocked(module)
+	host.runMu.Unlock()
+}
+
+func isIgnorableShutdownError(err error) bool {
+	return err == nil ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, http.ErrServerClosed)
 }
 
 func (host *Host) LastShutdown() ShutdownReport {
@@ -407,14 +605,15 @@ func shutdownCancelMessage(cause ShutdownCause) string {
 	return fmt.Sprintf("shutdown reason=%s initiator=%s", strings.TrimSpace(cause.Reason), strings.TrimSpace(cause.Initiator))
 }
 
-func (host *Host) recordShutdown(cause ShutdownCause, activeCount int, drainDuration time.Duration, cancelCount int, outcome string) {
+func (host *Host) recordShutdown(cause ShutdownCause, activeCount int, drainDuration time.Duration, cancelCount int, outcome string, backgroundWorkersExited bool) {
 	report := ShutdownReport{
-		Reason:              cause.Reason,
-		Initiator:           cause.Initiator,
-		ActiveProviderCount: activeCount,
-		DrainDuration:       drainDuration,
-		CancelCount:         cancelCount,
-		Outcome:             outcome,
+		Reason:                  cause.Reason,
+		Initiator:               cause.Initiator,
+		ActiveProviderCount:     activeCount,
+		DrainDuration:           drainDuration,
+		CancelCount:             cancelCount,
+		Outcome:                 outcome,
+		BackgroundWorkersExited: backgroundWorkersExited,
 	}
 	host.runMu.Lock()
 	host.lastShutdown = report
@@ -422,13 +621,14 @@ func (host *Host) recordShutdown(cause ShutdownCause, activeCount int, drainDura
 
 	drainMS := drainDuration.Milliseconds()
 	logger.Infof(
-		"backend shutdown reason=%s initiator=%s active_providers=%d drain_ms=%d cancel_count=%d outcome=%s",
+		"backend shutdown reason=%s initiator=%s active_providers=%d drain_ms=%d cancel_count=%d outcome=%s background_workers_exited=%t",
 		cause.Reason,
 		cause.Initiator,
 		activeCount,
 		drainMS,
 		cancelCount,
 		outcome,
+		backgroundWorkersExited,
 	)
 	if host.observability == nil {
 		return
@@ -437,7 +637,7 @@ func (host *Host) recordShutdown(cause ShutdownCause, activeCount int, drainDura
 	switch outcome {
 	case ShutdownOutcomeCanceled:
 		semantic = observability.OutcomeCanceled
-	case ShutdownOutcomeError:
+	case ShutdownOutcomeError, ShutdownOutcomeTimedOut:
 		semantic = observability.OutcomeFailed
 	case ShutdownOutcomeAlreadyStopped:
 		semantic = observability.OutcomeSucceeded
@@ -454,12 +654,13 @@ func (host *Host) recordShutdown(cause ShutdownCause, activeCount int, drainDura
 		Severity:            observability.SeverityInfo,
 		DurationMS:          drainMS,
 		Fields: map[string]any{
-			"reason":                cause.Reason,
-			"initiator":             cause.Initiator,
-			"active_provider_count": activeCount,
-			"drain_duration_ms":     drainMS,
-			"cancel_count":          cancelCount,
-			"outcome":               outcome,
+			"reason":                    cause.Reason,
+			"initiator":                 cause.Initiator,
+			"active_provider_count":     activeCount,
+			"drain_duration_ms":         drainMS,
+			"cancel_count":              cancelCount,
+			"outcome":                   outcome,
+			"background_workers_exited": backgroundWorkersExited,
 		},
 	})
 }
@@ -1238,7 +1439,11 @@ func (host *Host) rebuildLocked(cfg serverconfig.Config) error {
 	previousModule := host.agentModule
 	host.agentModule = agentModule
 	if previousModule != nil {
-		previousModule.Close()
+		// 先同步发起停止，保持 rebuild 返回时旧 Service 已关闭的承诺；
+		// 后台等待与清理异步进行，超时未退出的模块登记到 pending，供后续 Stop 继续等待和如实报告。
+		previousModule.BeginClose()
+		host.trackPendingCloseModuleLocked(previousModule)
+		go host.finishPendingModuleClose(previousModule)
 	}
 	return nil
 }

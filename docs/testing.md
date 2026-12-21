@@ -73,6 +73,18 @@ task test:select -- --scenario frontend-i18n
 
 这些测试使用本地模拟和隔离的测试数据，不代替真机、已安装的 Cursor 客户端、真实账号或服务商的验收。
 
+## 通道切换改动的合并前检查
+
+从仓库根目录运行：
+
+```sh
+go test ./internal/backend/... -count=1 -timeout=8m
+go test -race ./internal/backend/forwarder -count=1 -timeout=5m \
+  -run 'Test.*(Cancel|ChannelSwitch|Generation|ImportBlobResolvedEventsAreNotCapped|Terminal|BackgroundWorker)'
+```
+
+完整后端套件包含转发器和模型路由。检查导入中取消、导入失败后迟到取消、取消后上游完成、快速切换和旧代次隔离；确认实际发出的模型请求与运行时、终态的渠道 ID/名称一致。导入未请求上游时没有实际渠道。取消来源无法由协议确认时保留 `unknown_cancel`。如果涉及 Host 或转发器关停，再用 `GOMAXPROCS=1 go test ./internal/backend -run '^TestHostGetManagedSkillsUnsignedFallbackEmptySkills$' -count=1000 -timeout=3m` 复检临时目录清理。
+
 <details>
 <summary>按需查看：实跑耗时和覆盖清单</summary>
 

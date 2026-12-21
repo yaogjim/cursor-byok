@@ -9,6 +9,7 @@
 package forwarder
 
 import (
+	"context"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -691,8 +692,19 @@ func activeSubagentAttempt(record *SubagentAttemptsRecord, attemptID string) (*S
 //
 // 每个 run 在单次锁内完成 load/validate/update，消除 TOCTOU。
 func (s *SubagentRunStore) ScanRecovery() ([]*SubagentRunRecord, error) {
+	return s.ScanRecoveryContext(context.Background())
+}
+
+// ScanRecoveryContext 与 ScanRecovery 相同，但在遍历 run 目录期间响应取消。
+func (s *SubagentRunStore) ScanRecoveryContext(ctx context.Context) ([]*SubagentRunRecord, error) {
 	if s == nil {
 		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
@@ -703,6 +715,9 @@ func (s *SubagentRunStore) ScanRecovery() ([]*SubagentRunRecord, error) {
 	}
 	var recoverable []*SubagentRunRecord
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !entry.IsDir() {
 			continue
 		}

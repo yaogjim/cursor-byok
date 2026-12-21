@@ -107,6 +107,34 @@ func TestRecordResolvedChannelRequiresCurrentTokenGenerationAndAttachment(t *tes
 	}
 }
 
+func TestRecordResolvedChannelRejectsTerminalStream(t *testing.T) {
+	for _, status := range []StreamStatus{StreamStatusCanceled, StreamStatusCompleted, StreamStatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			service, stream, _ := testCheckpointBlobProjection(t)
+			stream.mu.Lock()
+			stream.CurrentProviderToken = 5
+			stream.Status = status
+			stream.Generation = 9
+			stream.ProviderStreamStats = ProviderStreamStats{
+				Attempt:             2,
+				ResolvedChannelID:   "ch-before",
+				ResolvedChannelName: "name-ch-before",
+				FallbackUsed:        true,
+				ChannelAttemptIndex: 2,
+			}
+			stream.mu.Unlock()
+			if service.recordResolvedChannel(stream, boundStreamSource(9), 5, channelResolution("ch-after", 3, "ch-before")) {
+				t.Fatalf("terminal status %s accepted a late channel callback", status)
+			}
+			stats := channelFactsStats(stream)
+			if stats.ResolvedChannelID != "ch-before" || stats.ResolvedChannelName != "name-ch-before" ||
+				!stats.FallbackUsed || stats.ChannelAttemptIndex != 2 {
+				t.Fatalf("terminal channel facts were mutated: %#v", stats)
+			}
+		})
+	}
+}
+
 func TestProviderTerminalFieldsReportActualChannelNotPlanned(t *testing.T) {
 	stats := ProviderStreamStats{
 		Provider: "openai", Model: "gpt-x", Attempt: 1,

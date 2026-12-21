@@ -36,6 +36,8 @@ const (
 	commandStageSubagentRecoveryLegacyAfterLookup = "subagent_recovery_legacy_after_lookup"
 	// commandStageAwaitShellTerminalFileRead：AwaitShell 已在流锁外读完终端文件，尚未重新加锁复核来源并写入后台 shell 状态。
 	commandStageAwaitShellTerminalFileRead = "await_shell_terminal_file_read"
+	// commandStageMailboxFullWait：取消/命令入队时 mailbox 已满，已释放 stream.mu，尚未等待重试。
+	commandStageMailboxFullWait = "mailbox_full_wait"
 )
 
 // actorDequeueTestHookFunc 在 actor 收到信封之后、首次代次比较之前被调用。

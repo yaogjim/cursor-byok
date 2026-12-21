@@ -1,6 +1,7 @@
 package forwarder
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -14,37 +15,86 @@ import (
 
 const historyMaintenanceLockStaleAfter = 30 * time.Minute
 const historyMaintenanceTempStaleAfter = 5 * time.Minute
+const historyMaintenanceLockRetryMin = 25 * time.Millisecond
+const historyMaintenanceLockRetryMax = time.Second
 
 func (service *Service) startHistoryMaintenance() {
 	if service == nil || service.store == nil {
 		return
 	}
-	go func() {
-		if err := service.runHistoryMaintenance(); err != nil {
-			log.Printf("forwarder history maintenance failed: %v", err)
+	service.startBackgroundWorker(func(ctx context.Context) {
+		backoff := historyMaintenanceLockRetryMin
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			ran, err := service.runHistoryMaintenanceAttempt(ctx)
+			if err != nil {
+				log.Printf("forwarder history maintenance failed: %v", err)
+				return
+			}
+			if ran || ctx.Err() != nil {
+				return
+			}
+			// 重建交接时旧 Service 的 worker 可能仍持有历史维护锁；
+			// 旧 Service 随后被 Close 取消并释放锁，新 worker 需要重试接力，
+			// 而不是把持锁当成“无需维护”后永久退出。
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > historyMaintenanceLockRetryMax {
+				backoff = historyMaintenanceLockRetryMax
+			}
 		}
-	}()
+	})
 }
 
 func (service *Service) runHistoryMaintenance() error {
+	return service.runHistoryMaintenanceContext(context.Background())
+}
+
+func (service *Service) runHistoryMaintenanceContext(ctx context.Context) error {
+	_, err := service.runHistoryMaintenanceAttempt(ctx)
+	return err
+}
+
+// runHistoryMaintenanceAttempt 返回 ran=false 表示锁被其他 worker 持有，未执行清理。
+func (service *Service) runHistoryMaintenanceAttempt(ctx context.Context) (bool, error) {
+	if service == nil || service.store == nil {
+		return true, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return true, nil
+	}
 	historyRoot := strings.TrimSpace(service.store.HistoryDir())
 	if historyRoot == "" {
-		return nil
+		return true, nil
 	}
 	release, ok, err := acquireHistoryMaintenanceLock(historyRoot)
 	if err != nil || !ok {
-		return err
+		return ok, err
 	}
 	defer release()
 
 	entries, err := os.ReadDir(historyRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return true, nil
 		}
-		return err
+		return true, err
 	}
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return true, nil
+		}
 		if !entry.IsDir() {
 			cleanupRootLegacyHistoryArtifact(historyRoot, entry.Name())
 			continue
@@ -54,9 +104,9 @@ func (service *Service) runHistoryMaintenance() error {
 			cleanupManagedDebugArtifacts(path)
 			continue
 		}
-		service.cleanupConversationLegacyArtifacts(path)
+		service.cleanupConversationLegacyArtifacts(ctx, path)
 	}
-	return nil
+	return true, nil
 }
 
 func cleanupRootLegacyHistoryArtifact(historyRoot string, name string) {
@@ -93,7 +143,7 @@ func isRootLegacyHistoryArtifact(name string) bool {
 	return false
 }
 
-func (service *Service) cleanupConversationLegacyArtifacts(conversationDir string) {
+func (service *Service) cleanupConversationLegacyArtifacts(ctx context.Context, conversationDir string) {
 	for _, name := range []string{
 		"turns",
 		"active",
@@ -106,6 +156,9 @@ func (service *Service) cleanupConversationLegacyArtifacts(conversationDir strin
 		"conversation.json",
 		"entries.jsonl",
 	} {
+		if ctx.Err() != nil {
+			return
+		}
 		path := filepath.Join(conversationDir, name)
 		if err := os.RemoveAll(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("forwarder legacy cleanup failed path=%s err=%v", path, err)
@@ -116,6 +169,9 @@ func (service *Service) cleanupConversationLegacyArtifacts(conversationDir strin
 		return
 	}
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		if !entry.IsDir() {
 			if strings.Contains(entry.Name(), ".tmp-") {
 				cleanupStaleHistoryTempArtifact(filepath.Join(conversationDir, entry.Name()))
@@ -129,6 +185,9 @@ func (service *Service) cleanupConversationLegacyArtifacts(conversationDir strin
 		if err := os.RemoveAll(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("forwarder numeric legacy cleanup failed path=%s err=%v", path, err)
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	payloadDir := filepath.Join(conversationDir, "debug", "payloads")
 	if stats, cleanupErr := logsink.CleanupPayloadDirectory(payloadDir, true); cleanupErr != nil {

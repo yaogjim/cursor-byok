@@ -70,8 +70,8 @@ func TestImportBlobResolvedEventsReportSourceAndDeduplicate(t *testing.T) {
 	}
 
 	resolved := capture.eventNamed(conversationImportBlobResolvedEvent)
-	if len(resolved) != 2 {
-		t.Fatalf("blob_resolved events = %d, want 2 (prefetched + local, inline only counted): %+v", len(resolved), resolved)
+	if len(resolved) != 3 {
+		t.Fatalf("blob_resolved events = %d, want 3 (prefetched + local + inline, one per unique blob): %+v", len(resolved), resolved)
 	}
 	bySource := map[string]map[string]any{}
 	for _, event := range resolved {
@@ -91,9 +91,12 @@ func TestImportBlobResolvedEventsReportSourceAndDeduplicate(t *testing.T) {
 			}
 		}
 	}
-	prefetched, local := bySource["prefetched"], bySource["local"]
-	if prefetched == nil || local == nil {
-		t.Fatalf("sources = %#v, want prefetched and local", bySource)
+	prefetched, local, inline := bySource["prefetched"], bySource["local"], bySource["inline"]
+	if prefetched == nil || local == nil || inline == nil {
+		t.Fatalf("sources = %#v, want prefetched, local and inline", bySource)
+	}
+	if inline["attachment_type"] != "video" || fmt.Sprint(inline["reference_count"]) != "1" || fmt.Sprint(inline["data_size"]) != fmt.Sprint(len(inlineData)) {
+		t.Fatalf("inline event fields = %#v", inline)
 	}
 	if prefetched["attachment_type"] != "image" || fmt.Sprint(prefetched["reference_count"]) != "2" || fmt.Sprint(prefetched["turn_index"]) != "1" || fmt.Sprint(prefetched["data_size"]) != fmt.Sprint(len(prefetchedData)) {
 		t.Fatalf("prefetched event fields = %#v", prefetched)
@@ -122,29 +125,74 @@ func TestImportBlobResolvedEventsReportSourceAndDeduplicate(t *testing.T) {
 	}
 }
 
-func TestImportBlobResolvedEventsAreCapped(t *testing.T) {
+// 逐附件诊断没有静默上限：附件数远超过旧的 32 条上限时，每个唯一 Blob 仍恰好一条事件，
+// 覆盖 prefetched/local/inline 三种来源，并正确汇总重复引用。
+func TestImportBlobResolvedEventsAreNotCapped(t *testing.T) {
 	capture := &stageTestCapture{}
 	service := newStageTestService(t, capture)
 	service.contentBlobs = NewContentBlobStore(t.TempDir())
-	total := maxImportedBlobResolvedEvents + 8
-	fixtures := make([]attachmentFixture, 0, total)
-	for index := 0; index < total; index++ {
-		data := []byte(fmt.Sprintf("capped-image-%d", index))
-		if err := service.contentBlobs.Put(digestTestBytes(data), data); err != nil {
-			t.Fatal(err)
+	const unique = 100 // 远大于旧的 32 条上限
+	fixtures := make([]attachmentFixture, 0, unique+3)
+	var blobs []*agentv1.PreFetchedBlob
+	wantSources := map[string]int{}
+	for index := 0; index < unique; index++ {
+		data := []byte(fmt.Sprintf("uncapped-image-%d", index))
+		switch index % 3 {
+		case 0: // prefetched
+			blobs = append(blobs, &agentv1.PreFetchedBlob{Id: digestTestBytes(data), Value: data})
+			fixtures = append(fixtures, attachmentFixture{kind: "image", form: formBareBlobID, data: data})
+			wantSources["prefetched"]++
+		case 1: // local
+			if err := service.contentBlobs.Put(digestTestBytes(data), data); err != nil {
+				t.Fatal(err)
+			}
+			fixtures = append(fixtures, attachmentFixture{kind: "image", form: formBareBlobID, data: data})
+			wantSources["local"]++
+		default: // inline
+			fixtures = append(fixtures, attachmentFixture{kind: "image", form: formBlobIDWithData, data: data})
+			wantSources["inline"]++
 		}
-		fixtures = append(fixtures, attachmentFixture{kind: "image", form: formBareBlobID, data: data})
 	}
-	state, blobs := combineAttachmentTurnStates(t, fixtures)
-	if err := bootstrapForImportDiag(service, "conv-diag-capped", state, blobs, importDiagContext{}); err != nil {
+	// 再重复引用前 3 个附件：只增加 reference_count，不增加事件。
+	for index := 0; index < 3; index++ {
+		fixtures = append(fixtures, fixtures[index])
+	}
+	state, built := combineAttachmentTurnStates(t, fixtures)
+	blobs = append(blobs, built...)
+	if err := bootstrapForImportDiag(service, "conv-diag-uncapped", state, blobs, importDiagContext{}); err != nil {
 		t.Fatalf("import error = %v", err)
 	}
-	if got := len(capture.eventNamed(conversationImportBlobResolvedEvent)); got != maxImportedBlobResolvedEvents {
-		t.Fatalf("blob_resolved events = %d, want cap %d", got, maxImportedBlobResolvedEvents)
+	resolved := capture.eventNamed(conversationImportBlobResolvedEvent)
+	if len(resolved) != unique {
+		t.Fatalf("blob_resolved events = %d, want %d (no silent cap)", len(resolved), unique)
+	}
+	gotSources := map[string]int{}
+	duplicated := 0
+	for _, event := range resolved {
+		source, _ := event.Fields["blob_source"].(string)
+		gotSources[source]++
+		if fmt.Sprint(event.Fields["reference_count"]) == "2" {
+			duplicated++
+		}
+	}
+	for source, want := range wantSources {
+		if gotSources[source] != want {
+			t.Fatalf("events by source = %#v, want %#v", gotSources, wantSources)
+		}
+	}
+	if duplicated != 3 {
+		t.Fatalf("events with reference_count=2: %d, want 3", duplicated)
 	}
 	completed := capture.eventNamed(conversationImportCompletedEvent)
-	if len(completed) != 1 || fmt.Sprint(completed[0].Fields["attachment_count"]) != fmt.Sprint(total) || fmt.Sprint(completed[0].Fields["resolved_attachment_count"]) != fmt.Sprint(total) {
-		t.Fatalf("completed summary must still count every attachment: %+v", completed)
+	if len(completed) != 1 {
+		t.Fatalf("completed events = %d, want 1", len(completed))
+	}
+	fields := completed[0].Fields
+	if fmt.Sprint(fields["attachment_count"]) != fmt.Sprint(unique+3) ||
+		fmt.Sprint(fields["resolved_attachment_count"]) != fmt.Sprint(unique) ||
+		fmt.Sprint(fields["deduplicated_attachment_count"]) != "3" ||
+		fmt.Sprint(fields["emitted_attachment_event_count"]) != fmt.Sprint(unique) {
+		t.Fatalf("completed summary = %#v", fields)
 	}
 }
 
@@ -236,8 +284,10 @@ func TestCancelDiagnosticPrefersTypedOriginOverReasonText(t *testing.T) {
 		{"typed origin wins over reason text", InboundIntent{CancelOrigin: cancelSourceChannelSwitch, CancelReason: "user aborted"}, cancelSourceChannelSwitch},
 		{"typed superseded", InboundIntent{CancelOrigin: cancelSourceSuperseded, CancelReason: "anything"}, cancelSourceSuperseded},
 		{"typed disconnect with opaque reason", InboundIntent{CancelOrigin: cancelSourceDisconnect, CancelReason: "opaque"}, cancelSourceDisconnect},
-		{"empty origin falls back to reason", InboundIntent{CancelReason: "user aborted"}, cancelSourceUser},
+		{"typed user", InboundIntent{CancelOrigin: cancelSourceUser}, cancelSourceUser},
+		{"empty origin ignores reason text", InboundIntent{CancelReason: "user aborted"}, cancelSourceUnknown},
 		{"empty origin unknown reason stays unknown", InboundIntent{CancelReason: "mystery"}, cancelSourceUnknown},
+		{"unknown typed origin maps to unknown not passthrough", InboundIntent{CancelOrigin: "channel_switch_from_client", CancelReason: "user aborted"}, cancelSourceUnknown},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := cancelSourceForIntent(test.intent); got != test.want {
@@ -255,11 +305,18 @@ func TestCancelDiagnosticPrefersTypedOriginOverReasonText(t *testing.T) {
 	}
 }
 
-func TestClientCancelActionOriginIsClassifiedAtSource(t *testing.T) {
+func TestClientCancelActionWithoutProtocolEvidenceIsAlwaysUnknown(t *testing.T) {
 	for reason, want := range map[string]string{
-		"":                      cancelSourceUser,
-		"new_message_submitted": cancelSourceSuperseded,
+		"":                      cancelSourceUnknown,
+		"new_message_submitted": cancelSourceUnknown,
+		"user aborted":          cancelSourceUnknown,
+		"user stopped":          cancelSourceUnknown,
 		"something odd":         cancelSourceUnknown,
+		// 客户端取消只有自由文本 reason；文案/未证实枚举不能产生任何可信取消来源。
+		"channel_switch":    cancelSourceUnknown,
+		"switch channel":    cancelSourceUnknown,
+		"provider_timeout":  cancelSourceUnknown,
+		"client_disconnect": cancelSourceUnknown,
 	} {
 		if got := classifyClientCancelOrigin(reason); got != want {
 			t.Errorf("classifyClientCancelOrigin(%q) = %q, want %q", reason, got, want)

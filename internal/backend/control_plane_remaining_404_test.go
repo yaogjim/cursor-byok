@@ -20,6 +20,7 @@ import (
 func TestHostScmConnectionStatusLocalDisconnected(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(DefaultHostTestConfig(t, manager, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -55,6 +56,7 @@ func TestHostScmConnectionStatusLocalDisconnected(t *testing.T) {
 func TestHostReportCommitAiAnalyticsReturnsEmpty(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(DefaultHostTestConfig(t, manager, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +73,7 @@ func TestHostUpdateConversationMetadataLocalEmptyOfficialForwarded(t *testing.T)
 	const path = "/agent.v1.AgentService/UpdateConversationMetadata"
 	manager := newHostConfigTestManager(t)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(DefaultHostTestConfig(t, manager, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +126,7 @@ func TestHostUpdateConversationMetadataLocalEmptyOfficialForwarded(t *testing.T)
 func TestHostNameTabStaysNotFound(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(DefaultHostTestConfig(t, manager, nil)); err != nil {
 		t.Fatal(err)
 	}

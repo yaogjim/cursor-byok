@@ -34,6 +34,7 @@ func TestCursorBackendContractHealthzTracesAndProcedures(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	cfg := DefaultHostTestConfig(t, manager, nil)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -72,6 +73,7 @@ func TestHostAgentModelSwitchNudgeForwardsOfficial(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	cfg := DefaultHostTestConfig(t, manager, nil)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -210,6 +212,7 @@ func TestHostGetManagedSkillsUnsignedFallbackEmptySkills(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	cfg := DefaultHostTestConfig(t, manager, nil)
 	host := &Host{configs: manager, controlPlaneAuth: unsignedControlPlaneAuth{}}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -248,6 +251,7 @@ func TestGatewayDuoHostCatalogIdentity(t *testing.T) {
 				cfg.ModelAdapters = []serverconfig.ModelAdapterConfig{cliCatalogStaticAdapter("Model A", "https://provider.example/v1", "provider-secret", officialID, 1)}
 			})
 			host := &Host{configs: manager}
+			stopHostOnCleanup(t, host)
 			if err := host.rebuild(cfg); err != nil {
 				t.Fatal(err)
 			}
@@ -333,6 +337,7 @@ func TestGatewayDuoRunSSESurvivesConfigRebuild(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	cfg := DefaultHostTestConfig(t, manager, nil)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +391,7 @@ func TestGatewayDuoHostOAuthBothModes(t *testing.T) {
 			manager := newHostConfigTestManager(t)
 			cfg := DefaultHostTestConfig(t, manager, func(cfg *serverconfig.Config) { cfg.Routing.Mode = mode })
 			host := &Host{configs: manager}
+			stopHostOnCleanup(t, host)
 			if err := host.rebuild(cfg); err != nil {
 				t.Fatal(err)
 			}
@@ -448,6 +454,7 @@ func TestGatewayDuoHostAgentRouteIdentity(t *testing.T) {
 		}
 	})
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -597,6 +604,7 @@ func TestCursorCLIModelCatalogDualProtocolPaths(t *testing.T) {
 		}
 	})
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -740,6 +748,7 @@ func TestCLICatalogChannelIDsResolveWithServerCredentials(t *testing.T) {
 		}}
 	})
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -783,6 +792,7 @@ func TestCLICatalogEmptyModelsStayLegal(t *testing.T) {
 	manager := newHostConfigTestManager(t)
 	cfg := DefaultHostTestConfig(t, manager, nil)
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -828,6 +838,7 @@ func TestCLICatalogLocalAndUpstreamPolicyWithTargetHeader(t *testing.T) {
 		cfg.ModelAdapters = []serverconfig.ModelAdapterConfig{cliCatalogStaticAdapter("Model A", "https://provider-a.example/v1", "provider-secret-a", "model-a", 1)}
 	})
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -938,6 +949,7 @@ func TestCLICatalogIDsApplyRuntimeCredentialsToSyntheticProvider(t *testing.T) {
 		t.Fatalf("save fallback plan: %v", err)
 	}
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(saved); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -1090,6 +1102,7 @@ func TestCLICatalogRuntimeConsistencyWithoutManagedRefresh(t *testing.T) {
 		t.Fatalf("save fallback plan: %v", err)
 	}
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(saved); err != nil {
 		t.Fatalf("rebuild() error = %v", err)
 	}
@@ -1412,6 +1425,7 @@ func newGatewayDuoGzipWireHost(t *testing.T, providerID, reply string) (*Host, s
 		}
 	})
 	host := &Host{configs: manager}
+	stopHostOnCleanup(t, host)
 	if err := host.rebuild(cfg); err != nil {
 		t.Fatal(err)
 	}

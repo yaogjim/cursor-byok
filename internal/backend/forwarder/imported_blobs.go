@@ -220,6 +220,11 @@ func collectImportedTurnGraph(turns [][]byte, blobs importedBlobResolver) ([][]b
 // collectImportedTurnGraphReport 与 collectImportedTurnGraph 相同，并把成功解析的附件登记到 report。
 // report 为 nil 时不做任何诊断累积。
 func collectImportedTurnGraphReport(turns [][]byte, blobs importedBlobResolver, report *importedAttachmentReport) ([][]byte, []importedContentNode, error) {
+	return collectImportedTurnGraphCheckpoint(turns, blobs, report, nil)
+}
+
+// collectImportedTurnGraphCheckpoint 与 collectImportedTurnGraphReport 相同，并在解析每个 turn 之前调用 checkpoint。
+func collectImportedTurnGraphCheckpoint(turns [][]byte, blobs importedBlobResolver, report *importedAttachmentReport, checkpoint importCheckpointFunc) ([][]byte, []importedContentNode, error) {
 	ids := make([][]byte, 0, len(turns))
 	nodes := make([]importedContentNode, 0)
 	seen := make(map[string]struct{}, len(turns))
@@ -240,6 +245,9 @@ func collectImportedTurnGraphReport(turns [][]byte, blobs importedBlobResolver, 
 		return nil
 	}
 	for index, raw := range turns {
+		if err := runImportCheckpoint(checkpoint, importCheckpointTurnGraph); err != nil {
+			return nil, nil, err
+		}
 		if len(raw) == 0 {
 			continue
 		}
@@ -488,6 +496,12 @@ func importedTurnForbiddenFieldPopulated(field protoreflect.FieldDescriptor, val
 }
 
 func persistImportedTurnGraph(store *ContentBlobStore, nodes []importedContentNode) error {
+	return persistImportedTurnGraphCheckpoint(store, nodes, nil)
+}
+
+// persistImportedTurnGraphCheckpoint 在写入每个内容 blob 之前调用 checkpoint。
+// 中止时已写入的 blob 保留（内容寻址、不可变、不关联会话的可接受孤儿）。
+func persistImportedTurnGraphCheckpoint(store *ContentBlobStore, nodes []importedContentNode, checkpoint importCheckpointFunc) error {
 	if len(nodes) == 0 {
 		return nil
 	}
@@ -495,6 +509,9 @@ func persistImportedTurnGraph(store *ContentBlobStore, nodes []importedContentNo
 		return fmt.Errorf("content blob store is not initialized")
 	}
 	for _, node := range nodes {
+		if err := runImportCheckpoint(checkpoint, importCheckpointBlobPersist); err != nil {
+			return err
+		}
 		if err := store.Put(node.ID, node.Data); err != nil {
 			return err
 		}

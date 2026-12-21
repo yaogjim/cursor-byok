@@ -27,11 +27,32 @@ func (module *Module) Close() {
 	module.Service.Close()
 }
 
+func (module *Module) BeginClose() {
+	if module == nil || module.Service == nil {
+		return
+	}
+	module.Service.BeginClose()
+}
+
+func (module *Module) CloseContext(ctx context.Context) error {
+	if module == nil || module.Service == nil {
+		return nil
+	}
+	return module.Service.CloseContext(ctx)
+}
+
 func (module *Module) ActiveProviderCount() int {
 	if module == nil || module.Service == nil {
 		return 0
 	}
 	return module.Service.ActiveProviderCount()
+}
+
+func (module *Module) BackgroundWorkersExited() bool {
+	if module == nil || module.Service == nil {
+		return true
+	}
+	return module.Service.BackgroundWorkersExited()
 }
 
 func (module *Module) WaitForProvidersIdle(ctx context.Context) {

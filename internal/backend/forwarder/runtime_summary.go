@@ -36,6 +36,12 @@ func (service *Service) bootstrapRuntimeConversation(intent InboundIntent) (*Con
 // bootstrapRuntimeConversationWithDiag 与 bootstrapRuntimeConversation 相同，
 // 并让历史导入诊断携带来源代次与最终渠道 ID。
 func (service *Service) bootstrapRuntimeConversationWithDiag(intent InboundIntent, diag importDiagContext) (*ConversationFile, agentv1.AgentMode, int64, []HistoryEntry, error) {
+	return service.bootstrapRuntimeConversationWithCheckpoint(intent, diag, nil)
+}
+
+// bootstrapRuntimeConversationWithCheckpoint 与 bootstrapRuntimeConversationWithDiag 相同，
+// 并把导入检查点传给历史导入；checkpoint 为 nil 时行为不变。
+func (service *Service) bootstrapRuntimeConversationWithCheckpoint(intent InboundIntent, diag importDiagContext, checkpoint importCheckpointFunc) (*ConversationFile, agentv1.AgentMode, int64, []HistoryEntry, error) {
 	if service == nil {
 		return nil, agentv1.AgentMode_AGENT_MODE_AGENT, 0, nil, fmt.Errorf("forwarder service is nil")
 	}
@@ -67,11 +73,15 @@ func (service *Service) bootstrapRuntimeConversationWithDiag(intent InboundInten
 		if service.stageCapture() != nil {
 			report = newImportedAttachmentReport()
 		}
-		importedEntries, err = service.importConversationStateWithReport(conversation, intent.ConversationState, intent.PreFetchedBlobs, report)
+		importedEntries, err = service.importConversationStateWithCheckpoint(conversation, intent.ConversationState, intent.PreFetchedBlobs, report, checkpoint)
 		if err != nil {
 			category, fields := importFailureDiagnostics(err)
 			fields["imported_turns"] = len(intent.ConversationState.GetTurns())
-			service.recordConversationImport(intent, diag, conversationImportFailedEvent, "failed", category, time.Since(importStarted), fields)
+			status := "failed"
+			if category == "canceled" {
+				status = "canceled"
+			}
+			service.recordConversationImport(intent, diag, conversationImportFailedEvent, status, category, time.Since(importStarted), fields)
 			return nil, agentv1.AgentMode_AGENT_MODE_AGENT, 0, nil, err
 		}
 		completed := service.recordImportedAttachments(intent, diag, report)

@@ -393,6 +393,8 @@ func (broker *StreamBroker) resetStreamForNewGenerationLocked(stream *ActiveStre
 	stream.PendingCompaction = nil
 	stream.CompactionStartFailureClaimed = false
 	stream.ProviderStreamStats = ProviderStreamStats{}
+	// 取消来源按代次隔离：旧代已提交的取消不得被新代继承。
+	stream.Cancellation = nil
 	stream.CurrentProviderPurpose = ""
 	// token 单调递增，避免旧 provider/compaction 的迟到事件与新一代 token 重合。
 	stream.CurrentProviderToken++

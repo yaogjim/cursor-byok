@@ -114,6 +114,9 @@ type streamCommand struct {
 	// source 在启动、调度或选择目标时固定（provider、定时器、压缩、跨请求取消）；
 	// 绑定后入队沿用该代次，不再临时读取流的当前代次。普通命令保持未绑定，在入队时取当前代次。
 	source streamSource
+	// enqueueCancelSource 非空表示取消来源必须在命令成功进入 mailbox 的同一个 stream.mu
+	// 临界区内提交：入队失败/被拒绝时不提交；成功入队后 actor 才能出队执行，后到来源也不能抢先。
+	enqueueCancelSource string
 }
 
 type streamCommandEnvelope struct {
@@ -208,11 +211,12 @@ func (service *Service) dispatchInboundIntentWithSettle(trace *bidiRequestTrace,
 	// 避免新 run 的 actor 在 handler 内同步等待其他 actor 处理取消，形成 actor→actor 循环等待。
 	// 仅 run 且非 prewarm 需要取消同会话旧请求；取消仍走 handleCancelIntent 并同步等待落盘。
 	if commandKind == streamCommandRun && !intent.Prewarm {
-		service.cancelOtherConversationActors(
+		service.cancelOtherConversationActorsForModel(
 			trace.requestContext(),
 			intent.ConversationID,
 			intent.RequestID,
 			"[canceled] Superseded by newer request",
+			intent.ModelID,
 		)
 	}
 	if target.recoveryCaptured {
@@ -220,13 +224,20 @@ func (service *Service) dispatchInboundIntentWithSettle(trace *bidiRequestTrace,
 		intent.execRecoveryCaptured = true
 		intent.execRecoveryErr = target.recoveryErr
 	}
-	trace.setStage("actor_wait")
-	waitStarted := time.Now()
-	err = service.postStreamCommandWaitSettled(trace.requestContext(), stream, streamCommand{
+	command := streamCommand{
 		Kind:   commandKind,
 		Intent: intent,
 		source: source,
-	}, settle)
+	}
+	// 取消来源只在命令成功入队时提交（见 enqueueStreamCommandEnvelope）：
+	// actor 正忙于历史导入时检查点能立即看到已入队的取消；ctx.Err、满队列放弃或 actor 退出
+	// 等未入队拒绝路径不会留下取消状态。
+	if commandKind == streamCommandCancel {
+		command.enqueueCancelSource = cancelSourceForIntent(intent)
+	}
+	trace.setStage("actor_wait")
+	waitStarted := time.Now()
+	err = service.postStreamCommandWaitSettled(trace.requestContext(), stream, command, settle)
 	trace.observe("actor_wait", waitStarted, err, map[string]any{"command_kind": string(commandKind)})
 	if errors.Is(err, errProviderLoopInterrupted) && commandKind == streamCommandExecResult {
 		trace.setStage("late_recovery")
@@ -527,21 +538,94 @@ func streamIntentGenerationMatches(stream *ActiveStream, intent InboundIntent) b
 	return streamGenerationMatchesIntentLocked(stream, intent)
 }
 
-func (service *Service) postStreamCommandWaitInternal(ctx context.Context, stream *ActiveStream, command streamCommand, cancelBeforeEnqueue bool) error {
+// streamMailboxFullRetryInterval 是 mailbox 满时释放 stream.mu 后的等待间隔。
+// 只用于极少见的满队列路径，避免持 stream.mu 阻塞发送，同时避免空转。
+const streamMailboxFullRetryInterval = time.Millisecond
+
+// enqueueStreamCommandEnvelope 在 mailbox 有空间时于同一个 stream.mu 临界区内完成
+// “非阻塞入队 + 取消来源提交”，并返回 actor done 句柄。
+//   - 持 stream.mu 时只做非阻塞 select 发送，mailbox 满则释放锁后重试；
+//   - 入队成功后 actor 需要先获取 stream.mu 才能开始执行，因此提交一定先于执行；
+//   - 后到的取消来源只能在后续入队时尝试提交，first-terminal-wins 不会被改写；
+//   - cancelBeforeEnqueue 为 true 时 ctx 取消/actor done 都算未入队拒绝，不提交取消状态；
+//   - 满 mailbox 重试只复用首次取得的 actor 句柄，句柄失效或 done 关闭不重建 actor。
+func (service *Service) enqueueStreamCommandEnvelope(ctx context.Context, stream *ActiveStream, command streamCommand, envelope streamCommandEnvelope, cancelBeforeEnqueue bool) (chan struct{}, error) {
 	if stream == nil {
-		return nil
+		return nil, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if cancelBeforeEnqueue {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	// 固定本次投递的 actor 句柄：mailbox 满时只重试同一句柄，
+	// 句柄失效/actor 退出立即按未入队拒绝，不重建 actor，也不向失效 mailbox 投递。
 	mailbox, done, err := service.ensureStreamActor(stream)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	for {
+		stream.mu.Lock()
+		if stream.ActorMailbox != mailbox || stream.ActorDone != done {
+			stream.mu.Unlock()
+			return nil, errProviderLoopInterrupted
+		}
+		select {
+		case <-done:
+			stream.mu.Unlock()
+			return nil, errProviderLoopInterrupted
+		default:
+		}
+		if cancelBeforeEnqueue {
+			if err := ctx.Err(); err != nil {
+				stream.mu.Unlock()
+				return nil, err
+			}
+		}
+		select {
+		case mailbox <- envelope:
+			if command.enqueueCancelSource != "" && command.source.bound &&
+				cancelTargetConversationMatchesLocked(stream, command.Intent) {
+				commitCancellationLocked(stream, command.source.generation, command.enqueueCancelSource, time.Now())
+			}
+			stream.mu.Unlock()
+			return done, nil
+		default:
+			stream.mu.Unlock()
+		}
+		// mailbox 满：不持 stream.mu 等待后重试。
+		service.notifyCommandStage(commandStageMailboxFullWait, stream)
+		timer := time.NewTimer(streamMailboxFullRetryInterval)
+		if cancelBeforeEnqueue {
+			select {
+			case <-done:
+				timer.Stop()
+				return nil, errProviderLoopInterrupted
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		} else {
+			select {
+			case <-done:
+				timer.Stop()
+				return nil, errProviderLoopInterrupted
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func (service *Service) postStreamCommandWaitInternal(ctx context.Context, stream *ActiveStream, command streamCommand, cancelBeforeEnqueue bool) error {
+	if stream == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	generation := commandEnvelopeGeneration(stream, command)
 	result := make(chan error, 1)
@@ -550,23 +634,9 @@ func (service *Service) postStreamCommandWaitInternal(ctx context.Context, strea
 		generation: generation,
 		result:     result,
 	}
-	if cancelBeforeEnqueue {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		select {
-		case <-done:
-			return errProviderLoopInterrupted
-		case <-ctx.Done():
-			return ctx.Err()
-		case mailbox <- envelope:
-		}
-	} else {
-		select {
-		case <-done:
-			return errProviderLoopInterrupted
-		case mailbox <- envelope:
-		}
+	done, err := service.enqueueStreamCommandEnvelope(ctx, stream, command, envelope, cancelBeforeEnqueue)
+	if err != nil {
+		return err
 	}
 	return waitPostedStreamCommandContext(ctx, done, result)
 }
@@ -590,22 +660,13 @@ func (service *Service) postStreamCommandWaitSettled(ctx context.Context, stream
 		settle(err)
 		return err
 	}
-	mailbox, done, err := service.ensureStreamActor(stream)
-	if err != nil {
-		settle(err)
-		return err
-	}
 	generation := commandEnvelopeGeneration(stream, command)
 	result := make(chan error, 1)
 	envelope := streamCommandEnvelope{command: command, generation: generation, result: result}
-	select {
-	case <-done:
-		settle(errProviderLoopInterrupted)
-		return errProviderLoopInterrupted
-	case <-ctx.Done():
-		settle(ctx.Err())
-		return ctx.Err()
-	case mailbox <- envelope:
+	done, err := service.enqueueStreamCommandEnvelope(ctx, stream, command, envelope, true)
+	if err != nil {
+		settle(err)
+		return err
 	}
 	// 命令已入队：无论调用方是否还在等待，都必须记录 actor 的真实终态。
 	settled := make(chan error, 1)
@@ -1407,6 +1468,7 @@ func providerTerminalFields(modelCallID string, stats ProviderStreamStats) map[s
 	for key, value := range providerChannelFields(stats) {
 		fields[key] = value
 	}
+	fields["cancel_source"] = firstNonEmpty(stats.CancelSource, cancelSourceNotApplicable)
 	return fields
 }
 
@@ -1988,6 +2050,7 @@ func (service *Service) handleProviderDoneEventAtSource(stream *ActiveStream, so
 	}
 	if payload.Err != nil {
 		stream.ProviderStreamStats.Attribution = providerTerminalAttribution(payload.Err)
+		stream.ProviderStreamStats.CancelSource = providerTerminalCancelSource(currentCancellationLocked(stream), payload.Err)
 		stream.ProviderStreamStats.FailureStage = "provider_stream"
 		applyProviderTerminalErrorStats(&stream.ProviderStreamStats, payload.Err)
 		switch stream.ProviderStreamStats.Attribution {
@@ -2497,11 +2560,18 @@ func (service *Service) scheduleOrphanCancelActor(expected *ActiveStream, reason
 }
 
 func (service *Service) cancelOtherConversationActors(ctx context.Context, conversationID string, keepRequestID string, reason string) {
+	service.cancelOtherConversationActorsForModel(ctx, conversationID, keepRequestID, reason, "")
+}
+
+// cancelOtherConversationActorsForModel 取消同会话其他在途请求。newModelID 是触发取消的新 run 的模型，
+// 用来区分“同渠道的新请求取代”（request_superseded）与“真的换了渠道”（channel_switch）；为空时一律 request_superseded。
+func (service *Service) cancelOtherConversationActorsForModel(ctx context.Context, conversationID string, keepRequestID string, reason string, newModelID string) {
 	normalizedConversationID := strings.TrimSpace(conversationID)
 	if service == nil || service.broker == nil || normalizedConversationID == "" {
 		return
 	}
 	normalizedKeepRequestID := strings.TrimSpace(keepRequestID)
+	newPlannedChannelID, newPlannedResolved := "", false
 	for _, requestID := range service.broker.OtherConversationRequestIDs(normalizedConversationID, normalizedKeepRequestID) {
 		// 候选枚举不构成最终授权：按 §3.2 先在 broker 读锁取 expected 指针并释放，
 		// 再仅持 expected 流锁做一次最终目标捕获（未 Detached、原目标会话、非 keep、
@@ -2523,6 +2593,11 @@ func (service *Service) cancelOtherConversationActors(ctx context.Context, conve
 		}
 		source := boundStreamSource(expected.Generation)
 		expected.mu.Unlock()
+		// 仅由同会话新 run 触发：来源是 request_superseded，或在新旧渠道都能确认且不同时为 channel_switch。
+		if !newPlannedResolved {
+			newPlannedChannelID, newPlannedResolved = service.plannedChannelIDForModel(newModelID), true
+		}
+		origin := service.supersedeCancelSource(expected, newPlannedChannelID)
 		command := streamCommand{
 			Kind: streamCommandCancel,
 			Intent: InboundIntent{
@@ -2530,10 +2605,11 @@ func (service *Service) cancelOtherConversationActors(ctx context.Context, conve
 				RequestID:      requestID,
 				ConversationID: normalizedConversationID,
 				CancelReason:   reason,
-				// cancelOtherConversationActors 仅由同会话新 run 触发（actor.go 的 handleRun 前置取消）。
-				CancelOrigin: cancelSourceSuperseded,
+				CancelOrigin:   origin,
 			},
 			source: source,
+			// 入队成功时才提交取消来源（同一 stream.mu 临界区）；ctx.Err/actor done 拒绝不提交。
+			enqueueCancelSource: origin,
 		}
 		// 最终快照已完成（expected 与 source 均已固定），在入队之前于锁外调用测试 stage。
 		service.notifyCancelTargetCaptured(expected, source)
