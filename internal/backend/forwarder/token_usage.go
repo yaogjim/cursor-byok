@@ -42,6 +42,12 @@ func (snapshot turnUsageSnapshot) promptTokensTotal() int64 {
 }
 
 func (service *Service) importConversationState(item *ConversationFile, state *agentv1.ConversationStateStructure, prefetchedBlobs []*agentv1.PreFetchedBlob) ([]HistoryEntry, error) {
+	return service.importConversationStateWithReport(item, state, prefetchedBlobs, nil)
+}
+
+// importConversationStateWithReport 与 importConversationState 相同，并把成功校验/解析的
+// 历史附件登记到 report（nil 表示不累积诊断）。
+func (service *Service) importConversationStateWithReport(item *ConversationFile, state *agentv1.ConversationStateStructure, prefetchedBlobs []*agentv1.PreFetchedBlob, report *importedAttachmentReport) ([]HistoryEntry, error) {
 	if item == nil || state == nil {
 		return nil, nil
 	}
@@ -115,7 +121,7 @@ func (service *Service) importConversationState(item *ConversationFile, state *a
 			Payload: payload,
 		})
 	}
-	importedIDs, nodes, err := collectImportedTurnGraph(state.GetTurns(), blobs)
+	importedIDs, nodes, err := collectImportedTurnGraphReport(state.GetTurns(), blobs, report)
 	if err != nil {
 		return nil, err
 	}

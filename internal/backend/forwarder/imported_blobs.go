@@ -50,6 +50,116 @@ type importedBlobResolver interface {
 	resolve(id []byte) ([]byte, bool)
 }
 
+// 附件内容来源枚举（仅用于诊断）：inline 为消息内嵌数据，其余为解析来源。
+const (
+	importedBlobSourceInline     = "inline"
+	importedBlobSourcePrefetched = "prefetched"
+	importedBlobSourceLocal      = "local"
+	importedBlobSourceUnresolved = "unresolved"
+)
+
+// importedBlobSourceResolver 是可选扩展：解析成功时同时报告内容来源。
+// 没有实现它的 resolver 在成功时按 local 归类。
+type importedBlobSourceResolver interface {
+	resolveWithSource(id []byte) (data []byte, source string, ok bool)
+}
+
+func (store importedBlobStore) resolveWithSource(id []byte) ([]byte, string, bool) {
+	data, ok := store.resolve(id)
+	return data, importedBlobSourcePrefetched, ok
+}
+
+func (resolver contentBlobResolver) resolveWithSource(id []byte) ([]byte, string, bool) {
+	data, ok := resolver.resolve(id)
+	return data, importedBlobSourceLocal, ok
+}
+
+func (sources importedBlobSources) resolveWithSource(id []byte) ([]byte, string, bool) {
+	if data, ok := sources.prefetched.resolve(id); ok {
+		return data, importedBlobSourcePrefetched, true
+	}
+	if sources.local == nil {
+		return nil, importedBlobSourceUnresolved, false
+	}
+	data, ok := sources.local.resolve(id)
+	if !ok {
+		return nil, importedBlobSourceUnresolved, false
+	}
+	return data, importedBlobSourceLocal, true
+}
+
+// resolveImportedBlobWithSource 解析 id 并返回内容来源；resolver 不报告来源时成功按 local 归类。
+func resolveImportedBlobWithSource(blobs importedBlobResolver, id []byte) ([]byte, string, bool) {
+	if blobs == nil {
+		return nil, importedBlobSourceUnresolved, false
+	}
+	if withSource, ok := blobs.(importedBlobSourceResolver); ok {
+		return withSource.resolveWithSource(id)
+	}
+	data, ok := blobs.resolve(id)
+	if !ok {
+		return nil, importedBlobSourceUnresolved, false
+	}
+	return data, importedBlobSourceLocal, true
+}
+
+// importedAttachmentRecord 是一次导入中某个唯一附件 Blob 的汇总。
+type importedAttachmentRecord struct {
+	Kind       string
+	Field      string
+	Source     string
+	Size       int
+	TurnIndex  int // 首次引用的历史轮次，从 1 开始
+	References int
+}
+
+// importedAttachmentReport 按 blob id 去重累积本次导入成功校验/解析的附件，
+// 只保存枚举、数量与轮次，不保存内容。nil 表示诊断关闭，所有方法都是空操作。
+type importedAttachmentReport struct {
+	records map[string]*importedAttachmentRecord
+	order   []string
+	total   int
+}
+
+func newImportedAttachmentReport() *importedAttachmentReport {
+	return &importedAttachmentReport{records: make(map[string]*importedAttachmentRecord)}
+}
+
+func (report *importedAttachmentReport) observe(id []byte, record importedAttachmentRecord) {
+	if report == nil {
+		return
+	}
+	report.total++
+	key := string(id)
+	if existing, ok := report.records[key]; ok {
+		existing.References++
+		return
+	}
+	record.References = 1
+	report.records[key] = &record
+	report.order = append(report.order, key)
+}
+
+// unique 按首次出现顺序返回去重后的附件记录。
+func (report *importedAttachmentReport) unique() []importedAttachmentRecord {
+	if report == nil {
+		return nil
+	}
+	out := make([]importedAttachmentRecord, 0, len(report.order))
+	for _, key := range report.order {
+		out = append(out, *report.records[key])
+	}
+	return out
+}
+
+// referenceCount 是所有带 blob id 的附件引用总数（含重复引用）。
+func (report *importedAttachmentReport) referenceCount() int {
+	if report == nil {
+		return 0
+	}
+	return report.total
+}
+
 // importedBlobSources 按固定顺序解析导入内容：请求预取优先，其次本地内容存储。
 // 本地存储只保存宿主自己发布过的字节，读取时仍由 ContentBlobStore 校验 SHA-256。
 type importedBlobSources struct {
@@ -104,6 +214,12 @@ var importedTurnForbiddenBlobFields = map[string]struct{}{
 }
 
 func collectImportedTurnGraph(turns [][]byte, blobs importedBlobResolver) ([][]byte, []importedContentNode, error) {
+	return collectImportedTurnGraphReport(turns, blobs, nil)
+}
+
+// collectImportedTurnGraphReport 与 collectImportedTurnGraph 相同，并把成功解析的附件登记到 report。
+// report 为 nil 时不做任何诊断累积。
+func collectImportedTurnGraphReport(turns [][]byte, blobs importedBlobResolver, report *importedAttachmentReport) ([][]byte, []importedContentNode, error) {
 	ids := make([][]byte, 0, len(turns))
 	nodes := make([]importedContentNode, 0)
 	seen := make(map[string]struct{}, len(turns))
@@ -123,10 +239,11 @@ func collectImportedTurnGraph(turns [][]byte, blobs importedBlobResolver) ([][]b
 		})
 		return nil
 	}
-	for _, raw := range turns {
+	for index, raw := range turns {
 		if len(raw) == 0 {
 			continue
 		}
+		turnIndex := index + 1
 		if len(raw) == sha256.Size {
 			data, ok := blobs.resolve(raw)
 			if !ok {
@@ -142,7 +259,7 @@ func collectImportedTurnGraph(turns [][]byte, blobs importedBlobResolver) ([][]b
 			if err := add(raw, data); err != nil {
 				return nil, nil, err
 			}
-			if err := collectImportedTurnChildren(turn.GetAgentConversationTurn(), blobs, add); err != nil {
+			if err := collectImportedTurnChildren(turn.GetAgentConversationTurn(), blobs, add, turnIndex, report); err != nil {
 				return nil, nil, err
 			}
 			ids = append(ids, append([]byte(nil), raw...))
@@ -156,16 +273,17 @@ func collectImportedTurnGraph(turns [][]byte, blobs importedBlobResolver) ([][]b
 	return ids, nodes, nil
 }
 
-func collectImportedTurnChildren(agent *agentv1.AgentConversationTurnStructure, blobs importedBlobResolver, add func(id, data []byte) error) error {
+func collectImportedTurnChildren(agent *agentv1.AgentConversationTurnStructure, blobs importedBlobResolver, add func(id, data []byte) error, turnIndex int, report *importedAttachmentReport) error {
 	if agent == nil {
 		return nil
 	}
+	env := importedWalkEnv{blobs: blobs, add: add, turnIndex: turnIndex, report: report}
 	if err := collectNamedTurnField(agent.GetUserMessage(), blobs, "user message", func(data []byte) error {
 		message := &agentv1.UserMessage{}
 		if err := proto.Unmarshal(data, message); err != nil {
 			return fmt.Errorf("decode imported turn user_message: %w", err)
 		}
-		return walkImportedTurnMessage(message.ProtoReflect(), "user message")
+		return walkImportedTurnMessage(message.ProtoReflect(), "user message", env)
 	}, add); err != nil {
 		return err
 	}
@@ -178,7 +296,7 @@ func collectImportedTurnChildren(agent *agentv1.AgentConversationTurnStructure, 
 			if step.GetMessage() == nil {
 				return fmt.Errorf("decode imported turn step: payload is empty")
 			}
-			return walkImportedTurnMessage(step.ProtoReflect(), "conversation step")
+			return walkImportedTurnMessage(step.ProtoReflect(), "conversation step", env)
 		}, add); err != nil {
 			return err
 		}
@@ -230,25 +348,58 @@ func rejectImportedTurnUnknownFields(message protoreflect.Message, source string
 	return nil
 }
 
-func walkImportedTurnMessage(message protoreflect.Message, source string) error {
+// importedWalkEnv 携带遍历时解析附件内容所需的来源与登记回调。
+type importedWalkEnv struct {
+	blobs importedBlobResolver
+	add   func(id, data []byte) error
+	// turnIndex 是正在遍历的历史轮次（数组位置，从 1 开始），仅用于诊断；0 表示未知。
+	turnIndex int
+	// report 为 nil 时不累积附件诊断。
+	report *importedAttachmentReport
+}
+
+const importedAttachmentOneof = "data_or_blob_id"
+
+// importedAttachmentMessages 是协议中已知、允许以 blob 引用承载内容的附件消息。
+// 其它消息里的 blob 引用仍按 importedTurnForbiddenBlobFields 严格拒绝。
+var importedAttachmentMessages = map[protoreflect.FullName]string{
+	"agent.v1.SelectedImage":    "image",
+	"agent.v1.SelectedDocument": "document",
+	"agent.v1.SelectedVideo":    "video",
+}
+
+func walkImportedTurnMessage(message protoreflect.Message, source string, env importedWalkEnv) error {
 	if !message.IsValid() {
 		return nil
 	}
 	if err := rejectImportedTurnUnknownFields(message, source); err != nil {
 		return err
 	}
+	var skip protoreflect.OneofDescriptor
+	if kind, ok := importedAttachmentMessages[message.Descriptor().FullName()]; ok {
+		if oneof := message.Descriptor().Oneofs().ByName(importedAttachmentOneof); oneof != nil {
+			if err := validateImportedAttachment(message, oneof, kind, source, env); err != nil {
+				return err
+			}
+			skip = oneof
+		}
+	}
 	var walkErr error
 	message.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if skip != nil && field.ContainingOneof() != nil && field.ContainingOneof().FullName() == skip.FullName() {
+			// 附件内容引用已由 validateImportedAttachment 专门校验。
+			return true
+		}
 		name := string(field.Name())
 		if _, forbidden := importedTurnForbiddenBlobFields[name]; forbidden && importedTurnForbiddenFieldPopulated(field, value) {
-			walkErr = fmt.Errorf("decode imported %s: unsupported blob reference %s", source, name)
+			walkErr = &importedBlobFieldError{Field: name, TurnIndex: env.turnIndex, message: fmt.Sprintf("decode imported %s: unsupported blob reference %s", source, name)}
 			return false
 		}
 		switch {
 		case field.IsList() && field.Kind() == protoreflect.MessageKind:
 			list := value.List()
 			for index := 0; index < list.Len(); index++ {
-				if err := walkImportedTurnMessage(list.Get(index).Message(), source); err != nil {
+				if err := walkImportedTurnMessage(list.Get(index).Message(), source, env); err != nil {
 					walkErr = err
 					return false
 				}
@@ -256,7 +407,7 @@ func walkImportedTurnMessage(message protoreflect.Message, source string) error 
 		case field.IsMap() && field.MapValue().Kind() == protoreflect.MessageKind:
 			var inner error
 			value.Map().Range(func(_ protoreflect.MapKey, mapped protoreflect.Value) bool {
-				if err := walkImportedTurnMessage(mapped.Message(), source); err != nil {
+				if err := walkImportedTurnMessage(mapped.Message(), source, env); err != nil {
 					inner = err
 					return false
 				}
@@ -267,7 +418,7 @@ func walkImportedTurnMessage(message protoreflect.Message, source string) error 
 				return false
 			}
 		case field.Kind() == protoreflect.MessageKind && !field.IsList() && !field.IsMap():
-			if err := walkImportedTurnMessage(value.Message(), source); err != nil {
+			if err := walkImportedTurnMessage(value.Message(), source, env); err != nil {
 				walkErr = err
 				return false
 			}
@@ -275,6 +426,54 @@ func walkImportedTurnMessage(message protoreflect.Message, source string) error 
 		return true
 	})
 	return walkErr
+}
+
+// validateImportedAttachment 校验 SelectedImage/Document/Video 的内容引用。
+// 不改写消息：原始字节保持不变，需要外部解析的内容通过 env.add 登记为内容节点。
+func validateImportedAttachment(message protoreflect.Message, oneof protoreflect.OneofDescriptor, kind, source string, env importedWalkEnv) error {
+	field := message.WhichOneof(oneof)
+	if field == nil {
+		return nil
+	}
+	switch string(field.Name()) {
+	case "blob_id":
+		return resolveImportedAttachmentBlob(kind, "blob_id", source, message.Get(field).Bytes(), nil, env)
+	case "blob_id_with_data":
+		inner := message.Get(field).Message()
+		descriptor := inner.Descriptor().Fields()
+		id := inner.Get(descriptor.ByName("blob_id")).Bytes()
+		data := inner.Get(descriptor.ByName("data")).Bytes()
+		return resolveImportedAttachmentBlob(kind, "blob_id_with_data", source, id, data, env)
+	default:
+		// data 已内嵌；prompt_upload_ref / signed_url 是外部引用，不在导入时下载。
+		return nil
+	}
+}
+
+func resolveImportedAttachmentBlob(kind, field, source string, id, data []byte, env importedWalkEnv) error {
+	if len(id) != sha256.Size {
+		return &importedAttachmentError{Kind: kind, Field: field, Category: "invalid_id", Source: "none", TurnIndex: env.turnIndex, message: fmt.Sprintf("decode imported %s: invalid attachment blob id length %d for %s, want %d", source, len(id), kind, sha256.Size)}
+	}
+	if len(data) > 0 {
+		digest := sha256.Sum256(data)
+		if !bytes.Equal(digest[:], id) {
+			return &importedAttachmentError{Kind: kind, Field: field, Category: "integrity", Source: importedBlobSourceInline, Size: len(data), TurnIndex: env.turnIndex, message: fmt.Sprintf("decode imported %s: %s attachment blob id does not match payload sha256", source, kind)}
+		}
+		// 数据已内嵌在原消息字节中，无需再单独落盘。
+		env.report.observe(id, importedAttachmentRecord{Kind: kind, Field: field, Source: importedBlobSourceInline, Size: len(data), TurnIndex: env.turnIndex})
+		return nil
+	}
+	resolved, blobSource, ok := resolveImportedBlobWithSource(env.blobs, id)
+	if !ok {
+		return &importedAttachmentError{Kind: kind, Field: field, Category: "missing", Source: importedBlobSourceUnresolved, TurnIndex: env.turnIndex, message: fmt.Sprintf("decode imported %s: missing imported attachment blob %x (%s)", source, id, kind)}
+	}
+	if env.add != nil {
+		if err := env.add(id, resolved); err != nil {
+			return err
+		}
+	}
+	env.report.observe(id, importedAttachmentRecord{Kind: kind, Field: field, Source: blobSource, Size: len(resolved), TurnIndex: env.turnIndex})
+	return nil
 }
 
 func importedTurnForbiddenFieldPopulated(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
@@ -662,7 +861,8 @@ func decodeImportedNativeContentParts(role string, rawContent json.RawMessage) (
 	decoder := json.NewDecoder(bytes.NewReader(rawContent))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&parts); err != nil || len(parts) == 0 {
-		return nil, fmt.Errorf("invalid or unsupported native content parts")
+		partType, partFields := describeNativePartFailure(rawContent)
+		return nil, &importedNativePartError{PartType: partType, PartFields: partFields, message: "invalid or unsupported native content parts"}
 	}
 	messages := make([]promptengine.Message, 0, len(parts))
 	current := promptengine.Message{Role: role}
@@ -712,7 +912,7 @@ func decodeImportedNativeContentParts(role string, rawContent json.RawMessage) (
 			}
 			messages = append(messages, promptengine.Message{Role: "tool", ToolCallID: part.ToolCallID, Name: part.ToolName, Content: result})
 		default:
-			return nil, fmt.Errorf("unsupported native content part")
+			return nil, &importedNativePartError{PartType: safeNativePartType(part.Type), message: "unsupported native content part"}
 		}
 	}
 	if role != "tool" {
@@ -831,6 +1031,44 @@ func decodeImportedStep(raw []byte, blobs importedBlobResolver) (*agentv1.Conver
 	return step, nil
 }
 
+// hydrateImportedUserMessageImages 为仅携带 blob_id 的图片在副本中补齐 data，供模型回放使用。
+// 原消息（及其持久化字节）不被修改；无法解析的图片保持原样。
+func hydrateImportedUserMessageImages(message *agentv1.UserMessage, blobs importedBlobResolver) *agentv1.UserMessage {
+	if message == nil || blobs == nil {
+		return message
+	}
+	pending := func(image *agentv1.SelectedImage) []byte {
+		if image == nil || len(image.GetData()) > 0 || len(image.GetBlobIdWithData().GetData()) > 0 {
+			return nil
+		}
+		if id := image.GetBlobId(); len(id) > 0 {
+			return id
+		}
+		return image.GetBlobIdWithData().GetBlobId()
+	}
+	needed := false
+	for _, image := range message.GetSelectedContext().GetSelectedImages() {
+		if len(pending(image)) > 0 {
+			needed = true
+			break
+		}
+	}
+	if !needed {
+		return message
+	}
+	clone := proto.Clone(message).(*agentv1.UserMessage)
+	for _, image := range clone.GetSelectedContext().GetSelectedImages() {
+		id := pending(image)
+		if len(id) == 0 {
+			continue
+		}
+		if data, ok := blobs.resolve(id); ok && len(data) > 0 {
+			image.DataOrBlobId = &agentv1.SelectedImage_Data{Data: data}
+		}
+	}
+	return clone
+}
+
 func importedBlobTurnMessages(turn *agentv1.ConversationTurnStructure, blobs importedBlobResolver) ([]modeladapter.Message, error) {
 	if turn == nil || turn.GetAgentConversationTurn() == nil {
 		return nil, nil
@@ -842,7 +1080,7 @@ func importedBlobTurnMessages(turn *agentv1.ConversationTurnStructure, blobs imp
 		if err != nil {
 			return nil, err
 		}
-		if replay, ok := promptengine.BuildUserMessageReplayMessage(userMessage); ok {
+		if replay, ok := promptengine.BuildUserMessageReplayMessage(hydrateImportedUserMessageImages(userMessage, blobs)); ok {
 			messages = append(messages, toModelMessage(replay))
 		}
 	}
