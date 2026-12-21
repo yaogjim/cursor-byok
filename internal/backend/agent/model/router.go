@@ -87,6 +87,10 @@ func (router *Router) streamPreResolved(ctx context.Context, req StreamRequest, 
 	}
 	defer release()
 
+	// 凭据与并发额度都已就绪、即将真正派发：此刻才算“实际尝试了该渠道”。
+	// 托管凭据重试（下方）停留在同一渠道，不重复上报。
+	notifyChannelResolved(resolved)
+
 	eventObserved := false
 	wrappedSink := func(event ModelEvent) error {
 		eventObserved = true

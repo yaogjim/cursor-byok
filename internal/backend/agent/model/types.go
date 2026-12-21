@@ -157,6 +157,14 @@ type StreamRequest struct {
 	ResolvedChannelID string
 	// ResolvedChannelName 表示本次请求实际命中的 adapter 展示名。
 	ResolvedChannelName string
+	// OnChannelResolved 在每次真正向某个渠道发起上游调用之前同步触发一次（凭据解析成功之后）。
+	// 单渠道路径触发一次；fallback 链每尝试一个渠道触发一次；同渠道内的托管凭据重试不重复触发。
+	// 回调运行在 provider goroutine 内，必须快速返回且不得阻塞；panic 由路由层恢复并丢弃。
+	OnChannelResolved func(ChannelResolution)
+	// ChannelAttemptIndex 是本次尝试在渠道链中的序号（从 1 开始）；0 表示单渠道路径，上报时按 1 处理。
+	ChannelAttemptIndex int
+	// FallbackFromChannelID 是 fallback 链中上一个实际尝试渠道的 ID；首次尝试为空。
+	FallbackFromChannelID string
 	// ResolvedContextWindowTokens 表示本次请求实际命中的 adapter 上下文窗口。
 	ResolvedContextWindowTokens int
 	// ReasoningEffort 表示 OpenAI 兼容 provider 的推理强度。

@@ -186,6 +186,8 @@ func (r *FallbackAwareRouter) streamWithFallback(
 		}
 
 		channelReq := applyChannelToRequest(req, &channel)
+		channelReq.ChannelAttemptIndex = channelIdx + 1
+		channelReq.FallbackFromChannelID = previousChannelID
 		channelReq.FallbackMaxAttempts = perChannelAttempts
 		channelReq.FallbackRemainingWait = remainingWait
 		channelReq.FallbackBudget = budget
