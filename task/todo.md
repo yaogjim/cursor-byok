@@ -5,6 +5,17 @@
 
 ## 当前焦点
 
+### v2.6.0 发布（2026-12-21）
+
+TASK_ID: release-v2.6.0-20261221
+STATUS: released-v2.6.0
+OWNER: 当前会话主控
+DELIVERY_STATUS: published-not-runtime-verified
+
+- 范围：默认开启启动更新检查并支持更新说明 Markdown 渲染；渠道切换与取消按代次隔离并记录实际渠道与回退；历史导入附件引用校验、取消与检查点失败保护；配套结构化诊断事件、测试和方案文档。
+- 发布边界（2026-12-21）：`/ship minor --push --release` 将版本由 2.5.0 升至 2.6.0，同步 `build/` 版本资产并重写 `release-notes.md`；发布提交 `8201d51`，推送 `main`、创建并推送注释 tag `v2.6.0`，由远端 CI 构建三平台安装包并发布 GitHub Release。本机未传 `--build`，未编译安装包、未安装。最终提交与远端状态见 [v2.6.0 发布](../docs/process.md#v260-发布2026-12-21)。
+- 验证边界：本次发布未复跑测试，不新声称行为验收；各功能验证见对应提交与文档。已安装桌面端与外部模型服务尚未实机验收，继续按 `release-notes.md` 的升级须知与缺口跟踪。
+
 ### v2.5.0 二次审查与改进（R11–R18）
 
 TASK_ID: repo-review-fixes-r11-r18
