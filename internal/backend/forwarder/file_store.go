@@ -51,6 +51,9 @@ type ConversationFileStore struct {
 	// observe 由 Service 注入，用于记录慢存储操作的安全元数据。
 	// 在持有会话锁/stream 锁的路径上也可能被调用，回调必须无锁且不阻塞。
 	observe func(sessionStoreIOEvent)
+	// 测试注入点：nil 时走真实实现；用于在不破坏现有文件的前提下模拟元数据读/写失败。
+	metadataReadFile      func(string) ([]byte, error)
+	metadataWriteJSONFile func(string, any) (int64, error)
 }
 
 func (store *ConversationFileStore) observeStoreIO(event sessionStoreIOEvent) {
@@ -77,7 +80,13 @@ func (store *ConversationFileStore) lockConversation(conversationID string) (fun
 // writeJSONObserved 记录一次 JSON 写入的真实字节数与耗时。
 func (store *ConversationFileStore) writeJSONObserved(path string, payload any, conversationID string, category string) error {
 	started := time.Now()
-	written, err := writeJSONFileAtomicCount(path, payload)
+	var written int64
+	var err error
+	if store.metadataWriteJSONFile != nil {
+		written, err = store.metadataWriteJSONFile(path, payload)
+	} else {
+		written, err = writeJSONFileAtomicCount(path, payload)
+	}
 	store.observeStoreIO(sessionStoreIOEvent{
 		ConversationID: conversationID,
 		Category:       category,
@@ -359,12 +368,12 @@ func (store *ConversationFileStore) syncConversationMetadata(conversationID stri
 	}
 	defer release()
 
-	stateBody, stateErr := os.ReadFile(store.statePath(normalizedConversationID))
+	stateBody, stateErr := store.readMetadataFile(store.statePath(normalizedConversationID))
 	stateMissing := errors.Is(stateErr, os.ErrNotExist)
 	if stateErr != nil && !stateMissing {
 		return nil, conversationRecordMetadataError(errConversationRecordCorrupt, "state_read")
 	}
-	contextBody, contextErr := os.ReadFile(store.contextPath(normalizedConversationID))
+	contextBody, contextErr := store.readMetadataFile(store.contextPath(normalizedConversationID))
 	contextMissing := errors.Is(contextErr, os.ErrNotExist)
 	if contextErr != nil && !contextMissing {
 		return nil, conversationRecordMetadataError(errConversationRecordCorrupt, "context_read")
@@ -415,6 +424,13 @@ func (store *ConversationFileStore) syncConversationMetadata(conversationID stri
 		return nil, err
 	}
 	return cloneConversationFile(&conversation), nil
+}
+
+func (store *ConversationFileStore) readMetadataFile(path string) ([]byte, error) {
+	if store.metadataReadFile != nil {
+		return store.metadataReadFile(path)
+	}
+	return os.ReadFile(path)
 }
 
 // conversationRecordMetadataError 只暴露固定错误类别与阶段，避免把文件路径、

@@ -1160,12 +1160,34 @@ export function evaluateNode(command, proc) {
 // 执行
 // ---------------------------------------------------------------------------
 
+// go env 只需要发现可复用的本机 Go 缓存路径；仍按允许列表过滤并关闭 GOENV，
+// 避免读取个人 Go 配置或凭据。
+export function buildGoProbeEnv(baseEnv) {
+  const env = {};
+  for (const key of [
+    ...ENV_ALLOWLIST,
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+  ]) {
+    if (baseEnv[key] !== undefined) {
+      env[key] = baseEnv[key];
+    }
+  }
+  env.GOENV = "off";
+  env.GOPROXY = "off";
+  env.GOSUMDB = "off";
+  env.GOFLAGS = "-mod=readonly";
+  return env;
+}
+
 function probeGo(root, baseEnv) {
   return runProcess({
     program: "go",
     args: ["env", "-json", "GOPATH", "GOCACHE", "GOMODCACHE", "GOTOOLCHAIN"],
     cwd: root,
-    env: baseEnv,
+    env: buildGoProbeEnv(baseEnv),
     timeoutMs: 60_000,
   }).then((proc) => {
     if (proc.error || proc.code !== 0) {

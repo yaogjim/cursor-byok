@@ -9,8 +9,9 @@ package forwarder
 //     把 state.json 换成目录，原子写的 rename 必然失败；
 //   - 读阶段：在 service 层的 update 回调里把 state.json 换成目录，同步在读取阶段失败。
 //
-// 两种注入都只使用临时目录，失败后还原原字节再验证旧状态可读、合法重试可提交。
-// 这些用例不证明跨 state.json/context.json 的断电原子性。
+// 两种注入都只使用内存中的错误注入，原 state.json/context.json 保持不变，失败后
+// 直接验证旧状态可读，再验证合法重试可提交。这些用例不证明跨 state.json/context.json
+// 的断电原子性。
 
 import (
 	"errors"
@@ -56,27 +57,26 @@ func newMetadataPortableFixture(t *testing.T) metadataPortableFixture {
 	return fixture
 }
 
-// replaceWithDirectory 把常规文件换成目录，使其既不能被读成文件，也不能被原子写覆盖。
-func replaceWithDirectory(t *testing.T, path string) {
+func (fixture metadataPortableFixture) injectStateWriteFailure(t *testing.T) {
 	t.Helper()
-	if err := os.Remove(path); err != nil {
-		t.Fatalf("remove %s: %v", path, err)
+	fixture.store.metadataWriteJSONFile = func(path string, payload any) (int64, error) {
+		if path == fixture.statePath {
+			return 0, errors.New("injected conversation_state write failure")
+		}
+		return writeJSONFileAtomicCount(path, payload)
 	}
-	if err := os.Mkdir(path, 0o755); err != nil {
-		t.Fatalf("replace %s with directory: %v", path, err)
-	}
+	t.Cleanup(func() { fixture.store.metadataWriteJSONFile = nil })
 }
 
-func (fixture metadataPortableFixture) restoreState(t *testing.T) {
+func (fixture metadataPortableFixture) injectStateReadFailure(t *testing.T) {
 	t.Helper()
-	if info, err := os.Stat(fixture.statePath); err == nil && info.IsDir() {
-		if err := os.Remove(fixture.statePath); err != nil {
-			t.Fatalf("remove directory placeholder: %v", err)
+	fixture.store.metadataReadFile = func(path string) ([]byte, error) {
+		if path == fixture.statePath {
+			return nil, errors.New("injected state read failure")
 		}
+		return os.ReadFile(path)
 	}
-	if err := os.WriteFile(fixture.statePath, fixture.stateBefore, 0o644); err != nil {
-		t.Fatalf("restore state.json: %v", err)
-	}
+	t.Cleanup(func() { fixture.store.metadataReadFile = nil })
 }
 
 func (fixture metadataPortableFixture) assertNoTempLeftovers(t *testing.T) {
@@ -103,10 +103,10 @@ func TestMetadataSyncPortableWriteFailureKeepsOldStateAndRetryCommits(t *testing
 	observer := &metadataSyncTestObserver{}
 	fixture.store.observe = observer.observe
 
+	fixture.injectStateWriteFailure(t)
+
 	_, err := fixture.store.syncConversationMetadata(fixture.convID, func(item *ConversationFile) error {
 		item.TokenDetailsUsedTokens = 999
-		// update 在旧状态读取完成后、写入前执行：此刻让 state.json 无法被原子替换。
-		replaceWithDirectory(t, fixture.statePath)
 		return nil
 	})
 	if err == nil {
@@ -129,15 +129,14 @@ func TestMetadataSyncPortableWriteFailureKeepsOldStateAndRetryCommits(t *testing
 	if !failedAttempt {
 		t.Fatal("no failed conversation_state write event was observed")
 	}
-	metadataSyncAssertFileContent(t, fixture.contextPath, fixture.contextBefor)
-	fixture.assertNoTempLeftovers(t)
-
-	fixture.restoreState(t)
 	metadataSyncAssertFileContent(t, fixture.statePath, fixture.stateBefore)
+	metadataSyncAssertFileContent(t, fixture.contextPath, fixture.contextBefor)
 	if got := fixture.loadTokenUsed(t); got != 0 {
 		t.Fatalf("token used after failed write = %d, want old value 0", got)
 	}
+	fixture.assertNoTempLeftovers(t)
 
+	fixture.store.metadataWriteJSONFile = nil
 	// 合法重试：同一入口提交成功，只改 state.json。
 	loaded, err := fixture.store.LoadConversation(fixture.convID)
 	if err != nil || loaded == nil {
@@ -172,9 +171,10 @@ func TestMetadataSyncPortableFailureKeepsStreamMirrorAndRetryCommits(t *testing.
 		CheckpointConversation: original,
 	}
 
+	fixture.injectStateReadFailure(t)
+
 	updated, err := fixture.service.updateConversationMetaAndCheckpoint(stream, fixture.convID, func(item *ConversationFile) error {
 		item.TokenDetailsUsedTokens = 999
-		replaceWithDirectory(t, fixture.statePath)
 		return nil
 	})
 	if err == nil {
@@ -186,12 +186,14 @@ func TestMetadataSyncPortableFailureKeepsStreamMirrorAndRetryCommits(t *testing.
 	if stream.CheckpointConversation != original || stream.CheckpointConversation.TokenDetailsUsedTokens != 111 {
 		t.Fatalf("stream mirror changed on failure: same=%v token=%d", stream.CheckpointConversation == original, stream.CheckpointConversation.TokenDetailsUsedTokens)
 	}
-	metadataSyncAssertFileContent(t, fixture.contextPath, fixture.contextBefor)
-
-	fixture.restoreState(t)
 	metadataSyncAssertFileContent(t, fixture.statePath, fixture.stateBefore)
+	metadataSyncAssertFileContent(t, fixture.contextPath, fixture.contextBefor)
+	if got := fixture.loadTokenUsed(t); got != 0 {
+		t.Fatalf("token used after failed read = %d, want old value 0", got)
+	}
 	fixture.assertNoTempLeftovers(t)
 
+	fixture.store.metadataReadFile = nil
 	updated, err = fixture.service.updateConversationMetaAndCheckpoint(stream, fixture.convID, func(item *ConversationFile) error {
 		item.TokenDetailsUsedTokens = 999
 		return nil
